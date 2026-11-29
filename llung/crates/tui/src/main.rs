@@ -139,6 +139,36 @@ fn log_file_path() -> std::path::PathBuf {
     dir.join("llung").join("llung.log")
 }
 
+/// Panics go to the LOG: the default hook writes to stderr, which the
+/// TUI's alternate screen hides (an agent task that panicked used to
+/// just vanish). A panic on the main thread ends the app, so the
+/// terminal is restored first and the default report follows.
+fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".into());
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        let backtrace = std::backtrace::Backtrace::capture();
+        tracing::error!(thread = name, %location, "panic: {payload}\n{backtrace}");
+        if name == "main" {
+            let _ = stdout().write_all(&terminal::cleanup_sequence());
+            let _ = disable_raw_mode();
+            let _ = stdout().execute(LeaveAlternateScreen);
+            default(info);
+        }
+    }));
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Logging is best-effort: an unwritable log location must never
@@ -154,6 +184,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_ansi(false)
             .try_init();
     }
+    install_panic_hook();
     // Where the agents' wasm tools resolve (env, next to the exe, or the
     // source tree): the first thing to check when a tool won't load.
     tracing::info!(tools_dir = %agent::paths::tools_dir().display(), "wasm tools");

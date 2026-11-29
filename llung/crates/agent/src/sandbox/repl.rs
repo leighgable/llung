@@ -332,6 +332,19 @@ fn parse_args(arguments_json: &str) -> Result<(Interp, Backend, ReplArgs), Strin
     Ok((interp, backend, args))
 }
 
+/// Args for a `gpu:<interp>` effect. The effect name already says
+/// which interpreter runs, so the gpu schemas only require `input`:
+/// fill in `interp` when the model (correctly) leaves it out.
+fn parse_gpu_args(arguments_json: &str, interp: &str) -> Result<(Interp, Backend, ReplArgs), String> {
+    let mut value: serde_json::Value = serde_json::from_str(arguments_json)
+        .map_err(|e| format!("gpu:{interp}: arguments must be a JSON object with 'input': {e}"))?;
+    let Some(obj) = value.as_object_mut() else {
+        return Err(format!("gpu:{interp}: arguments must be a JSON object with 'input'"));
+    };
+    obj.entry("interp").or_insert_with(|| interp.into());
+    parse_args(&value.to_string()).map_err(|e| e.replacen("repl:", &format!("gpu:{interp}:"), 1))
+}
+
 /// Shared output buffers + wakeup for one session's reader tasks.
 /// stdout and stderr stay SEPARATE: interactive interpreters emit
 /// prompts (python's `>>>`) on stderr, which would corrupt the
@@ -399,6 +412,11 @@ pub struct ReplSession {
     /// Set when the interpreter can no longer be talked to (write
     /// failure or a timed-out runaway); the manager then drops it.
     dead: bool,
+    /// An evaluation is in flight. Still set when the next call comes
+    /// in means that evaluation's future was DROPPED (the turn was
+    /// stopped or timed out): the interpreter may still be running it
+    /// and its sentinel would answer the next input — restart instead.
+    in_flight: bool,
     /// `Places::generation` the mounts were built from. A session from
     /// an older generation is restarted (mounts can't change live).
     generation: u64,
@@ -448,6 +466,15 @@ impl ReplSession {
         // bind-mount speed, never writable. Missing ones are skipped.
         for dir in places.data_dirs() {
             sb.bind_ro(&dir, &dir);
+        }
+        // Extra rw directories (/rw add): read/write/exec at their own
+        // paths, listed in $LLUNG_RW_DIRS.
+        let rw = places.rw_dirs();
+        for dir in &rw {
+            sb.bind_rw(dir, dir);
+        }
+        if !rw.is_empty() {
+            sb.setenv("LLUNG_RW_DIRS", crate::places::join_paths(&rw));
         }
         // Runs: the writable scratch area (checkpoints, metrics,
         // plots), also exported as $LLUNG_RUNS_DIR. bwrap orders mounts
@@ -543,6 +570,7 @@ impl ReplSession {
             style: config.sentinel,
             prompt: config.prompt,
             dead: false,
+            in_flight: false,
             generation: places.generation,
         })
     }
@@ -569,10 +597,13 @@ impl ReplSession {
             return Err(format!("repl: writing to interpreter: {e} (session is dead)"));
         }
         let _ = self.stdin.flush().await;
-        match self.style {
+        self.in_flight = true;
+        let result = match self.style {
             SentinelStyle::None => self.await_idle(timeout).await,
             _ => self.await_sentinel(timeout).await,
-        }
+        };
+        self.in_flight = false;
+        result
     }
 
     /// Sentinel read: drain everything up to and including the token.
@@ -728,6 +759,15 @@ impl ReplManager {
         if self.sessions.get(&key).is_some_and(|s| s.dead) {
             self.sessions.remove(&key);
         }
+        let mut interrupted = false;
+        if self.sessions.get(&key).is_some_and(|s| s.in_flight) {
+            // The previous evaluation was abandoned mid-run (/stop, turn
+            // timeout): its output would desync the sentinel protocol.
+            if let Some(mut stale) = self.sessions.remove(&key) {
+                stale.kill().await;
+            }
+            interrupted = true;
+        }
         let mut restarted = false;
         if self.sessions.get(&key).is_some_and(|s| s.generation != places.generation) {
             if let Some(mut stale) = self.sessions.remove(&key) {
@@ -754,6 +794,11 @@ impl ReplManager {
                 .map(|out| format!("{RESTART_NOTE}\n{out}"))
                 .map_err(|e| format!("{RESTART_NOTE}\n{e}"));
         }
+        if interrupted {
+            return result
+                .map(|out| format!("{INTERRUPTED_NOTE}\n{out}"))
+                .map_err(|e| format!("{INTERRUPTED_NOTE}\n{e}"));
+        }
         result
     }
 
@@ -772,6 +817,11 @@ impl ReplManager {
         self.sessions.keys().cloned().collect()
     }
 }
+
+/// Prefixed to the first output of a session restarted because its
+/// previous evaluation was abandoned (turn stopped or timed out).
+pub const INTERRUPTED_NOTE: &str = "[session restarted: your previous evaluation in it was \
+     interrupted (turn stopped or timed out) — its variables are gone]";
 
 /// Prefixed to the first output of a session restarted because the
 /// places changed.
@@ -836,7 +886,7 @@ pub async fn run_gpu(
 ) -> Result<String, String> {
     match effect_name {
         "futhark" => {
-            let (interp, _backend, mut args) = parse_args(arguments_json)?;
+            let (interp, _backend, mut args) = parse_gpu_args(arguments_json, "futhark")?;
             if interp != Interp::Futhark {
                 return Err("gpu:futhark expects args for interp='futhark'".into());
             }
@@ -849,7 +899,7 @@ pub async fn run_gpu(
                 .await
         }
         "torch" => {
-            let (interp, _backend, args) = parse_args(arguments_json)?;
+            let (interp, _backend, args) = parse_gpu_args(arguments_json, "torch")?;
             if interp != Interp::Torch {
                 return Err("gpu:torch expects args for interp='torch'".into());
             }
@@ -1134,6 +1184,16 @@ done
         // Torch parses under all its aliases and never routes through
         // the plain repl executor.
         assert_eq!(Interp::parse("torch").unwrap(), Interp::Torch);
+        // gpu:torch's schema requires only `input`: interp is implied.
+        let (interp, _, args) = parse_gpu_args(r#"{"input":"1+1","session":"train"}"#, "torch").unwrap();
+        assert_eq!(interp, Interp::Torch);
+        assert_eq!(args.session.as_deref(), Some("train"));
+        let (interp, _, _) = parse_gpu_args(r#"{"input":"1"}"#, "futhark").unwrap();
+        assert_eq!(interp, Interp::Futhark);
+        // An explicit mismatching interp is kept (and refused by run_gpu).
+        let (interp, _, _) = parse_gpu_args(r#"{"input":"1","interp":"python"}"#, "torch").unwrap();
+        assert_eq!(interp, Interp::Python);
+        assert!(parse_gpu_args(r#"{"session":"x"}"#, "torch").unwrap_err().contains("gpu:torch"));
         assert_eq!(Interp::parse("pytorch").unwrap(), Interp::Torch);
         assert_eq!(Interp::parse("python-torch").unwrap(), Interp::Torch);
         assert_eq!(Interp::Torch.default_session(), "torch");

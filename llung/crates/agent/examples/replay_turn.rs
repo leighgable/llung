@@ -73,6 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &places,
         protocol,
         &[],
+        &[],
         &view,
         &trigger_text,
         &[],

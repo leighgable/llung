@@ -11,20 +11,25 @@
 //   Application Support/llung/runs`). Point it at an external drive for
 //   big checkpoints.
 // * data      — read-only input directories (CSV files, teacher traces).
+// * rw        — extra read/write/exec directories (e.g. `experiments/`
+//   in the workspace, a second scratch drive). Like runs: writable in
+//   every sandbox without a prompt, and host tools may read and edit
+//   there. A list — add as many as needed.
 //
 // Resolution, per role, first match wins:
 //
 //   1. a runtime change from the operator (`/workspace`, `/runs`,
 //      `/data` in the tui — also saved, see 3)
-//   2. environment: LLUNG_WORKSPACE, LLUNG_RUNS_DIR, LLUNG_RO_BINDS
+//   2. environment: LLUNG_WORKSPACE, LLUNG_RUNS_DIR, LLUNG_RO_BINDS,
+//      LLUNG_RW_BINDS
 //      (dev shells / Nix wrappers; GUI apps on macOS and iOS never see
 //      a shell environment, so nothing may depend on these)
 //   3. the saved settings file `<config dir>/llung/places.json`
 //      (machine-local on purpose: paths mean nothing on another device)
 //   4. the platform default
 //
-// Data directories are the union of 2 and 3 (minus any the operator
-// removed at runtime).
+// Data and rw directories are the union of 2 and 3 (minus any the
+// operator removed at runtime).
 //
 // Hot swapping: the resolved set lives in a process-global snapshot with
 // a generation counter. Agents compare generations at the start of each
@@ -72,6 +77,8 @@ pub struct Places {
     pub workspace: Place,
     pub runs: Place,
     pub data: Vec<Place>,
+    /// Extra read/write/exec directories (see the module docs).
+    pub rw: Vec<Place>,
     /// Bumped on every change to the global snapshot. 0 for fixed sets.
     pub generation: u64,
 }
@@ -87,8 +94,18 @@ impl Places {
                 .into_iter()
                 .map(|path| Place { path, source: Source::Command })
                 .collect(),
+            rw: Vec::new(),
             generation: 0,
         }
+    }
+
+    /// Add extra read/write/exec directories to a fixed set.
+    pub fn with_rw(mut self, rw: Vec<PathBuf>) -> Self {
+        self.rw = rw
+            .into_iter()
+            .map(|path| Place { path, source: Source::Command })
+            .collect();
+        self
     }
 
     pub fn workspace(&self) -> &Path {
@@ -132,17 +149,30 @@ impl Places {
             .collect()
     }
 
-    /// Everything an agent may read: workspace, runs, data.
+    /// Extra rw directories that currently exist (missing ones are
+    /// skipped, like data dirs).
+    pub fn rw_dirs(&self) -> Vec<PathBuf> {
+        self.rw
+            .iter()
+            .filter(|p| p.path.is_dir())
+            .map(|p| p.path.clone())
+            .collect()
+    }
+
+    /// Everything an agent may read: workspace, runs, rw, data.
     pub fn readable_roots(&self) -> Vec<PathBuf> {
         let mut roots = vec![self.workspace.path.clone(), self.runs.path.clone()];
+        roots.extend(self.rw_dirs());
         roots.extend(self.data_dirs());
         roots
     }
 
     /// Where host-side agent writes (the edit tool) may land: the
-    /// workspace and runs. Never data.
+    /// workspace, runs, and rw dirs. Never data.
     pub fn writable_roots(&self) -> Vec<PathBuf> {
-        vec![self.workspace.path.clone(), self.runs.path.clone()]
+        let mut roots = vec![self.workspace.path.clone(), self.runs.path.clone()];
+        roots.extend(self.rw_dirs());
+        roots
     }
 
     /// Resolve an agent-named path for READING: relative paths resolve
@@ -171,8 +201,18 @@ impl Places {
         crate::paths::agent_readable_in(path, self.workspace(), &self.writable_roots()).map_err(
             |e| {
                 if e.starts_with("outside:") {
+                    let rw = self.rw_dirs();
+                    let rw = if rw.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            ", rw {}",
+                            rw.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+                        )
+                    };
                     format!(
-                        "'{path}' is outside where this agent may write (workspace {}, runs {})",
+                        "'{path}' is outside where this agent may write (workspace {}, runs {}{rw}). \
+                         The operator can add its directory with /rw add <dir>.",
                         self.workspace().display(),
                         self.runs().display()
                     )
@@ -194,8 +234,17 @@ impl Places {
                 data.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
             )
         };
+        let rw = self.rw_dirs();
+        let rw = if rw.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "rw {}, ",
+                rw.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+            )
+        };
         format!(
-            "workspace {}, runs {}, {data}",
+            "workspace {}, runs {}, {rw}{data}",
             self.workspace().display(),
             self.runs().display()
         )
@@ -222,6 +271,14 @@ impl Places {
                 }
             ),
         ];
+        for d in &self.rw {
+            lines.push(format!(
+                "rw         {}  ({}){}",
+                d.path.display(),
+                d.source.label(),
+                state(&d.path)
+            ));
+        }
         if self.data.is_empty() {
             lines.push("data       (none — /data add <dir>)".into());
         }
@@ -266,8 +323,25 @@ impl Places {
                 out.push(format!("data directory removed: {}", p.display()));
             }
         }
+        let old: Vec<&PathBuf> = self.rw.iter().map(|p| &p.path).collect();
+        let new: Vec<&PathBuf> = newer.rw.iter().map(|p| &p.path).collect();
+        for p in &new {
+            if !old.contains(p) {
+                out.push(format!("rw directory added (read/write/exec): {}", p.display()));
+            }
+        }
+        for p in &old {
+            if !new.contains(p) {
+                out.push(format!("rw directory removed: {}", p.display()));
+            }
+        }
         out
     }
+}
+
+/// Colon-joined paths (the `$LLUNG_RW_DIRS` sandbox variable).
+pub fn join_paths(paths: &[PathBuf]) -> String {
+    paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(":")
 }
 
 // ---------------------------------------------------------------- layers
@@ -281,6 +355,8 @@ pub struct SavedPlaces {
     pub runs: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rw: Vec<PathBuf>,
 }
 
 impl SavedPlaces {
@@ -310,6 +386,7 @@ pub struct EnvPlaces {
     pub workspace: Option<PathBuf>,
     pub runs: Option<PathBuf>,
     pub data: Vec<PathBuf>,
+    pub rw: Vec<PathBuf>,
 }
 
 impl EnvPlaces {
@@ -324,6 +401,7 @@ impl EnvPlaces {
             workspace: var("LLUNG_WORKSPACE"),
             runs: var("LLUNG_RUNS_DIR"),
             data: crate::paths::parse_ro_binds(std::env::var("LLUNG_RO_BINDS").ok().as_deref()),
+            rw: crate::paths::parse_ro_binds(std::env::var("LLUNG_RW_BINDS").ok().as_deref()),
         }
     }
 }
@@ -335,6 +413,8 @@ struct Overrides {
     runs: Option<PathBuf>,
     /// Data dirs removed at runtime that the environment still lists.
     hidden_data: Vec<PathBuf>,
+    /// Rw dirs removed at runtime that the environment still lists.
+    hidden_rw: Vec<PathBuf>,
 }
 
 /// A requested change (the tui's `/workspace`, `/runs`, `/data`).
@@ -346,6 +426,8 @@ pub enum Change {
     Runs(Option<String>),
     AddData(String),
     RemoveData(String),
+    AddRw(String),
+    RemoveRw(String),
 }
 
 /// All inputs to resolution. Pure: [`Layers::resolve`] has no I/O, so
@@ -402,7 +484,20 @@ impl Layers {
             }
             data.push(Place { path: p.clone(), source });
         }
-        Places { workspace, runs, data, generation }
+        let mut rw: Vec<Place> = Vec::new();
+        let candidates = self
+            .saved
+            .rw
+            .iter()
+            .map(|p| (p, Source::Saved))
+            .chain(self.env.rw.iter().map(|p| (p, Source::Env("LLUNG_RW_BINDS"))));
+        for (p, source) in candidates {
+            if self.overrides.hidden_rw.contains(p) || rw.iter().any(|d| &d.path == p) {
+                continue;
+            }
+            rw.push(Place { path: p.clone(), source });
+        }
+        Places { workspace, runs, data, rw, generation }
     }
 
     /// Apply an operator change. Returns warnings (e.g. an env var that
@@ -420,6 +515,14 @@ impl Layers {
                          the agent's scratch area",
                         dir.display(),
                         current.runs().display()
+                    ));
+                }
+                if let Some(rw) = current.rw.iter().find(|d| dir.starts_with(&d.path)) {
+                    return Err(format!(
+                        "{} is inside the rw directory {} — the workspace must not live where \
+                         the agent writes without approval",
+                        dir.display(),
+                        rw.path.display()
                     ));
                 }
                 if self.env.workspace.is_some() {
@@ -474,6 +577,12 @@ impl Layers {
                 if current.data.iter().any(|d| d.path == dir) {
                     return Err(format!("{} is already a data directory", dir.display()));
                 }
+                if current.rw.iter().any(|d| d.path == dir) {
+                    return Err(format!(
+                        "{} is an rw directory — /rw rm it first",
+                        dir.display()
+                    ));
+                }
                 if current.workspace().starts_with(&dir) {
                     warnings.push(format!(
                         "{} contains the workspace — the workspace stays as it is (the deeper \
@@ -505,6 +614,65 @@ impl Layers {
                     self.overrides.hidden_data.push(found);
                     warnings.push(
                         "that directory comes from LLUNG_RO_BINDS; it is hidden for this \
+                         session and returns at the next launch"
+                            .into(),
+                    );
+                }
+            }
+            Change::AddRw(raw) => {
+                let dir = existing_dir(&raw, &self.launch_dir)?;
+                if current.rw.iter().any(|d| d.path == dir) {
+                    return Err(format!("{} is already an rw directory", dir.display()));
+                }
+                if dir == current.runs() {
+                    return Err(format!("{} is the runs directory (already writable)", dir.display()));
+                }
+                if current.data.iter().any(|d| d.path == dir) {
+                    return Err(format!(
+                        "{} is a read-only data directory — /data rm it first",
+                        dir.display()
+                    ));
+                }
+                if current.workspace().starts_with(&dir) {
+                    return Err(format!(
+                        "{} contains the workspace — rw directories are writable without \
+                         approval, so they must not contain your code (pick a subdirectory, \
+                         e.g. experiments/)",
+                        dir.display()
+                    ));
+                }
+                if let Some(d) = current.data_dirs().iter().find(|d| dir.starts_with(d)) {
+                    warnings.push(format!(
+                        "{} is inside the read-only data directory {} — it stays writable \
+                         (the deeper mount wins)",
+                        dir.display(),
+                        d.display()
+                    ));
+                }
+                self.overrides.hidden_rw.retain(|p| p != &dir);
+                if !self.env.rw.contains(&dir) {
+                    self.saved.rw.push(dir);
+                }
+            }
+            Change::RemoveRw(raw) => {
+                let expanded = absolutize(&raw, &self.launch_dir);
+                let canonical = expanded.canonicalize().unwrap_or_else(|_| expanded.clone());
+                let Some(found) = current
+                    .rw
+                    .iter()
+                    .map(|d| d.path.clone())
+                    .find(|p| p == &expanded || p == &canonical)
+                else {
+                    return Err(format!(
+                        "{} is not an rw directory (see /places)",
+                        expanded.display()
+                    ));
+                };
+                self.saved.rw.retain(|p| p != &found);
+                if self.env.rw.contains(&found) {
+                    self.overrides.hidden_rw.push(found);
+                    warnings.push(
+                        "that directory comes from LLUNG_RW_BINDS; it is hidden for this \
                          session and returns at the next launch"
                             .into(),
                     );
@@ -761,6 +929,7 @@ mod tests {
             workspace: Some("/w".into()),
             runs: None,
             data: vec!["/d".into()],
+            rw: vec!["/x".into()],
         };
         s.save(&path).unwrap();
         assert_eq!(SavedPlaces::load(&path).unwrap(), s);
@@ -792,6 +961,51 @@ mod tests {
         assert!(p.writable(runs.join("r.txt").to_str().unwrap()).is_ok());
         let err = p.writable(data.join("d.csv").to_str().unwrap()).unwrap_err();
         assert!(err.contains("outside where this agent may write"), "{err}");
+    }
+
+    #[test]
+    fn rw_dirs_are_readable_writable_and_listed() {
+        let t = TempDir::new("rw");
+        let mut l = layers(&t);
+        let exp = t.sub("launch/experiments");
+        let other = t.sub("other-scratch");
+        std::fs::write(exp.join("e.py"), "x").unwrap();
+        std::fs::write(other.join("o.txt"), "x").unwrap();
+
+        // Must not contain the workspace.
+        let err = l.apply(Change::AddRw(t.0.display().to_string())).unwrap_err();
+        assert!(err.contains("contains the workspace"), "{err}");
+
+        l.apply(Change::AddRw(exp.display().to_string())).unwrap();
+        l.apply(Change::AddRw(other.display().to_string())).unwrap();
+        assert!(l.apply(Change::AddRw(other.display().to_string())).is_err(), "no duplicates");
+        assert_eq!(l.saved().rw, vec![exp.clone(), other.clone()]);
+        // A data dir can't also be rw (and vice versa).
+        assert!(l.apply(Change::AddData(other.display().to_string())).is_err());
+
+        let p = l.resolve(1);
+        assert_eq!(p.rw_dirs(), vec![exp.clone(), other.clone()]);
+        assert!(p.writable(other.join("o.txt").to_str().unwrap()).is_ok());
+        assert!(p.readable(other.join("o.txt").to_str().unwrap()).is_ok());
+        assert!(p.describe().iter().any(|l| l.starts_with("rw") && l.contains("other-scratch")));
+
+        // The workspace can't move into an rw dir.
+        let err = l
+            .apply(Change::Workspace(Some(t.sub("other-scratch/ws").display().to_string())))
+            .unwrap_err();
+        assert!(err.contains("inside the rw directory"), "{err}");
+
+        // Env rw dirs: hidden on remove, not saved.
+        let env_dir = t.sub("env-rw");
+        l.env.rw = vec![env_dir.clone()];
+        assert_eq!(l.resolve(1).rw.len(), 3);
+        let warnings = l.apply(Change::RemoveRw(env_dir.display().to_string())).unwrap();
+        assert!(warnings[0].contains("LLUNG_RW_BINDS"));
+        l.apply(Change::RemoveRw(other.display().to_string())).unwrap();
+        let q = l.resolve(2);
+        assert_eq!(q.rw_dirs(), vec![exp]);
+        assert!(q.writable(other.join("o.txt").to_str().unwrap()).is_err());
+        assert!(p.diff(&q).iter().any(|c| c.contains("rw directory removed")));
     }
 
     #[test]

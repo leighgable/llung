@@ -45,6 +45,11 @@ pub struct Completion {
     pub title: String,
     pub items: Vec<Item>,
     pub selected: usize,
+    /// Whether Enter accepts the selection. `false` for unsolicited
+    /// suggestions (the option-key list on an empty token after a
+    /// finished value): Enter then submits the line instead of
+    /// appending `backend=`. Tab always accepts.
+    pub enter_accepts: bool,
 }
 
 impl Completion {
@@ -73,8 +78,7 @@ pub fn for_input(text: &str, cursor: usize, dismissed_for: &str) -> Option<Compl
     }
     let (start, end) = token_span(text, cursor);
     let token = &text[start..end];
-    file_completion(text, token, start, end)
-        .or_else(|| spawn_completion(text, token, start, end))
+    file_completion(text, token, start, end).or_else(|| spawn_completion(text, token, start, end))
 }
 
 /// Byte span of the whitespace-delimited token under the cursor.
@@ -99,7 +103,7 @@ fn file_completion(text: &str, token: &str, start: usize, end: usize) -> Option<
     let token_idx = text[..start].split(' ').filter(|t| !t.is_empty()).count();
     let command_path = (matches!(command, "/attach" | "/plot" | "/workspace" | "/runs")
         && token_idx == 1)
-        || (command == "/data" && token_idx == 2);
+        || (matches!(command, "/data" | "/rw") && token_idx == 2);
     if !mention && !command_path {
         return None;
     }
@@ -109,14 +113,21 @@ fn file_completion(text: &str, token: &str, start: usize, end: usize) -> Option<
         .strip_prefix('@')
         .unwrap_or(token)
         .trim_start_matches('"');
-    // Require an absolute-ish anchor (`@`, `@/`, `@~`, `@"…`) so a bare
-    // word like `@plotter` (an agent mention) never opens the finder.
-    if !(raw.is_empty() || raw.starts_with('/') || raw.starts_with('~')) {
+    // Require a path anchor (`@`, `@/`, `@~`, `@.`, `@./`, `@../`, `@"…`)
+    // so a bare word like `@plotter` (an agent mention) never opens
+    // the finder.
+    if !(raw.is_empty() || raw.starts_with('/') || raw.starts_with('~') || is_cwd_relative(raw)) {
         return None;
     }
 
     let (lookup_dir, display_dir, frag) = split_path(raw)?;
-    let prefix = if mention { "@" } else if quoted { "\"" } else { "" };
+    let prefix = if mention {
+        "@"
+    } else if quoted {
+        "\""
+    } else {
+        ""
+    };
     let title = if mention {
         format!("mention · {display_dir}")
     } else {
@@ -140,7 +151,7 @@ pub fn for_path_field(text: &str) -> Option<Completion> {
             "",
             format!("file · {}/", cwd.display()),
         )
-    } else if text.starts_with('/') || text.starts_with('~') {
+    } else if text.starts_with('/') || text.starts_with('~') || is_cwd_relative(text) {
         let (lookup, display, frag) = split_path(text)?;
         (lookup, display, frag, String::new())
     } else {
@@ -195,7 +206,11 @@ fn list_dir(
             continue;
         };
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        let size = if is_dir { 0 } else { entry.metadata().map(|m| m.len()).unwrap_or(0) };
+        let size = if is_dir {
+            0
+        } else {
+            entry.metadata().map(|m| m.len()).unwrap_or(0)
+        };
         scored.push((score, is_dir, size, name));
         if scored.len() >= SCAN_CAP {
             break;
@@ -213,7 +228,11 @@ fn list_dir(
             let slash = if is_dir { "/" } else { "" };
             Item {
                 label: format!("{name}{slash}"),
-                detail: if is_dir { "dir".into() } else { human_size(size) },
+                detail: if is_dir {
+                    "dir".into()
+                } else {
+                    human_size(size)
+                },
                 replace: format!("{prefix}{display_dir}{name}{slash}"),
                 keep_open: is_dir,
             }
@@ -226,6 +245,7 @@ fn list_dir(
         title,
         items,
         selected: 0,
+        enter_accepts: true,
     })
 }
 
@@ -235,6 +255,24 @@ fn list_dir(
 /// keeps working with `expand_file_mentions`). `None` when the fragment
 /// isn't anchored to a directory we can list.
 fn split_path(raw: &str) -> Option<(String, String, &str)> {
+    if is_cwd_relative(raw) {
+        // `.` / `..` alone list that directory (as `./` / `../`); the
+        // replacement keeps the user's relative prefix, the lookup
+        // resolves against the launch directory.
+        let rel = match raw {
+            "." => "./",
+            ".." => "../",
+            r => r,
+        };
+        let cut = rel.rfind('/')? + 1;
+        let (dir, frag) = rel.split_at(cut);
+        let cwd = std::env::current_dir().ok()?;
+        let mut lookup = cwd.join(dir).to_string_lossy().into_owned();
+        if !lookup.ends_with('/') {
+            lookup.push('/');
+        }
+        return Some((lookup, dir.to_string(), frag));
+    }
     if raw.is_empty() || raw == "~" || raw.starts_with("~/") {
         let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
         let after = raw.strip_prefix('~').unwrap_or("");
@@ -246,6 +284,25 @@ fn split_path(raw: &str) -> Option<(String, String, &str)> {
     let cut = raw.rfind('/')? + 1;
     let (dir, frag) = raw.split_at(cut);
     Some((dir.to_string(), dir.to_string(), frag))
+}
+
+/// `.`, `..`, `./…`, `../…`: a path explicitly relative to the
+/// launch directory (pi-style `@./src/main.rs`).
+pub fn is_cwd_relative(raw: &str) -> bool {
+    matches!(raw, "." | "..") || raw.starts_with("./") || raw.starts_with("../")
+}
+
+/// Resolve a cwd-relative path (see [`is_cwd_relative`]) to an absolute
+/// one; anything else is only `~`-expanded. Agents and tools may run
+/// with a different working directory, so `./x` must not leak through.
+pub fn absolutize_cwd(raw: &str) -> String {
+    if is_cwd_relative(raw)
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        let p = cwd.join(raw);
+        return p.canonicalize().unwrap_or(p).to_string_lossy().into_owned();
+    }
+    shellexpand::tilde(raw).into_owned()
 }
 
 /// 950 → "950B", 3456 → "3.5kB", 1_234_567 → "1.2MB".
@@ -288,6 +345,7 @@ fn models_for(kind: BackendKind) -> &'static [(&'static str, &'static str)] {
             ("claude-sonnet-4-5", "default · balanced, 64k out"),
             ("claude-opus-4-5", "most capable"),
             ("claude-opus-4-1", "previous Opus"),
+            ("claude-opus-5-5", "extra capable Opus"),
             ("claude-haiku-4-5", "fast and cheap"),
         ],
     }
@@ -335,6 +393,9 @@ fn spawn_completion(text: &str, token: &str, start: usize, end: usize) -> Option
             title,
             items,
             selected: 0,
+            // An empty key fragment is a suggestion, not a choice:
+            // Enter must send the command, not add another option.
+            enter_accepts: !(keep_open && frag.is_empty()),
         })
     };
 
@@ -377,12 +438,22 @@ fn spawn_completion(text: &str, token: &str, start: usize, end: usize) -> Option
         // Key position: a bare fragment (or nothing) after the name
         // suggests the option keys; accepting one opens its value list.
         None => {
-            let keys: &[(&str, &str)] = &[
+            // Keys already present elsewhere on the line are not
+            // offered again (a duplicate `backend=` fails the command).
+            let keys: Vec<(&str, &str)> = [
                 ("backend=", "model server"),
                 ("model=", "model id (per backend)"),
                 ("thinking=", "reasoning effort"),
-            ];
-            build("spawn · options".into(), keys, token, "", "", true)
+            ]
+            .into_iter()
+            .filter(|(key, _)| {
+                !text[..start]
+                    .split(' ')
+                    .chain(text[end..].split(' '))
+                    .any(|t| t.starts_with(key))
+            })
+            .collect();
+            build("spawn · options".into(), &keys, token, "", "", true)
         }
         Some(_) => None,
     }
@@ -523,6 +594,21 @@ mod tests {
     }
 
     #[test]
+    fn used_keys_are_not_offered_and_enter_does_not_append_one() {
+        let text = "/agent spawn scout backend=anthropic model=claude-opus-5-5 ";
+        let c = for_input(text, text.len(), "").unwrap();
+        assert_eq!(labels(&c), vec!["thinking="]);
+        // Empty fragment: suggestion only, Enter submits.
+        assert!(!c.enter_accepts);
+        // Typed fragment: Enter accepts.
+        let text = "/agent spawn scout th";
+        assert!(for_input(text, text.len(), "").unwrap().enter_accepts);
+        // All keys used: no picker at all.
+        let text = "/agent spawn scout backend=kimi model=x thinking=high ";
+        assert!(for_input(text, text.len(), "").is_none());
+    }
+
+    #[test]
     fn spawn_completes_backend_values() {
         let text = "/agent spawn scout backend=lem";
         let c = for_input(text, text.len(), "").unwrap();
@@ -557,7 +643,10 @@ mod tests {
 
         let text = "/agent spawn scout backend=claude model=";
         let c = for_input(text, text.len(), "").unwrap();
-        assert!(labels(&c).contains(&agent::interface::ANTHROPIC_DEFAULT_MODEL), "{c:?}");
+        assert!(
+            labels(&c).contains(&agent::interface::ANTHROPIC_DEFAULT_MODEL),
+            "{c:?}"
+        );
         assert!(labels(&c).contains(&agent::interface::ANTHROPIC_COMPRESSOR_MODEL));
 
         // No backend typed yet: the default backend's single model.
@@ -623,7 +712,11 @@ mod tests {
         // filtered by the fragment — accepting the dir descends into it.
         let text = format!("plot @{}", dir.display());
         let c = for_input(&text, text.len(), "").unwrap();
-        let dir_item = c.items.iter().find(|i| i.label == "llung-completion-test/").unwrap();
+        let dir_item = c
+            .items
+            .iter()
+            .find(|i| i.label == "llung-completion-test/")
+            .unwrap();
         assert!(dir_item.keep_open);
         assert!(dir_item.replace.ends_with("llung-completion-test/"));
 
@@ -636,6 +729,38 @@ mod tests {
         assert!(for_input("hey @plotter", 12, "").is_none());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dot_paths_complete_against_the_launch_directory() {
+        // cwd during tests = the crate dir (has src/ and Cargo.toml).
+        for text in ["see @.", "see @./"] {
+            let c = for_input(text, text.len(), "").unwrap();
+            assert!(c.title.starts_with("mention · ./"), "{c:?}");
+            let src = c.items.iter().find(|i| i.label == "src/").unwrap();
+            assert_eq!(src.replace, "@./src/");
+            assert!(src.keep_open);
+        }
+        // Descend + fragment filter keep the relative prefix.
+        let text = "see @./src/complet";
+        let c = for_input(text, text.len(), "").unwrap();
+        assert_eq!(c.items[0].replace, "@./src/completion.rs");
+        // A finished relative file closes the picker.
+        let text = "see @./src/completion.rs";
+        assert!(for_input(text, text.len(), "").is_none());
+        // `..` lists the parent directory.
+        let text = "see @../";
+        let c = for_input(text, text.len(), "").unwrap();
+        assert!(c.items.iter().any(|i| i.replace == "@../tui/"), "{c:?}");
+        // Command paths too, without the `@`.
+        let text = "/attach ./Carg";
+        let c = for_input(text, text.len(), "").unwrap();
+        assert_eq!(c.items[0].replace, "./Cargo.toml");
+        // Relative paths resolve to absolute ones for agents/tools.
+        let abs = absolutize_cwd("./src/../Cargo.toml");
+        assert!(abs.starts_with('/') && abs.ends_with("/tui/Cargo.toml"), "{abs}");
+        // Dotted words that aren't paths stay unanchored.
+        assert!(for_input("hey @.x", 7, "").is_none());
     }
 
     #[test]
@@ -674,7 +799,11 @@ mod tests {
         assert_eq!(c.items[0].label, "src/");
         let c = for_path_field("src/").unwrap();
         assert!(c.title.contains("file · src/"), "{c:?}");
-        assert!(c.items.iter().all(|i| i.keep_open == i.label.ends_with('/')));
+        assert!(
+            c.items
+                .iter()
+                .all(|i| i.keep_open == i.label.ends_with('/'))
+        );
 
         // A fragment that resolves to an existing file is complete.
         assert!(for_path_field("Cargo.toml").is_none());

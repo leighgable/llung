@@ -71,6 +71,15 @@ pub async fn run(arguments_json: &str, places: &crate::places::Places) -> Result
     for dir in places.data_dirs() {
         sb.bind_ro(&dir, &dir);
     }
+    // Extra rw directories: read/write/exec at their own paths, no
+    // prompt (operator-approved via /rw add). Listed in $LLUNG_RW_DIRS.
+    let rw = places.rw_dirs();
+    for dir in &rw {
+        sb.bind_rw(dir, dir);
+    }
+    if !rw.is_empty() {
+        sb.setenv("LLUNG_RW_DIRS", crate::places::join_paths(&rw));
+    }
     // Runs: writable scratch. A chosen-but-missing runs dir (unmounted
     // drive) is reported in the output, not created.
     let mut runs_note = None;
@@ -262,6 +271,38 @@ mod tests {
         let read = read.expect("bound data is readable");
         assert!(read.contains("1949-01,112"), "got: {read}");
         assert!(write.is_err(), "bound data must be read-only: {write:?}");
+    }
+
+    /// Extra rw directories (`/rw add`): several at once, each
+    /// readable, writable and executable at its own path — including
+    /// one inside the otherwise read-only workspace.
+    #[tokio::test]
+    async fn rw_dirs_are_writable_and_executable() {
+        if skip_without_bwrap() {
+            return;
+        }
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("llung-bash-rw-{}", std::process::id()));
+        let a = base.join("experiments");
+        let b = std::env::temp_dir().join(format!("llung-bash-rw2-{}", std::process::id()));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let places = places_with(vec![], &base.join("runs-unused")).with_rw(vec![a.clone(), b.clone()]);
+        let cmd = format!(
+            "printf 'echo ran\\n' > {a}/x.sh && chmod +x {a}/x.sh && {a}/x.sh > {b}/out && cat {b}/out && echo \"$LLUNG_RW_DIRS\"",
+            a = a.display(),
+            b = b.display()
+        );
+        let out = run(&serde_json::json!({"cmd": cmd, "timeout_secs": 10}).to_string(), &places).await;
+        let written = std::fs::read_to_string(b.join("out")).ok();
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::remove_dir_all(&b).ok();
+        let out = out.expect("rw dirs are writable and executable");
+        assert!(out.contains("ran"), "{out}");
+        assert!(out.contains(&format!("{}:{}", a.display(), b.display())), "{out}");
+        assert_eq!(written.as_deref(), Some("ran\n"));
     }
 
     #[tokio::test]

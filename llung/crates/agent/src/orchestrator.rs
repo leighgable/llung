@@ -59,7 +59,8 @@ pub enum AgentStream {
 pub struct AgentLoopContext {
     pub config: AgentConfig,
     pub backend: Box<dyn Backend>,
-    pub compressor: HistoryCompressor,
+    /// Shared with the background compactor task.
+    pub compressor: std::sync::Arc<HistoryCompressor>,
     pub db: Database,
     pub cmd_tx: mpsc::Sender<NetworkCommand>,
     /// The ACTIVE topic: the one the current (or last) turn is on —
@@ -105,7 +106,37 @@ pub struct AgentLoopContext {
     /// Background compactor cache: (chain tip message id, flattened
     /// compressed view). When a turn's chain tip matches, the view is
     /// reused instead of rebuilding the summary tree synchronously.
-    view_cache: Option<(String, String)>,
+    /// Shared with the compactor task, which fills it off the loop.
+    view_cache: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+    /// The running background compaction, if any (see [`kick_compaction`]).
+    compaction_job: Option<tokio::task::JoinHandle<()>>,
+    /// The inbound event stream. Lives in the context (not just in
+    /// [`run_agent_loop`]) so a running turn can drain messages that
+    /// arrive mid-turn at safe points — "steering" (see
+    /// [`take_steering`]). A fresh context holds a closed channel;
+    /// `run_agent_loop` installs the real one.
+    pub events: mpsc::Receiver<NetworkEvent>,
+    /// Turns waiting to run, oldest first: addressed messages and
+    /// wake-ups. Mirrored in the DB inbox (`agent_inbox`), so a restart
+    /// resumes them. Same-topic items steer a running turn instead.
+    queue: std::collections::VecDeque<Admitted>,
+    /// Inbox ids the running turn answers (its trigger plus queued items
+    /// it absorbed as steering): removed from the DB when it ends.
+    turn_inbox_ids: Vec<String>,
+    /// Trigger and streamed-reply ids of the running turn, so a stopped
+    /// or timed-out turn can retract its preview and answer in place.
+    turn_trigger_id: Option<String>,
+    turn_reply_id: Option<String>,
+    /// Active wake-up watches (see `crate::watch`), persisted per agent.
+    watches: Vec<crate::watch::Watch>,
+    next_watch_id: u32,
+    /// What the agent is doing, shared with the UI ([`Self::status_handle`]).
+    status: crate::status::StatusHandle,
+    /// Wall-clock cap on one turn (`LLUNG_TURN_TIMEOUT_SECS`).
+    pub turn_timeout: std::time::Duration,
+    /// How long a permission prompt may stay unanswered before it counts
+    /// as denied (`LLUNG_PERMISSION_TIMEOUT_SECS`).
+    pub permission_timeout: std::time::Duration,
 }
 
 /// Commands the UI sends into a running agent loop (`/grant`).
@@ -120,12 +151,31 @@ pub enum AgentCommand {
     /// subscribes the agent's NETWORK to the topic; this tells the
     /// agent LOOP to stop filtering it out.
     JoinTopic { topic: String },
+    /// Abort the running turn (`/stop`). Queued messages and watches
+    /// stay; tool output streamed so far stays in the chat.
+    Stop,
 }
 
 /// How often the background compactor recompresses the agent's home
 /// branch between turns (OptChat's background compactor — the tree stays
 /// warm instead of being rebuilt synchronously per turn).
 const COMPACT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How often watches are checked (a few `stat`s each).
+const WATCH_POLL: std::time::Duration = std::time::Duration::from_secs(15);
+/// Inbox items whose turn was started this many times without
+/// finishing (the app died mid-turn each time) are dropped on restore.
+const MAX_INBOX_ATTEMPTS: u32 = 3;
+
+fn env_secs(var: &str, default: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        std::env::var(var)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|s| *s > 0)
+            .unwrap_or(default),
+    )
+}
 
 /// Upper bound on `zoom` re-asks per turn — the model must not be able
 /// to ping-pong context expansions forever.
@@ -198,12 +248,14 @@ impl AgentLoopContext {
         );
         kernel.pinned_keys.insert(supervisor.public_pin());
         let profile = crate::config::ModelProfile::for_backend(config.backend);
+        let status = crate::status::new_handle(&self_name);
+        crate::status::update(&status, |s| s.topic = topic.clone());
         Self {
             profile,
             last_published_image: None,
             config,
             backend,
-            compressor,
+            compressor: std::sync::Arc::new(compressor),
             db,
             cmd_tx,
             topics: vec![topic.clone()],
@@ -218,29 +270,392 @@ impl AgentLoopContext {
             wasm_tx: agent_rt::spawn_wasm_worker(),
             stream_tx,
             perm_tx,
-            view_cache: None,
+            view_cache: Default::default(),
+            compaction_job: None,
+            events: mpsc::channel(1).1,
+            queue: std::collections::VecDeque::new(),
+            turn_inbox_ids: Vec::new(),
+            turn_trigger_id: None,
+            turn_reply_id: None,
+            watches: Vec::new(),
+            next_watch_id: 1,
+            status,
+            turn_timeout: env_secs("LLUNG_TURN_TIMEOUT_SECS", 2 * 3600),
+            permission_timeout: env_secs("LLUNG_PERMISSION_TIMEOUT_SECS", 15 * 60),
         }
     }
+
+    /// Live status for the UI (`/status`, the status row). Readable
+    /// while a turn runs — the loop itself is busy then.
+    pub fn status_handle(&self) -> crate::status::StatusHandle {
+        self.status.clone()
+    }
+}
+
+/// Spawn [`run_agent_loop`] under supervision: if the loop task panics
+/// (outside a turn — turn panics are caught), the panic is logged and
+/// the agent's status says so instead of the agent silently vanishing.
+pub fn spawn_agent_loop(
+    ctx: AgentLoopContext,
+    event_rx: mpsc::Receiver<NetworkEvent>,
+    cmd_rx: mpsc::Receiver<AgentCommand>,
+) -> tokio::task::JoinHandle<()> {
+    let status = ctx.status_handle();
+    let name = ctx.self_name.clone();
+    tokio::spawn(async move {
+        if let Err(e) = tokio::spawn(run_agent_loop(ctx, event_rx, cmd_rx)).await {
+            let msg = if e.is_panic() {
+                panic_message(e.into_panic().as_ref())
+            } else {
+                "cancelled".into()
+            };
+            tracing::error!(agent = %name, "agent loop died: {msg}");
+            crate::status::update(&status, |s| {
+                s.phase = crate::status::Phase::Crashed(msg.clone());
+                s.phase_since = std::time::Instant::now();
+                s.turn_since = None;
+            });
+        }
+    })
+}
+
+/// A panic payload as text.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into())
 }
 
 pub async fn run_agent_loop(
     mut ctx: AgentLoopContext,
-    mut event_rx: mpsc::Receiver<NetworkEvent>,
+    event_rx: mpsc::Receiver<NetworkEvent>,
     mut cmd_rx: mpsc::Receiver<AgentCommand>,
 ) {
     // Resolve the sandbox runtime now, in the background, so the first
     // tool call doesn't pay for it (seconds on a cold Nix host).
     tokio::task::spawn_blocking(crate::sandbox::warm_up);
 
+    // Turns drain this receiver themselves at tool-step boundaries
+    // (steering), so it moves into the context.
+    ctx.events = event_rx;
+    // Watches and unanswered messages from before a restart.
+    restore_durable_state(&mut ctx);
+    let watchdog = tokio::spawn(watchdog(ctx.status_handle()));
+
     // Background compactor: recompress the home branch periodically so
     // turns find a warm cache instead of rebuilding the tree inline.
     let mut compaction = tokio::time::interval(COMPACT_INTERVAL);
     compaction.tick().await; // first tick is immediate; skip it
+    let mut watch_tick = tokio::time::interval(WATCH_POLL);
+    watch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Commands that arrived mid-turn and need the context: run after it.
+    let mut pending_cmds: Vec<AgentCommand> = Vec::new();
     loop {
+        for cmd in std::mem::take(&mut pending_cmds) {
+            handle_agent_command(&mut ctx, cmd).await;
+        }
+        if let Some(admitted) = ctx.queue.pop_front() {
+            run_turn(&mut ctx, admitted, &mut cmd_rx, &mut pending_cmds).await;
+            // Our own replies moved the branch tip: re-warm the view
+            // while idle, so the next turn starts without compressing.
+            kick_compaction(&mut ctx);
+            continue;
+        }
         tokio::select! {
-            Some(event) = event_rx.recv() => handle_event(&mut ctx, event).await,
+            event = ctx.events.recv() => match event {
+                Some(event) => {
+                    if let Some(admitted) = admit(&mut ctx, event) {
+                        enqueue(&mut ctx, admitted);
+                    }
+                }
+                // The network stack is gone: nothing can reach us.
+                None => break,
+            },
             Some(cmd) = cmd_rx.recv() => handle_agent_command(&mut ctx, cmd).await,
-            _ = compaction.tick() => background_compact(&mut ctx).await,
+            _ = compaction.tick() => kick_compaction(&mut ctx),
+            _ = watch_tick.tick() => check_watches(&mut ctx).await,
+        }
+    }
+    watchdog.abort();
+    tracing::info!(agent = %ctx.self_name, "agent loop ended (network closed)");
+}
+
+/// How a supervised turn ended.
+enum TurnOutcome {
+    Done,
+    Stopped,
+    TimedOut,
+    Panicked(String),
+}
+
+/// Run one queued turn under supervision: bounded by the turn timeout,
+/// stoppable with [`AgentCommand::Stop`], and a panic inside it is
+/// caught and reported instead of killing the agent. The DB inbox entry
+/// is removed however the turn ended (a poison message must not replay).
+async fn run_turn(
+    ctx: &mut AgentLoopContext,
+    admitted: Admitted,
+    cmd_rx: &mut mpsc::Receiver<AgentCommand>,
+    pending_cmds: &mut Vec<AgentCommand>,
+) {
+    use futures::FutureExt as _;
+    if let Some(id) = &admitted.inbox_id {
+        let _ = ctx.db.inbox_attempt(&ctx.self_being_id, id);
+    }
+    ctx.turn_inbox_ids = admitted.inbox_id.iter().cloned().collect();
+    ctx.turn_trigger_id = None;
+    ctx.turn_reply_id = None;
+    let queued = ctx.queue.len();
+    crate::status::update(&ctx.status, |s| {
+        s.turn_since = Some(std::time::Instant::now());
+        s.step = 0;
+        s.topic = admitted.topic.clone();
+        s.queued = queued;
+    });
+    let limit = ctx.turn_timeout;
+    let status = ctx.status.clone();
+    let outcome = {
+        let turn = std::panic::AssertUnwindSafe(take_turn(&mut *ctx, admitted)).catch_unwind();
+        let turn = tokio::time::timeout(limit, turn);
+        tokio::pin!(turn);
+        loop {
+            tokio::select! {
+                r = &mut turn => break match r {
+                    Err(_) => TurnOutcome::TimedOut,
+                    Ok(Err(panic)) => TurnOutcome::Panicked(panic_message(panic.as_ref())),
+                    Ok(Ok(())) => TurnOutcome::Done,
+                },
+                Some(cmd) = cmd_rx.recv() => match cmd {
+                    AgentCommand::Stop => break TurnOutcome::Stopped,
+                    // Answerable without the context (the turn holds it).
+                    AgentCommand::ListGrants { respond } => {
+                        let _ = respond.send(crate::status::snapshot(&status).standing);
+                    }
+                    other => pending_cmds.push(other),
+                },
+            }
+        }
+    };
+    let phase = crate::status::snapshot(&ctx.status).phase.label();
+    let notice = match &outcome {
+        TurnOutcome::Done => None,
+        TurnOutcome::Stopped => Some("⏹ stopped by the operator.".to_string()),
+        TurnOutcome::TimedOut => Some(format!(
+            "⚠ I gave up on this turn after {} (I was {phase}). Ask again, or raise \
+             LLUNG_TURN_TIMEOUT_SECS.",
+            crate::status::human_duration(limit)
+        )),
+        TurnOutcome::Panicked(msg) => Some(format!("⚠ my turn crashed ({msg}); it is in the log.")),
+    };
+    if let Some(notice) = notice {
+        match &outcome {
+            TurnOutcome::Panicked(msg) => tracing::error!(agent = %ctx.self_name, "turn panicked: {msg}"),
+            _ => tracing::warn!(agent = %ctx.self_name, "turn ended early: {notice}"),
+        }
+        if let Some(reply_id) = ctx.turn_reply_id.clone() {
+            let _ = ctx
+                .stream_tx
+                .send(AgentStream::Retract {
+                    topic: ctx.topic.clone(),
+                    message_id: reply_id,
+                })
+                .await;
+        }
+        let parent = ctx.turn_trigger_id.clone();
+        if let Err(e) = publish_agent_text_on(ctx, parent, notice.clone(), None).await {
+            tracing::error!("failed to publish turn notice: {e}");
+        }
+        crate::status::update(&ctx.status, |s| s.last_error = Some(notice));
+    }
+    for id in std::mem::take(&mut ctx.turn_inbox_ids) {
+        let _ = ctx.db.inbox_remove(&ctx.self_being_id, &id);
+    }
+    let queued = ctx.queue.len();
+    crate::status::update(&ctx.status, |s| {
+        s.turn_since = None;
+        s.queued = queued;
+    });
+    crate::status::set_phase(&ctx.status, crate::status::Phase::Idle);
+}
+
+/// Queue a turn, durably when the message has an id.
+fn enqueue(ctx: &mut AgentLoopContext, admitted: Admitted) {
+    if let Some(id) = &admitted.inbox_id {
+        if let Err(e) = ctx
+            .db
+            .inbox_push(&ctx.self_being_id, id, &admitted.topic, &admitted.text)
+        {
+            tracing::warn!("inbox persist failed: {e}");
+        }
+    }
+    ctx.queue.push_back(admitted);
+    let queued = ctx.queue.len();
+    crate::status::update(&ctx.status, |s| s.queued = queued);
+}
+
+/// Reload what must survive a restart: watches, and messages that
+/// never got their turn (oldest first). A message whose turn was cut
+/// short repeatedly (the app died during it) is dropped.
+fn restore_durable_state(ctx: &mut AgentLoopContext) {
+    let agent = ctx.self_being_id.clone();
+    match ctx.db.watch_load(&agent) {
+        Ok(specs) => {
+            for spec in specs {
+                match serde_json::from_str::<crate::watch::Watch>(&spec) {
+                    Ok(w) => ctx.watches.push(w),
+                    Err(e) => tracing::warn!("unreadable watch dropped: {e}"),
+                }
+            }
+        }
+        Err(e) => tracing::warn!("watches not restored: {e}"),
+    }
+    ctx.next_watch_id = ctx
+        .watches
+        .iter()
+        .filter_map(|w| w.id.trim_start_matches('w').parse::<u32>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    for w in &ctx.watches {
+        if !ctx.topics.contains(&w.topic) {
+            ctx.topics.push(w.topic.clone());
+        }
+    }
+    let items = ctx.db.inbox_load(&agent).unwrap_or_default();
+    for (id, topic, text, attempts) in items {
+        if attempts >= MAX_INBOX_ATTEMPTS {
+            tracing::warn!(agent = %ctx.self_name, %id, "inbox item dropped after {attempts} interrupted turns");
+            let _ = ctx.db.inbox_remove(&agent, &id);
+            continue;
+        }
+        let structured = ctx.db.get_message(&id).ok().flatten();
+        if !ctx.topics.contains(&topic) {
+            ctx.topics.push(topic.clone());
+        }
+        ctx.queue.push_back(Admitted {
+            topic,
+            text,
+            structured,
+            inbox_id: Some(id),
+        });
+    }
+    if !ctx.watches.is_empty() || !ctx.queue.is_empty() {
+        tracing::info!(
+            agent = %ctx.self_name,
+            watches = ctx.watches.len(),
+            queued = ctx.queue.len(),
+            "restored durable state"
+        );
+    }
+    sync_status(ctx);
+}
+
+/// Copy the watch list, queue length and standing grants into the
+/// shared status.
+fn sync_status(ctx: &AgentLoopContext) {
+    let now = crate::watch::now_secs();
+    let watches: Vec<String> = ctx.watches.iter().map(|w| w.describe(now)).collect();
+    let standing: Vec<String> = ctx
+        .kernel
+        .standing_grants
+        .iter()
+        .filter(|g| g.agent_id == ctx.self_being_id)
+        .map(|g| g.effect.clone())
+        .collect();
+    let queued = ctx.queue.len();
+    crate::status::update(&ctx.status, |s| {
+        s.watches = watches;
+        s.standing = standing;
+        s.queued = queued;
+    });
+}
+
+/// Fire due watches: each wake-up is published to the chat (a system
+/// line, so everyone sees why the agent speaks up) and queued as a turn
+/// whose trigger is that line.
+async fn check_watches(ctx: &mut AgentLoopContext) {
+    if ctx.watches.is_empty() {
+        return;
+    }
+    let now = crate::watch::now_secs();
+    let mut wakes = Vec::new();
+    let mut keep = Vec::new();
+    for mut w in std::mem::take(&mut ctx.watches) {
+        match w.poll(now, |p| p.exists()) {
+            Some(wake) => {
+                if wake.done {
+                    let _ = ctx.db.watch_delete(&ctx.self_being_id, &w.id);
+                } else {
+                    persist_watch(ctx, &w);
+                    keep.push(w);
+                }
+                wakes.push(wake);
+            }
+            None => keep.push(w),
+        }
+    }
+    ctx.watches = keep;
+    for wake in wakes {
+        tracing::info!(agent = %ctx.self_name, watch = %wake.watch.id, reason = ?wake.reason, "watch fired");
+        let topic = wake.watch.topic.clone();
+        let notice = crate::watch::wake_notice(&ctx.self_name, &wake);
+        // Hung off the topic's tip: the wake-up turn's context chain is
+        // the conversation so far, not a lone root message.
+        let parent = ctx.db.load_dag().ok().and_then(|d| d.tip_of(&topic));
+        let structured = match publish_to(ctx, &topic, MessageKind::System, parent, notice, None).await {
+            Ok(msg) => Some(msg),
+            Err(e) => {
+                tracing::warn!("wake-up notice not published: {e}");
+                None
+            }
+        };
+        let inbox_id = structured.as_ref().map(|m| m.id.clone());
+        enqueue(
+            ctx,
+            Admitted {
+                topic,
+                text: crate::watch::wake_text(&wake, now),
+                structured,
+                inbox_id,
+            },
+        );
+    }
+    sync_status(ctx);
+}
+
+fn persist_watch(ctx: &AgentLoopContext, w: &crate::watch::Watch) {
+    match serde_json::to_string(w) {
+        Ok(spec) => {
+            if let Err(e) = ctx.db.watch_save(&ctx.self_being_id, &w.id, &spec) {
+                tracing::warn!("watch persist failed: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("watch encode failed: {e}"),
+    }
+}
+
+/// Logs turns that look stuck (one phase for far too long). It only
+/// reads the shared status: a hung await can't stop it from reporting.
+async fn watchdog(status: crate::status::StatusHandle) {
+    use crate::status::Phase;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    let mut warned_for: Option<std::time::Instant> = None;
+    loop {
+        tick.tick().await;
+        let s = crate::status::snapshot(&status);
+        let limit = match &s.phase {
+            Phase::Idle | Phase::Crashed(_) => continue,
+            Phase::Thinking => 10 * 60,
+            Phase::Compressing => 15 * 60,
+            Phase::AwaitingPermission(_) => 10 * 60,
+            Phase::Tool(_) => 20 * 60,
+        };
+        let stuck_for = s.phase_since.elapsed();
+        if stuck_for.as_secs() >= limit && warned_for != Some(s.phase_since) {
+            warned_for = Some(s.phase_since);
+            tracing::warn!(agent = %s.name, "turn may be stuck: {}", s.summary());
         }
     }
 }
@@ -263,6 +678,7 @@ async fn handle_agent_command(ctx: &mut AgentLoopContext, cmd: AgentCommand) {
                 &ctx.self_being_id,
                 &ctx.kernel,
             );
+            sync_status(ctx);
         }
         AgentCommand::Revoke { effect } => {
             if ctx.kernel.revoke_standing(&ctx.self_being_id.clone(), &effect) {
@@ -273,6 +689,7 @@ async fn handle_agent_command(ctx: &mut AgentLoopContext, cmd: AgentCommand) {
                 &ctx.self_being_id,
                 &ctx.kernel,
             );
+            sync_status(ctx);
         }
         AgentCommand::ListGrants { respond } => {
             let effects: Vec<String> = ctx
@@ -290,22 +707,45 @@ async fn handle_agent_command(ctx: &mut AgentLoopContext, cmd: AgentCommand) {
                 ctx.topics.push(topic);
             }
         }
+        // No turn running (a running turn handles Stop in `run_turn`).
+        AgentCommand::Stop => {}
     }
 }
 
-/// One inbound network event: persist, gate, and maybe take a turn.
+/// An inbound message that passed the gates: persisted, conversational,
+/// and addressed to this agent — it earns a turn (or steers one).
+struct Admitted {
+    topic: String,
+    text: String,
+    structured: Option<ChatMessage>,
+    /// Key in the durable inbox (the message id); `None` for raw-text
+    /// peers, whose messages have no id.
+    inbox_id: Option<String>,
+}
+
+/// One inbound network event: persist, gate, and maybe take a turn
+/// right away (tests; the loop queues via [`enqueue`] instead).
+#[cfg(test)]
 async fn handle_event(ctx: &mut AgentLoopContext, event: NetworkEvent) {
+    if let Some(admitted) = admit(ctx, event) {
+        take_turn(ctx, admitted).await;
+    }
+}
+
+/// Persist an inbound event and decide whether it addresses this agent.
+/// Sync: used both between turns and mid-turn (steering drain).
+fn admit(ctx: &mut AgentLoopContext, event: NetworkEvent) -> Option<Admitted> {
     let NetworkEvent::MessageReceived {
         topic,
         sender,
         data,
     } = event
     else {
-        return;
+        return None;
     };
 
     if !ctx.topics.contains(&topic) || sender.to_base58() == ctx.self_being_id {
-        return;
+        return None;
     }
 
     let Incoming::Message {
@@ -314,7 +754,7 @@ async fn handle_event(ctx: &mut AgentLoopContext, event: NetworkEvent) {
         structured,
     } = decode_incoming(&data, &topic)
     else {
-        return;
+        return None;
     };
 
     // Persist structured messages so they join the DAG history the
@@ -331,21 +771,39 @@ async fn handle_event(ctx: &mut AgentLoopContext, event: NetworkEvent) {
     // backend. Tool traffic, notes, and system announcements stay
     // silent; the @mention gate below keeps media from chattering.
     if !kind_responds(&kind) {
-        return;
+        return None;
     }
 
     // Gate: only spend a turn when addressed. Whether the turn is a
     // plain reply or a tool call is decided by the model's output.
     if !is_addressed(&text, &ctx.config.name) {
-        return;
+        return None;
     }
 
+    let inbox_id = structured.as_ref().map(|m| m.id.clone());
+    Some(Admitted {
+        topic,
+        text,
+        structured,
+        inbox_id,
+    })
+}
+
+/// Run one turn for an admitted message.
+async fn take_turn(ctx: &mut AgentLoopContext, admitted: Admitted) {
+    let Admitted {
+        topic,
+        text,
+        structured,
+        ..
+    } = admitted;
     // Turns run one at a time per agent, so the active topic can simply
     // follow the turn: replies, streams and tool traffic land on the
     // topic the trigger came from (and the compactor follows along).
     ctx.topic = topic;
 
     let trigger_id = id_of(&structured);
+    ctx.turn_trigger_id = trigger_id.clone();
     let trigger = structured.clone();
     refresh_places(ctx);
     resolve_tool_protocol(ctx).await;
@@ -356,6 +814,7 @@ async fn handle_event(ctx: &mut AgentLoopContext, event: NetworkEvent) {
     }
     if let Err(e) = result {
         tracing::error!("Agent turn failed: {e}");
+        crate::status::update(&ctx.status, |s| s.last_error = Some(e.to_string()));
         // Never go silent: a broken model backend (connection
         // refused, timeout, ...) must show up in the chat as an
         // error, not look like the agent is still "thinking".
@@ -422,23 +881,49 @@ fn refresh_places(ctx: &mut AgentLoopContext) {
     ctx.places = now;
 }
 
-/// Periodic self-compaction (OptChat's background compactor): compress
-/// the active topic's branch (the one the agent last spoke on) and warm
-/// the view cache. Errors never
-/// propagate — a failed compaction just means the next turn compresses
-/// synchronously, as before.
-async fn background_compact(ctx: &mut AgentLoopContext) {
+/// Background compactor (OptChat's): compress the active topic's branch
+/// (the one the agent last spoke on) in its OWN task and warm the view
+/// cache, so the agent loop stays responsive — compression of a long
+/// research topic is hundreds of summarizer calls. At most one job runs;
+/// a turn that needs the view waits for it (see [`compress_chain`]).
+/// Failures never propagate: the next turn just compresses inline.
+fn kick_compaction(ctx: &mut AgentLoopContext) {
+    if ctx.compaction_job.as_ref().is_some_and(|j| !j.is_finished()) {
+        return;
+    }
     let Ok(dag) = ctx.db.load_dag() else {
         return;
     };
     let Some(tip) = dag.tip_of(&ctx.topic) else {
         return;
     };
-    if ctx.view_cache.as_ref().is_some_and(|(t, _)| *t == tip) {
+    let cached = ctx.view_cache.lock().ok().and_then(|c| c.as_ref().map(|(t, _)| t.clone()));
+    if cached.as_deref() == Some(tip.as_str()) {
         return; // branch unchanged since the last compression
     }
     let messages: Vec<ChatMessage> = dag.context_chain(&tip).into_iter().cloned().collect();
-    let _ = compress_chain(ctx, &tip, &messages).await;
+    let compressor = ctx.compressor.clone();
+    let cache = ctx.view_cache.clone();
+    ctx.compaction_job = Some(tokio::spawn(async move {
+        let view = build_view(&compressor, &messages).await;
+        if let Ok(mut c) = cache.lock() {
+            *c = Some((tip, view));
+        }
+    }));
+}
+
+/// The budgeted history view of `messages`: verbatim when it fits,
+/// else the coarsest cut of the summary tree that does.
+async fn build_view(compressor: &HistoryCompressor, messages: &[ChatMessage]) -> String {
+    if let Some(view) = compressor.verbatim_view(messages) {
+        return view;
+    }
+    let tree = compressor.compress(messages).await;
+    // The OptChat view: the coarsest cut of the tree that fits the byte
+    // budget, newest-first. (The old code compared the ROOT summary's
+    // size against the budget — roots are always ≤ NODE bytes, so the
+    // view collapsed to a single summary line for the whole history.)
+    compressor.flatten_budgeted(&tree, compressor.context_budget)
 }
 
 /// Compress `messages` into the budgeted view, reusing the cached result
@@ -448,34 +933,44 @@ async fn compress_chain(
     tip_id: &str,
     messages: &[ChatMessage],
 ) -> String {
-    if let Some((cached_tip, view)) = &ctx.view_cache {
+    // A running background job has most of this tree in the summarizer
+    // memo (or is building exactly this view): let it finish instead
+    // of asking for the same summaries twice.
+    if let Some(job) = ctx.compaction_job.take() {
+        if !job.is_finished() {
+            crate::status::set_phase(&ctx.status, crate::status::Phase::Compressing);
+        }
+        let _ = job.await;
+    }
+    let cached = ctx.view_cache.lock().ok().and_then(|c| c.clone());
+    if let Some((cached_tip, view)) = cached {
         if cached_tip == tip_id {
-            return view.clone();
+            return view;
         }
     }
     // Fits as-is: no tree, no summarizer calls (the common case with a
     // frontier model's large budget).
     if let Some(view) = ctx.compressor.verbatim_view(messages) {
-        ctx.view_cache = Some((tip_id.to_string(), view.clone()));
+        store_view(ctx, tip_id, &view);
         return view;
     }
+    crate::status::set_phase(&ctx.status, crate::status::Phase::Compressing);
     let spinner = CompressorSpinner::new(ctx);
     if let Some(spinner) = &spinner {
         spinner.show().await;
     }
-    let tree = ctx.compressor.compress(messages).await;
+    let view = build_view(&ctx.compressor, messages).await;
     if let Some(spinner) = spinner {
         spinner.done().await;
     }
-    // The OptChat view: the coarsest cut of the tree that fits the byte
-    // budget, newest-first. (The old code compared the ROOT summary's
-    // size against the budget — roots are always ≤ NODE bytes, so the
-    // view collapsed to a single summary line for the whole history.)
-    let view = ctx
-        .compressor
-        .flatten_budgeted(&tree, ctx.compressor.context_budget);
-    ctx.view_cache = Some((tip_id.to_string(), view.clone()));
+    store_view(ctx, tip_id, &view);
     view
+}
+
+fn store_view(ctx: &AgentLoopContext, tip_id: &str, view: &str) {
+    if let Ok(mut c) = ctx.view_cache.lock() {
+        *c = Some((tip_id.to_string(), view.to_string()));
+    }
 }
 
 /// A transient `working` line attributed to the history compressor
@@ -592,6 +1087,82 @@ fn is_addressed(text: &str, agent_name: &str) -> bool {
     text.contains(&format!("@{agent_name}"))
 }
 
+/// A message that arrived while a turn was running, addressed to this
+/// agent on the turn's topic: delivered into the running turn at the
+/// next safe point (after a tool step) instead of waiting for its own
+/// turn — pi's "steering".
+struct Steer {
+    /// "sender: content", as in the trigger line.
+    text: String,
+    attachment: Option<Attachment>,
+}
+
+/// Drain everything that queued up during the turn so far. Non-addressed
+/// traffic is persisted as usual (it joins the history); addressed
+/// messages on the active topic become steering for this turn; addressed
+/// messages on other topics are deferred to their own turns. Never
+/// blocks: only events already in the channel are taken.
+fn take_steering(ctx: &mut AgentLoopContext) -> Vec<Steer> {
+    let mut steer = Vec::new();
+    // Queued turns for this topic (e.g. restored from the inbox, or a
+    // wake-up) are absorbed too: this turn answers them.
+    let mut admitted_now = Vec::new();
+    let mut rest = std::collections::VecDeque::new();
+    for item in std::mem::take(&mut ctx.queue) {
+        if item.topic == ctx.topic {
+            admitted_now.push(item);
+        } else {
+            rest.push_back(item);
+        }
+    }
+    ctx.queue = rest;
+    for item in &admitted_now {
+        if let Some(id) = &item.inbox_id {
+            ctx.turn_inbox_ids.push(id.clone());
+        }
+    }
+    while let Ok(event) = ctx.events.try_recv() {
+        let Some(admitted) = admit(ctx, event) else {
+            continue;
+        };
+        if admitted.topic != ctx.topic {
+            enqueue(ctx, admitted);
+            continue;
+        }
+        admitted_now.push(admitted);
+    }
+    for admitted in admitted_now {
+        steer.push(Steer {
+            attachment: admitted
+                .structured
+                .as_ref()
+                .and_then(|m| m.image_attachment().cloned()),
+            text: admitted.text,
+        });
+    }
+    if !steer.is_empty() {
+        tracing::info!(agent = %ctx.self_name, count = steer.len(), "steering messages delivered mid-turn");
+    }
+    let queued = ctx.queue.len();
+    crate::status::update(&ctx.status, |s| s.queued = queued);
+    steer
+}
+
+/// The block that tells the model about steering messages.
+fn steering_note(lines: &[String]) -> String {
+    let mut note = String::from(
+        "NEW MESSAGES arrived while you were working. They take priority \
+         over your current plan — adjust course accordingly (stop, change \
+         approach, or continue if they don't conflict):\n",
+    );
+    for line in lines {
+        note.push_str("- ");
+        note.push_str(line);
+        note.push('\n');
+    }
+    note
+}
+
 // build manifest, get grant, run through aukora
 async fn execute_secured_tool(
     ctx: &mut AgentLoopContext,
@@ -631,6 +1202,7 @@ async fn execute_secured_tool(
                     &ctx.self_being_id,
                     &ctx.kernel,
                 )?;
+                sync_status(ctx);
             }
             PermissionAnswer::Deny => {
                 ctx.kernel.record_denial(&manifest);
@@ -655,6 +1227,8 @@ async fn execute_secured_tool(
     if effect.tier == crate::effects::Tier::Host {
         let output = match effect.name {
             "show_image" => show_image(ctx, &arguments).await?,
+            "watch" => watch_tool(ctx, &arguments)?,
+            "unwatch" => unwatch_tool(ctx, &arguments)?,
             other => {
                 return Err(format!("host:{other} has no orchestrator executor").into());
             }
@@ -855,7 +1429,7 @@ async fn show_image(
 }
 
 /// Publish a message of any `kind` (optionally replying to `parent_id`)
-/// and log it in the DAG. Returns the message id.
+/// on the active topic and log it in the DAG. Returns the message id.
 async fn publish(
     ctx: &mut AgentLoopContext,
     kind: MessageKind,
@@ -863,9 +1437,24 @@ async fn publish(
     text: String,
     id: Option<String>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let topic = ctx.topic.clone();
+    publish_to(ctx, &topic, kind, parent_id, text, id)
+        .await
+        .map(|m| m.id)
+}
+
+/// [`publish`] on any topic; returns the published message.
+async fn publish_to(
+    ctx: &mut AgentLoopContext,
+    topic: &str,
+    kind: MessageKind,
+    parent_id: Option<String>,
+    text: String,
+    id: Option<String>,
+) -> Result<ChatMessage, Box<dyn std::error::Error + Send + Sync>> {
     let self_peer: libp2p::PeerId = ctx.self_being_id.parse()?;
     let mut msg = ChatMessage::new(
-        ctx.topic.clone(),
+        topic.to_string(),
         self_peer,
         parent_id,
         kind,
@@ -879,14 +1468,86 @@ async fn publish(
     }
 
     let cmd = NetworkCommand::PublishMessage {
-        topic: IdentTopic::new(&ctx.topic),
+        topic: IdentTopic::new(topic),
         contents: serde_json::to_vec(&msg)?,
     };
     ctx.cmd_tx.send(cmd).await?;
 
     let _ = ctx.db.save_message(&msg);
 
-    Ok(msg.id)
+    Ok(msg)
+}
+
+/// `watch` (see `crate::watch`): register a wake-up on the active topic.
+fn watch_tool(
+    ctx: &mut AgentLoopContext,
+    arguments: &[u8],
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    if ctx.watches.len() >= crate::watch::MAX_WATCHES {
+        return Err(format!(
+            "watch: you already have {} watches — unwatch some first",
+            ctx.watches.len()
+        )
+        .into());
+    }
+    let now = crate::watch::now_secs();
+    let id = format!("w{}", ctx.next_watch_id);
+    let w = crate::watch::parse_watch(
+        &String::from_utf8_lossy(arguments),
+        &ctx.places,
+        id,
+        ctx.topic.clone(),
+        now,
+    )?;
+    ctx.next_watch_id += 1;
+    persist_watch(ctx, &w);
+    let line = w.describe(now);
+    tracing::info!(agent = %ctx.self_name, watch = %line, "watch set");
+    let already = w
+        .paths
+        .iter()
+        .find(|p| p.exists())
+        .map(|p| format!(" NOTE: {} already exists, so it fires within seconds.", p.display()))
+        .unwrap_or_default();
+    ctx.watches.push(w);
+    sync_status(ctx);
+    Ok(format!(
+        "watch set: {line}.{already} Now tell the chat what you are waiting for and END \
+         your turn — the wake-up arrives as a new message."
+    ))
+}
+
+/// `unwatch`: cancel a watch by id, or `all`.
+fn unwatch_tool(
+    ctx: &mut AgentLoopContext,
+    arguments: &[u8],
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let v: serde_json::Value = serde_json::from_slice(arguments)
+        .map_err(|e| format!("unwatch: arguments must be JSON with 'id': {e}"))?;
+    let id = v["id"].as_str().ok_or("unwatch: missing 'id'")?.trim().to_string();
+    let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut ctx.watches)
+        .into_iter()
+        .partition(|w| id == "all" || w.id == id);
+    ctx.watches = keep;
+    for w in &gone {
+        let _ = ctx.db.watch_delete(&ctx.self_being_id, &w.id);
+    }
+    sync_status(ctx);
+    if gone.is_empty() {
+        return Err(format!(
+            "unwatch: no watch '{id}' (active: {})",
+            if ctx.watches.is_empty() {
+                "none".to_string()
+            } else {
+                ctx.watches.iter().map(|w| w.id.clone()).collect::<Vec<_>>().join(", ")
+            }
+        )
+        .into());
+    }
+    Ok(format!(
+        "cancelled {}",
+        gone.iter().map(|w| w.id.clone()).collect::<Vec<_>>().join(", ")
+    ))
 }
 
 fn id_of(structured: &Option<ChatMessage>) -> Option<String> {
@@ -931,11 +1592,14 @@ fn turn_prompt_inner(
     feedback: Option<&str>,
     trigger_attachment: Option<&llung_core::network::message::Attachment>,
 ) -> Vec<ChatMessage> {
+    let now = crate::watch::now_secs();
+    let watches: Vec<String> = ctx.watches.iter().map(|w| w.describe(now)).collect();
     assemble_turn_prompt(
         &ctx.self_name,
         &ctx.places,
         ctx.tool_protocol.unwrap_or_default(),
         &ctx.pending_place_changes,
+        &watches,
         context,
         trigger_text,
         transcript,
@@ -952,6 +1616,7 @@ pub fn assemble_turn_prompt(
     places: &crate::places::Places,
     protocol: crate::tools::ToolProtocol,
     pending_place_changes: &[String],
+    watches: &[String],
     context: &str,
     trigger_text: &str,
     transcript: &[ChatMessage],
@@ -968,12 +1633,26 @@ pub fn assemble_turn_prompt(
     } else {
         format!("{}\n\n", crate::tools::places_changed_notice(&pending_place_changes))
     };
+    let watch_note = if watches.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nYour active watches (the harness wakes you when one fires; \
+             unwatch cancels):\n{}",
+            watches
+                .iter()
+                .map(|w| format!("- {w}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
     let mut trigger_msg = ChatMessage::user(format!(
-        "{}New message: {}\n\n{}\n\n{}",
+        "{}New message: {}\n\n{}\n\n{}{}",
         notice,
         trigger_text,
         crate::tools::tool_instructions(places, protocol),
         crate::tools::environment_note(places),
+        watch_note,
     ));
     if let Some(att) = trigger_attachment {
         trigger_msg = trigger_msg.with_attachment(att.clone());
@@ -994,6 +1673,26 @@ pub fn assemble_turn_prompt(
         v.push(ChatMessage::user(f.to_string()));
     }
     v
+}
+
+/// [`ask_streamed`] with this agent's backend and stream, marking the
+/// agent as thinking for `/status` and the watchdog.
+async fn ask(
+    ctx: &mut AgentLoopContext,
+    prompt: &[ChatMessage],
+    reply_id: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    crate::status::set_phase(&ctx.status, crate::status::Phase::Thinking);
+    ask_streamed(
+        &*ctx.backend,
+        &ctx.stream_tx,
+        &ctx.topic,
+        &ctx.self_being_id,
+        &ctx.self_name,
+        prompt,
+        reply_id,
+    )
+    .await
 }
 
 /// One backend call, streaming deltas to the local UI under `reply_id`.
@@ -1108,6 +1807,7 @@ async fn generate_reply(
         let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
         rng.next_u64()
     });
+    ctx.turn_reply_id = Some(reply_id.clone());
 
     // The agent sees the context chain of the message it was addressed
     // on: its branch, with parallel agent replies and tool traffic
@@ -1131,15 +1831,7 @@ async fn generate_reply(
     let mut prompt = turn_prompt(ctx, &context, trigger_text, trigger_attachment.as_ref());
     // Field references, not `&ctx`: keeps the awaited futures Send
     // (AgentLoopContext holds a `Database`, which is not Sync).
-    let mut reply = ask_streamed(
-        &*ctx.backend,
-        &ctx.stream_tx,
-        &ctx.topic,
-        &ctx.self_being_id,
-        &ctx.self_name,
-        &prompt,
-        &reply_id,
-    )
+    let mut reply = ask(ctx, &prompt, &reply_id)
     .await?;
 
     // The model may "zoom" into compressed history: expand the requested
@@ -1202,15 +1894,7 @@ async fn generate_reply(
                         &feedback,
                         trigger_attachment.as_ref(),
                     );
-                    reply = ask_streamed(
-                        &*ctx.backend,
-                        &ctx.stream_tx,
-                        &ctx.topic,
-                        &ctx.self_being_id,
-                        &ctx.self_name,
-                        &prompt,
-                        &reply_id,
-                    )
+                    reply = ask(ctx, &prompt, &reply_id)
                     .await?;
                     match crate::tools::parse_tool_call(&reply) {
                         // Corrected zoom: hide it and validate again.
@@ -1264,15 +1948,7 @@ async fn generate_reply(
                 .flatten_budgeted(&tree, ctx.compressor.context_budget);
             prompt = turn_prompt(ctx, &context, trigger_text, trigger_attachment.as_ref());
         }
-        reply = ask_streamed(
-            &*ctx.backend,
-            &ctx.stream_tx,
-            &ctx.topic,
-            &ctx.self_being_id,
-            &ctx.self_name,
-            &prompt,
-            &reply_id,
-        )
+        reply = ask(ctx, &prompt, &reply_id)
         .await?;
     }
 
@@ -1283,6 +1959,9 @@ async fn generate_reply(
     // zoom loop: bounded rounds, every call/response pair published.
     let mut steps = 0u32;
     let mut step_log: Vec<String> = Vec::new();
+    // Steering messages delivered so far this turn (summary mode keeps
+    // re-showing them, like `step_log`).
+    let mut steer_log: Vec<String> = Vec::new();
     // Full-transcript profiles: this turn's calls and results, fed back
     // as assistant/user pairs (see `ModelProfile::full_transcript`).
     let mut transcript: Vec<ChatMessage> = Vec::new();
@@ -1313,7 +1992,18 @@ async fn generate_reply(
             let places = ctx.places.clone();
             let resolved = crate::tools::resolve_data_file(call.clone(), Some(&places)).await;
             let result: Result<String, (String, String)> = match resolved {
+                // Waiting is the harness's job (watch): a long sleep or
+                // a polling loop would hold the turn for hours.
+                Ok(resolved) if let Some(why) =
+                    crate::watch::blocking_wait(&resolved.name, &resolved.arguments) =>
+                {
+                    Err((resolved.name.clone(), why))
+                }
                 Ok(resolved) => {
+                    crate::status::set_phase(
+                        &ctx.status,
+                        crate::status::Phase::Tool(resolved.name.clone()),
+                    );
                     match execute_secured_tool(
                         &mut *ctx,
                         resolved.name.clone(),
@@ -1352,15 +2042,7 @@ async fn generate_reply(
                         &feedback,
                         trigger_attachment.as_ref(),
                     );
-                    reply = ask_streamed(
-                        &*ctx.backend,
-                        &ctx.stream_tx,
-                        &ctx.topic,
-                        &ctx.self_being_id,
-                        &ctx.self_name,
-                        &prompt,
-                        &reply_id,
-                    )
+                    reply = ask(ctx, &prompt, &reply_id)
                     .await?;
                     match crate::tools::parse_tool_call(&reply) {
                         // Corrected call: hide the preview and run it.
@@ -1409,6 +2091,7 @@ async fn generate_reply(
             if error { " (FAILED)" } else { "" }
         ));
         steps += 1;
+        crate::status::update(&ctx.status, |s| s.step = steps);
         let max_steps = ctx.profile.max_tool_steps;
         if steps >= max_steps {
             // The results are all published; hand the turn back with
@@ -1430,6 +2113,12 @@ async fn generate_reply(
         // final answer. The loop re-judges the reply at 'tool.
         let limit = ctx.profile.tool_feedback_chars;
         let published_image = ctx.last_published_image.take();
+        // Safe point: the tool ran and its result is published. Any
+        // message addressed to us since the turn began is delivered
+        // now, before the model picks its next step.
+        let steer = take_steering(ctx);
+        let steer_lines: Vec<String> = steer.iter().map(|s| s.text.clone()).collect();
+        steer_log.extend(steer_lines.iter().cloned());
         let feedback = if ctx.profile.full_transcript {
             // The model's own call (with its reasoning and arguments)
             // and the result, kept for the rest of the turn: step 5
@@ -1447,6 +2136,19 @@ async fn generate_reply(
                 }
                 result = result.with_attachment(image);
             }
+            if !steer_lines.is_empty() {
+                // Recorded in the transcript right after the result, so
+                // later steps still see what the user asked for.
+                result.content.push_str("\n\n");
+                result.content.push_str(&steering_note(&steer_lines));
+                let steer_image = steer.iter().rev().find_map(|s| s.attachment.clone());
+                if let Some(image) = steer_image.filter(|_| result.attachment.is_none()) {
+                    for older in transcript.iter_mut() {
+                        older.attachment = None;
+                    }
+                    result = result.with_attachment(image);
+                }
+            }
             transcript.push(result);
             fit_transcript(&mut transcript, ctx.profile.transcript_chars);
             CONTINUE_NOTE.to_string()
@@ -1461,13 +2163,18 @@ async fn generate_reply(
                 }
             }
             feedback.push_str(&format!(
-                "Tool '{tool_name}' {}returned:\n```\n{}\n```\n\
-                 Continue working toward the request: reply with exactly one \
-                 tool call (in the format shown above) to run another tool, \
-                 or answer normally.",
+                "Tool '{tool_name}' {}returned:\n```\n{}\n```\n",
                 if error { "FAILED and " } else { "" },
                 truncate_for_feedback(&content, limit),
             ));
+            if !steer_log.is_empty() {
+                feedback.push_str(&steering_note(&steer_log));
+            }
+            feedback.push_str(
+                "Continue working toward the request: reply with exactly one \
+                 tool call (in the format shown above) to run another tool, \
+                 or answer normally.",
+            );
             feedback
         };
         prompt = turn_prompt_feedback(
@@ -1478,15 +2185,7 @@ async fn generate_reply(
             &feedback,
             trigger_attachment.as_ref(),
         );
-        reply = ask_streamed(
-            &*ctx.backend,
-            &ctx.stream_tx,
-            &ctx.topic,
-            &ctx.self_being_id,
-            &ctx.self_name,
-            &prompt,
-            &reply_id,
-        )
+        reply = ask(ctx, &prompt, &reply_id)
         .await?;
     }
 
@@ -1510,15 +2209,7 @@ async fn generate_reply(
             &feedback,
             trigger_attachment.as_ref(),
         );
-        reply = ask_streamed(
-            &*ctx.backend,
-            &ctx.stream_tx,
-            &ctx.topic,
-            &ctx.self_being_id,
-            &ctx.self_name,
-            &prompt,
-            &reply_id,
-        )
+        reply = ask(ctx, &prompt, &reply_id)
         .await?;
     }
     if crate::tools::looks_like_tool_markup(&reply) {
@@ -1587,15 +2278,40 @@ async fn ask_permission(
         allow_standing: effect.tier.standing_allowed(),
         respond,
     };
+    crate::status::set_phase(
+        &ctx.status,
+        crate::status::Phase::AwaitingPermission(manifest.target_effect.clone()),
+    );
     ctx.perm_tx
         .send(request)
         .await
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
             format!("permission UI unreachable: {e}").into()
         })?;
-    rx.await.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-        format!("permission prompt dropped: {e}").into()
-    })
+    // An operator who is away must not hold the turn (and everyone
+    // waiting on this agent) forever: no answer counts as a denial. The
+    // UI drops the prompt once our receiver is gone.
+    let limit = ctx.permission_timeout;
+    let answer = match tokio::time::timeout(limit, rx).await {
+        Ok(answer) => answer.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+            format!("permission prompt dropped: {e}").into()
+        })?,
+        Err(_) => {
+            tracing::warn!(agent = %ctx.self_name, effect = %manifest.target_effect, "permission prompt timed out");
+            return Err(format!(
+                "nobody answered the permission prompt for '{}' within {} — treated as \
+                 denied. Continue without it, or tell the chat what you need approved.",
+                manifest.target_effect,
+                crate::status::human_duration(limit)
+            )
+            .into());
+        }
+    };
+    crate::status::set_phase(
+        &ctx.status,
+        crate::status::Phase::Tool(manifest.target_effect.clone()),
+    );
+    Ok(answer)
 }
 
 // ── SELF-GRANT ──
@@ -3115,6 +3831,317 @@ mod tests {
         let feedback = &last.last().unwrap().content;
         assert!(feedback.contains("Tool calls so far this turn"), "{feedback}");
         assert!(feedback.contains("Tool 'glob' returned"));
+    }
+
+    fn inbound(msg: &ChatMessage) -> NetworkEvent {
+        NetworkEvent::MessageReceived {
+            topic: msg.topic.clone(),
+            sender: libp2p::PeerId::random(),
+            data: serde_json::to_vec(msg).unwrap(),
+        }
+    }
+
+    /// Steering: an addressed message that arrives mid-turn is delivered
+    /// after the next tool step (not as a separate turn), and stays in
+    /// the transcript for later steps. Chatter is persisted, not
+    /// injected; another topic's request waits for its own turn.
+    #[tokio::test]
+    async fn mid_turn_messages_steer_the_running_turn() {
+        let (mut ctx, backend, _rx) = scripted_ctx(vec![
+            r#"TOOL {"name":"glob","arguments":{"pattern":"Cargo.toml"}}"#.into(),
+            r#"TOOL {"name":"glob","arguments":{"pattern":"src/*.rs"}}"#.into(),
+            "done".into(),
+        ]);
+        ctx.profile = crate::config::ModelProfile::frontier();
+        ctx.topics.push("other".into());
+        let (tx, rx) = mpsc::channel(8);
+        ctx.events = rx;
+        ctx.config.name = "tester".into();
+        // Queued while the first model call runs.
+        let steer = human_msg("t", "alice", "@tester actually only look at src/");
+        let chatter = human_msg("t", "bob", "unrelated lunch plans");
+        let elsewhere = human_msg("other", "carol", "@tester help over here");
+        for m in [&steer, &chatter, &elsewhere] {
+            tx.send(inbound(m)).await.unwrap();
+        }
+
+        generate_reply(&mut ctx, "alice: @tester look around", None, None)
+            .await
+            .unwrap();
+
+        let prompts = backend.prompts();
+        assert_eq!(prompts.len(), 3, "steering joins the turn, no extra turn");
+        assert!(
+            !prompts[0].iter().any(|m| m.content.contains("only look at src/")),
+            "delivered at a safe point, not before the first call"
+        );
+        let after_step1 = &prompts[1][4].content;
+        assert!(after_step1.starts_with("Tool 'glob' returned"), "{after_step1}");
+        assert!(after_step1.contains("NEW MESSAGES"), "{after_step1}");
+        assert!(after_step1.contains("alice: @tester actually only look at src/"));
+        assert!(!after_step1.contains("lunch"), "unaddressed chatter must not steer");
+        assert!(!after_step1.contains("help over here"), "other topic must not steer");
+        assert!(
+            prompts[2][4].content.contains("only look at src/"),
+            "steering stays in the transcript"
+        );
+        // Chatter persisted; the other topic queued for its own turn.
+        assert!(ctx.db.load_dag().unwrap().nodes.contains_key(&chatter.id));
+        assert_eq!(ctx.queue.len(), 1);
+        assert_eq!(ctx.queue[0].topic, "other");
+        assert!(ctx.events.try_recv().is_err(), "steering consumed");
+    }
+
+    /// The field failure mode: a turn that sleeps inside a tool to poll a
+    /// run. The call is rejected before it runs and the model is told to
+    /// use watch; the corrected reply goes through.
+    #[tokio::test]
+    async fn blocking_waits_are_rejected_with_a_watch_hint() {
+        let (mut ctx, backend, mut cmd_rx) = scripted_ctx(vec![
+            r#"TOOL {"name":"bash","arguments":{"cmd":"sleep 600; cat status"}}"#.into(),
+            "ok, I'll set a watch instead".into(),
+        ]);
+        generate_reply(&mut ctx, "alice: @tester wait for exp07", None, None)
+            .await
+            .unwrap();
+        let prompts = backend.prompts();
+        assert_eq!(prompts.len(), 2);
+        let fb = &prompts[1].last().unwrap().content;
+        assert!(fb.contains("rejected before running") && fb.contains("watch"), "{fb}");
+        let msgs = published(&mut cmd_rx);
+        assert!(
+            msgs.iter().all(|m| !matches!(m.kind, MessageKind::ToolCall { .. })),
+            "nothing ran"
+        );
+    }
+
+    /// watch -> persisted, shown in the prompt; the file appears ->
+    /// a system notice is published and a wake-up turn is queued (and
+    /// durably in the inbox); a restart restores both.
+    #[tokio::test]
+    async fn watches_fire_into_queued_turns_and_survive_restart() {
+        let base = std::env::temp_dir().join(format!("llung-orch-watch-{}", std::process::id()));
+        let runs = base.join("runs");
+        std::fs::create_dir_all(runs.join("exp07")).unwrap();
+        std::fs::create_dir_all(base.join("ws")).unwrap();
+        let sentinel = runs.join("exp07/DONE");
+        let call = format!(
+            r#"TOOL {{"name":"watch","arguments":{{"paths":["{}"],"note":"plot exp07"}}}}"#,
+            sentinel.display()
+        );
+        let (mut ctx, backend, mut cmd_rx) =
+            scripted_ctx(vec![call, "launched; watching exp07".into(), "second".into()]);
+        ctx.places = std::sync::Arc::new(crate::places::Places::fixed(
+            base.join("ws"),
+            &runs,
+            vec![],
+        ));
+        generate_reply(&mut ctx, "alice: @tester train exp07", None, None)
+            .await
+            .unwrap();
+        assert_eq!(ctx.watches.len(), 1);
+        assert_eq!(ctx.watches[0].id, "w1");
+        let prompts = backend.prompts();
+        assert!(prompts[1].last().unwrap().content.contains("watch set: w1"));
+        assert_eq!(ctx.db.watch_load(&ctx.self_being_id).unwrap().len(), 1);
+        assert_eq!(crate::status::snapshot(&ctx.status).watches.len(), 1);
+        let _ = published(&mut cmd_rx);
+
+        // Not yet: nothing fires.
+        check_watches(&mut ctx).await;
+        assert!(ctx.queue.is_empty());
+
+        std::fs::write(&sentinel, "").unwrap();
+        check_watches(&mut ctx).await;
+        assert!(ctx.watches.is_empty(), "a path watch is one-shot");
+        assert!(ctx.db.watch_load(&ctx.self_being_id).unwrap().is_empty());
+        assert_eq!(ctx.queue.len(), 1);
+        assert!(ctx.queue[0].text.contains("WAKE-UP from your watch w1"), "{}", ctx.queue[0].text);
+        let notice = published(&mut cmd_rx).pop().expect("wake notice");
+        assert!(matches!(notice.kind, MessageKind::System));
+        assert!(notice.content.contains("woke up — watch w1: DONE appeared"), "{}", notice.content);
+        assert!(notice.parent_id.is_some(), "the wake-up continues the conversation");
+        assert_eq!(ctx.queue[0].inbox_id.as_deref(), Some(notice.id.as_str()));
+        assert_eq!(ctx.db.inbox_load(&ctx.self_being_id).unwrap().len(), 1);
+
+        // "Restart": a new context for the same being restores the inbox
+        // (and a watch, if one were left).
+        let w = crate::watch::Watch {
+            id: "w7".into(),
+            topic: "t".into(),
+            note: "n".into(),
+            paths: vec![],
+            every_secs: Some(600),
+            next_at: Some(u64::MAX),
+            at: None,
+            expires_at: u64::MAX,
+            created_at: 0,
+            check_ins: 0,
+        };
+        persist_watch(&ctx, &w);
+        ctx.watches.clear();
+        ctx.queue.clear();
+        restore_durable_state(&mut ctx);
+        assert_eq!(ctx.watches.len(), 1);
+        assert_eq!(ctx.next_watch_id, 8);
+        assert_eq!(ctx.queue.len(), 1);
+        assert_eq!(ctx.queue[0].structured.as_ref().map(|m| m.id.clone()), Some(notice.id.clone()));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// An inbox item whose turn kept getting cut off is dropped, not
+    /// replayed forever.
+    #[tokio::test]
+    async fn poison_inbox_items_are_dropped_on_restore() {
+        let (mut ctx, _backend, _rx) = scripted_ctx(vec![]);
+        let agent = ctx.self_being_id.clone();
+        ctx.db.inbox_push(&agent, "m1", "t", "alice: @tester hi").unwrap();
+        for _ in 0..MAX_INBOX_ATTEMPTS {
+            ctx.db.inbox_attempt(&agent, "m1").unwrap();
+        }
+        ctx.db.inbox_push(&agent, "m2", "t", "alice: @tester again").unwrap();
+        restore_durable_state(&mut ctx);
+        assert_eq!(ctx.queue.len(), 1);
+        assert_eq!(ctx.queue[0].inbox_id.as_deref(), Some("m2"));
+        assert_eq!(ctx.db.inbox_load(&agent).unwrap().len(), 1);
+    }
+
+    /// A model call that never returns.
+    struct HangBackend;
+    impl Backend for HangBackend {
+        fn chat(
+            &self,
+            _messages: &[ChatMessage],
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = llung_core::network::message::AgentResult<String>> + Send + '_>,
+        > {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// A model call that panics.
+    struct PanicBackend;
+    impl Backend for PanicBackend {
+        fn chat(
+            &self,
+            _messages: &[ChatMessage],
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = llung_core::network::message::AgentResult<String>> + Send + '_>,
+        > {
+            Box::pin(async { panic!("backend exploded") })
+        }
+    }
+
+    fn queued_item(ctx: &AgentLoopContext) -> Admitted {
+        ctx.db.inbox_push(&ctx.self_being_id, "m1", "t", "alice: @tester go").unwrap();
+        Admitted {
+            topic: "t".into(),
+            text: "alice: @tester go".into(),
+            structured: None,
+            inbox_id: Some("m1".into()),
+        }
+    }
+
+    /// `/stop`, the turn timeout and a panic all end the turn with a
+    /// notice in the chat, clear the inbox entry, and leave the agent
+    /// idle and alive.
+    #[tokio::test]
+    async fn turns_end_cleanly_on_stop_timeout_and_panic() {
+        for case in ["stop", "timeout", "panic"] {
+            let (mut ctx, _b, mut net_rx) = scripted_ctx(vec![]);
+            ctx.backend = if case == "panic" { Box::new(PanicBackend) } else { Box::new(HangBackend) };
+            if case == "timeout" {
+                ctx.turn_timeout = std::time::Duration::from_millis(100);
+            }
+            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            if case == "stop" {
+                let tx = cmd_tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    let _ = tx.send(AgentCommand::Stop).await;
+                });
+            }
+            let item = queued_item(&ctx);
+            let mut pending = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                run_turn(&mut ctx, item, &mut cmd_rx, &mut pending),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: run_turn must return"));
+            let last = published(&mut net_rx).pop().expect("a notice");
+            let want = match case {
+                "stop" => "stopped by the operator",
+                "timeout" => "I gave up on this turn",
+                _ => "my turn crashed (backend exploded)",
+            };
+            assert!(last.content.contains(want), "{case}: {}", last.content);
+            assert!(ctx.db.inbox_load(&ctx.self_being_id).unwrap().is_empty(), "{case}");
+            let st = crate::status::snapshot(&ctx.status);
+            assert_eq!(st.phase, crate::status::Phase::Idle, "{case}");
+            assert!(st.turn_since.is_none() && st.last_error.is_some(), "{case}");
+            drop(cmd_tx);
+        }
+    }
+
+    /// Mid-turn `/grant list` is answered from the status snapshot (the
+    /// turn holds the context); other commands wait for the turn.
+    #[tokio::test]
+    async fn commands_mid_turn_do_not_block() {
+        let (mut ctx, _b, _net_rx) = scripted_ctx(vec![]);
+        ctx.backend = Box::new(HangBackend);
+        ctx.turn_timeout = std::time::Duration::from_millis(300);
+        crate::status::update(&ctx.status, |s| s.standing = vec!["gpu:torch".into()]);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let (respond, answer) = tokio::sync::oneshot::channel();
+        cmd_tx.send(AgentCommand::ListGrants { respond }).await.unwrap();
+        cmd_tx.send(AgentCommand::JoinTopic { topic: "x".into() }).await.unwrap();
+        let item = queued_item(&ctx);
+        let mut pending = Vec::new();
+        run_turn(&mut ctx, item, &mut cmd_rx, &mut pending).await;
+        assert_eq!(answer.await.unwrap(), vec!["gpu:torch".to_string()]);
+        assert!(matches!(pending.as_slice(), [AgentCommand::JoinTopic { .. }]));
+    }
+
+    /// Nobody answers a permission prompt: denied after the timeout,
+    /// with a message the model can act on.
+    #[tokio::test]
+    async fn unanswered_permission_prompts_time_out() {
+        let (mut ctx, mut perm_rx) = ctx_with_perm();
+        ctx.permission_timeout = std::time::Duration::from_millis(50);
+        let err = execute_secured_tool(&mut ctx, "bash".into(), br#"{"cmd":"echo hi"}"#.to_vec())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nobody answered the permission prompt for 'bash'"), "{err}");
+        let req = perm_rx.try_recv().expect("the prompt was shown");
+        assert!(req.respond.is_closed(), "the UI can see the prompt expired");
+    }
+
+    /// Small-model profile: steering is re-shown in every later feedback
+    /// (there is no transcript to carry it).
+    #[tokio::test]
+    async fn small_model_steering_persists_across_steps() {
+        let (mut ctx, backend, _rx) = scripted_ctx(vec![
+            r#"TOOL {"name":"glob","arguments":{"pattern":"Cargo.toml"}}"#.into(),
+            r#"TOOL {"name":"glob","arguments":{"pattern":"src/*.rs"}}"#.into(),
+            "done".into(),
+        ]);
+        let (tx, rx) = mpsc::channel(8);
+        ctx.events = rx;
+        ctx.config.name = "tester".into();
+        tx.send(inbound(&human_msg("t", "alice", "@tester stop after src")))
+            .await
+            .unwrap();
+        generate_reply(&mut ctx, "alice: @tester look around", None, None)
+            .await
+            .unwrap();
+        let prompts = backend.prompts();
+        for p in &prompts[1..] {
+            let fb = &p.last().unwrap().content;
+            assert!(fb.contains("NEW MESSAGES") && fb.contains("stop after src"), "{fb}");
+            assert!(fb.trim_end().ends_with("or answer normally."), "{fb}");
+        }
     }
 
     /// Frontier profile: an image published with show_image rides the

@@ -9,7 +9,7 @@
 //   tier        prefix     examples                executor     prompt?
 //   ──────────  ─────────  ──────────────────────  ───────────  ──────
 //   Wasm        (bare)     landscape, plot_device  wasm worker  no
-//   Host        host:      show_image              orchestrator no
+//   Host        host:      show_image, watch       orchestrator no
 //   FsRead      fs:        glob, grep              host::       no
 //                          pdf_read                bwrap        no (read-only, no network)
 //   Edit        edit:      edit                    host::       no
@@ -102,6 +102,10 @@ pub struct Effect<'a> {
 /// through bubblewrap (Phase 3) — never in-process like the host tools.
 const BARE_TIERS: &[(&str, Tier)] = &[
     ("show_image", Tier::Host),
+    // Wake-ups: the harness's own scheduler (agent context), no I/O
+    // beyond stat-ing agent-readable paths.
+    ("watch", Tier::Host),
+    ("unwatch", Tier::Host),
     ("glob", Tier::FsRead),
     ("grep", Tier::FsRead),
     // Read-only and network-less, but a real process: PDFium + ONNX

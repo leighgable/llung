@@ -180,7 +180,7 @@ pub const EDIT_TOOL_SCHEMA: &str = r#"
 pub const BASH_TOOL_SCHEMA: &str = r#"
 {
     "name": "bash",
-    "description": "Run a shell command in an isolated sandbox (bubblewrap) with a read-only workspace, memory limit, and timeout. The sandbox sees ONLY the workspace, the data directories (read-only at their own paths), and the runs directory (writable, $LLUNG_RUNS_DIR). Use for builds, tests, and any computation the file tools can't do.",
+    "description": "Run a shell command in an isolated sandbox (bubblewrap) with a read-only workspace, memory limit, and timeout. The sandbox sees ONLY the workspace, the data directories (read-only at their own paths), the runs directory (writable, $LLUNG_RUNS_DIR), and any extra rw directories (writable, $LLUNG_RW_DIRS). Use for builds, tests, and any computation the file tools can't do.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -300,6 +300,40 @@ pub const SHOW_IMAGE_TOOL_SCHEMA: &str = r#"
             "caption": {"type": "string", "description": "OPTIONAL short caption shown under the image."}
         },
         "required": ["path"]
+    }
+}
+"#;
+
+/// Harness-side wake-ups (see `crate::watch`): the agent ends its turn
+/// and the harness starts a new one when the condition fires.
+pub const WATCH_TOOL_SCHEMA: &str = r#"
+{
+    "name": "watch",
+    "description": "Ask the harness to wake you later instead of waiting inside a tool: when a file appears (e.g. a run's DONE/FAILED sentinel), after a delay, and/or periodically. Then END your turn; the wake-up arrives as a new message.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "paths": {"type": "array", "items": {"type": "string"}, "description": "OPTIONAL files; wake when ANY exists. Their directory must already exist."},
+            "every_mins": {"type": "number", "description": "OPTIONAL periodic check-in interval in minutes (min 5), until a path appears or the watch expires."},
+            "after_mins": {"type": "number", "description": "OPTIONAL one-shot timer in minutes."},
+            "expire_hours": {"type": "number", "description": "OPTIONAL give up after this many hours (default 48)."},
+            "note": {"type": "string", "description": "What to do when woken (you will be shown it)."}
+        },
+        "required": ["note"]
+    }
+}
+"#;
+
+pub const UNWATCH_TOOL_SCHEMA: &str = r#"
+{
+    "name": "unwatch",
+    "description": "Cancel one of your watches by id (w1, w2, ...), or all of them with id \"all\".",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "description": "Watch id, or all."}
+        },
+        "required": ["id"]
     }
 }
 "#;
@@ -438,6 +472,24 @@ pub fn tool_catalog() -> &'static [ToolSpec] {
                      then call show_image with that absolute path. args: path (required, in the \
                      workspace or runs directory), caption (optional). Never paste image data \
                      into chat.",
+        },
+        ToolSpec {
+            name: "watch",
+            description: "Wake me later (file appears, timer, periodic check-in) instead of waiting in a tool",
+            schema: WATCH_TOOL_SCHEMA,
+            usage: "watch: have the harness wake you later — NEVER wait inside a tool (no long \
+                     sleeps, no polling loops). args: paths (files; wake when any exists, e.g. a \
+                     run's DONE and FAILED sentinels), after_mins (one-shot timer), every_mins \
+                     (periodic check-in, min 5), expire_hours (default 48), note (required: what \
+                     to do when woken). After calling it, tell the chat what you are waiting \
+                     for and END your turn; the wake-up arrives as a new message. Your active \
+                     watches are listed in your prompt.",
+        },
+        ToolSpec {
+            name: "unwatch",
+            description: "Cancel a watch",
+            schema: UNWATCH_TOOL_SCHEMA,
+            usage: "unwatch: cancel a watch. args: id (w1, w2, ... or all).",
         },
         ToolSpec {
             name: "pdf_read",
@@ -637,8 +689,11 @@ pub fn tool_instructions(places: &crate::places::Places, protocol: ToolProtocol)
          After a tool runs, its output is shown to you and you may call \
          another tool or give your final answer — work iteratively until \
          the request is done (e.g. grep to find, then edit; try code in \
-         the repl until it works). Never repeat these instructions or \
-         the message above back.",
+         the repl until it works). Never wait inside a tool (long \
+         sleeps, polling loops): to wait for a run, a file or a time, \
+         call watch and end your turn — you are woken with a new \
+         message. Never repeat these instructions or the message above \
+         back.",
         protocol.lead(),
         protocol.format(),
     );
@@ -701,10 +756,12 @@ pub fn experiments_instructions(places: &crate::places::Places) -> Option<String
            lab(\"status\", \"exp07\")  # poll (idempotent): state, alerts, last metrics rows\n\
            lab(\"ls\"); lab(\"stop\", \"exp07\")\n\
          (Run ids resolve under {runs}, e.g. {runs}/exp07.) Always check \
-         before launch. After launch, report the run id and END the turn: \
-         never poll status in a loop or sleep waiting for a run (that \
-         burns your tool budget) — the operator asks for status, and \
-         run completion is reported separately. One run id per attempt; never touch a RUNNING \
+         before launch. After launch, call watch with paths \
+         [\"{runs}/exp07/DONE\", \"{runs}/exp07/FAILED\"] (add every_mins, \
+         e.g. 30, only if the operator wants progress updates) and a \
+         note of what to do next, report the run id, and END the turn: \
+         never poll status in a loop or sleep waiting for a run — the \
+         watch wakes you when it finishes. One run id per attempt; never touch a RUNNING \
          run's config. status alerts on plateaus and grad-norm spikes, \
          and reports DEAD if the process vanished without a sentinel. \
          For any objective that is not a plain loss, set what progress \
@@ -746,6 +803,14 @@ pub fn environment_note(places: &crate::places::Places) -> String {
             runs.display()
         )),
         Err(e) => note.push_str(&format!(" Runs directory UNAVAILABLE: {e}")),
+    }
+    let rw = places.rw_dirs();
+    if !rw.is_empty() {
+        note.push_str(&format!(
+            " Extra read/write directories (writable without approval, \
+             $LLUNG_RW_DIRS in sandboxes): {}.",
+            crate::places::join_paths(&rw).replace(':', ", ")
+        ));
     }
     let data = places.data_dirs();
     if data.is_empty() {
@@ -1489,6 +1554,8 @@ mod tests {
         let places = crate::places::Places::fixed(&ws, "/tmp/runs", vec![]);
         let section = experiments_instructions(&places).unwrap();
         assert!(section.contains("never poll status in a loop"), "{section}");
+        assert!(section.contains("call watch with paths"), "{section}");
+        assert!(section.contains("/tmp/runs/exp07/DONE"), "{section}");
         std::fs::remove_dir_all(&base).ok();
     }
 }

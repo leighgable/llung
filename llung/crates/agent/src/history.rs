@@ -12,9 +12,13 @@
 //     node — verbatim, with no model call. Short messages stay word for
 //     word forever; two short children merge for free if their join fits.
 //
-// Not yet implemented from the gist (the real follow-up work):
-//   * The background compactor with pump()/first() ordering and JOBS
-//     concurrency — we rebuild the tree synchronously per turn.
+// Incremental: splits are power-of-two aligned (see `compress_range`)
+// and `ModelSummarizer` memoizes requests, so a rebuild after new
+// messages only pays for the right spine. Both halves compress
+// concurrently (JOBS = `LLUNG_COMPRESSOR_JOBS`). The agent loop runs
+// the background compactor as its own task.
+//
+// Not yet implemented from the gist:
 //   * The TRIES retry loop with cut-at-limit feedback for oversized lines.
 //   * The view's cache breakpoints (MARKS) — only matters with a
 //     prompt-caching provider.
@@ -207,10 +211,19 @@ impl HistoryCompressor {
                 return self.leaf_for(&messages[0], offset).await;
             }
 
-            // split in half, recurse
-            let mid = messages.len() / 2;
-            let left = self.compress_range(&messages[..mid], offset).await;
-            let right = self.compress_range(&messages[mid..], offset + mid).await;
+            // Split at the largest power of two below the length: the
+            // left side is always a complete, ALIGNED block, so appending
+            // messages never reshapes it — its leaves and merges repeat
+            // the exact same summarizer requests and hit the memo. Only
+            // the O(log n) right spine is new work per new message
+            // (a half split moved every boundary on every append).
+            let mid = aligned_split(messages.len());
+            // Both halves at once: model-backed summarizers overlap
+            // their requests (bounded by the summarizer's job limit).
+            let (left, right) = tokio::join!(
+                self.compress_range(&messages[..mid], offset),
+                self.compress_range(&messages[mid..], offset + mid),
+            );
 
             let (summary, verbatim) = self.merge_pair(&left, &right).await;
             let mut node = SummaryNode::leaf(
@@ -467,6 +480,15 @@ impl HistoryCompressor {
     }
 }
 
+/// Size of the left half when splitting `len` (>= 2) messages: the
+/// largest power of two strictly below `len`. Complete subtrees stay
+/// complete as the history grows (see `compress_range`).
+pub(crate) fn aligned_split(len: usize) -> usize {
+    debug_assert!(len >= 2);
+    let p = len.next_power_of_two();
+    if p == len { len / 2 } else { p / 2 }
+}
+
 /// True when an agent's history compression should run on SmolVLM
 /// (llama-server router mode) instead of its own model: the local
 /// llamacpp backend without a `model_url` override.
@@ -592,10 +614,22 @@ pub struct ModelSummarizer {
     /// model each repeat costs money and latency. Fallbacks are not
     /// memoized, so a model that was down gets asked again later.
     memo: std::sync::Mutex<std::collections::HashMap<u64, String>>,
+    /// Concurrent requests in flight (the tree compresses both halves
+    /// at once; this keeps a paid endpoint below its rate limits).
+    jobs: tokio::sync::Semaphore,
 }
 
 /// Memo entries kept before the memo is cleared (bounded memory).
-const MEMO_CAPACITY: usize = 4_096;
+const MEMO_CAPACITY: usize = 16_384;
+
+/// Summarizer requests in flight at once (`LLUNG_COMPRESSOR_JOBS`).
+fn compressor_jobs() -> usize {
+    std::env::var("LLUNG_COMPRESSOR_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(4)
+}
 
 impl ModelSummarizer {
     pub fn new(backend: Box<dyn Backend>) -> Self {
@@ -603,6 +637,7 @@ impl ModelSummarizer {
             backend,
             budget: NODE_BYTES,
             memo: std::sync::Mutex::new(std::collections::HashMap::new()),
+            jobs: tokio::sync::Semaphore::new(compressor_jobs()),
         }
     }
 
@@ -619,7 +654,14 @@ impl ModelSummarizer {
             return Some(hit);
         }
         let prompt = vec![ChatMessage::system(system), ChatMessage::user(user)];
-        let out = self.backend.chat(&prompt).await.ok()?;
+        let out = {
+            let _permit = self.jobs.acquire().await.ok()?;
+            // A request that finished while we queued for a permit.
+            if let Some(hit) = self.memo.lock().ok().and_then(|m| m.get(&key).cloned()) {
+                return Some(hit);
+            }
+            self.backend.chat(&prompt).await.ok()?
+        };
         let out = out.trim().replace('\n', " ");
         if out.is_empty() || out.len() > self.budget * 2 {
             return None; // empty or rambling/echoing — let the caller fall back
@@ -1039,6 +1081,62 @@ mod tests {
         assert_eq!(s.merge("l", "r").await, "a summary");
         assert_eq!(s.merge("l", "r").await, "a summary");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "one call per distinct request");
+    }
+
+    #[test]
+    fn aligned_split_keeps_left_blocks_complete() {
+        assert_eq!(aligned_split(2), 1);
+        assert_eq!(aligned_split(5), 4);
+        assert_eq!(aligned_split(8), 4);
+        assert_eq!(aligned_split(9), 8);
+        assert_eq!(aligned_split(279), 256);
+    }
+
+    /// Counting chat backend: answers every summarizer request with a
+    /// short line derived from the request.
+    struct CountingChat {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Backend for CountingChat {
+        fn chat(
+            &self,
+            messages: &[ChatMessage],
+        ) -> Pin<Box<dyn Future<Output = llung_core::network::message::AgentResult<String>> + Send + '_>>
+        {
+            use std::hash::{Hash, Hasher};
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for m in messages {
+                m.content.hash(&mut h);
+            }
+            let out = format!("summary {:x}", h.finish());
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    /// The point of aligned splits + memo: after the tree is built once,
+    /// one more message costs O(log n) model calls, not O(n).
+    #[tokio::test]
+    async fn appending_a_message_only_recompresses_the_right_spine() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = HistoryCompressor::new(
+            Box::new(ModelSummarizer::new(Box::new(CountingChat { calls: calls.clone() }))),
+            DEFAULT_CONTEXT_BUDGET,
+        );
+        let long = |i: usize| {
+            let mut m = chat_msg(MessageKind::Human, &format!("{i} {}", "y".repeat(NODE_BYTES)));
+            m.id = format!("m{i}");
+            m
+        };
+        let mut msgs: Vec<ChatMessage> = (0..100).map(long).collect();
+        c.compress(&msgs).await;
+        let first = calls.swap(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(first >= 100, "every long message is summarized once: {first}");
+
+        msgs.push(long(100));
+        c.compress(&msgs).await;
+        let again = calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(again <= 10, "one new message must not rebuild the tree: {again} calls");
     }
 
     #[test]

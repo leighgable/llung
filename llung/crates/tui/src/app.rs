@@ -5,7 +5,28 @@ use crate::{chat_panel::ChatPanel, taffy_ui::TaffyUi};
 use agent::config::AgentConfig;
 use agent::history::HistoryCompressor;
 use agent::interface::OpenAiCompatible;
-use agent::{AgentLoopContext, run_agent_loop};
+use agent::AgentLoopContext;
+
+const SPAWN_USAGE: &str = "Usage: /agent spawn <name> [backend=llamacpp|lemonade|kimi|kimi-coding|anthropic] [model=<id>] [thinking=low|medium|high]";
+
+/// How a local agent was spawned, remembered in the account DB
+/// (`agent_spawns`) so it can be resumed with the same identity.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+struct SpawnSpec {
+    /// `/agent spawn` options: backend=, model=, thinking=.
+    terms: Vec<String>,
+    /// Topics it answers on; the first is its home.
+    topics: Vec<String>,
+}
+
+/// The remembered spawn of agent `name`, if any.
+fn stored_spawn(db: &Database, name: &str) -> Option<SpawnSpec> {
+    db.agent_spawn_load_all()
+        .ok()?
+        .into_iter()
+        .find(|(n, _, _)| n == name)
+        .and_then(|(_, _, spec)| serde_json::from_str(&spec).ok())
+}
 use core::option::Option::None;
 use crossterm::{
     ExecutableCommand,
@@ -129,6 +150,9 @@ pub struct App {
     agent_cmd_txs: HashMap<String, mpsc::Sender<NetworkCommand>>,
     /// `/grant` commands into each local agent's orchestrator loop.
     agent_grant_txs: HashMap<String, mpsc::Sender<agent::AgentCommand>>,
+    /// What each local agent is doing (shared with its loop): `/status`
+    /// and the status row read it, even while the loop is mid-turn.
+    agent_status: HashMap<String, agent::status::StatusHandle>,
     /// A permission prompt awaiting the operator's y/Y/n (see
     /// `agent::permissions::PermissionRequest`). While set, keys are
     /// intercepted by `handle_chat_key` before any editing.
@@ -224,6 +248,7 @@ impl App {
             known_peers: HashMap::new(),
             agent_cmd_txs: HashMap::new(),
             agent_grant_txs: HashMap::new(),
+            agent_status: HashMap::new(),
             pending_perm: None,
             perm_queue: std::collections::VecDeque::new(),
             key_entry: None,
@@ -303,12 +328,8 @@ impl App {
                 view.iter().map(|m| (*m).clone()).collect();
             Some((view.len(), compressed_view_bytes(&messages, CONTEXT_BUDGET)))
         });
+        // Agents are appended live at draw time (`agents_status`).
         let mut left = format!("#{}", self.current_topic);
-        if !self.agent_cmd_txs.is_empty() {
-            let mut agents: Vec<&str> = self.agent_cmd_txs.keys().map(String::as_str).collect();
-            agents.sort();
-            left.push_str(&format!(" · agents: {}", agents.join(", ")));
-        }
         left.push_str(&match ctx {
             Some((0, _)) | None => " · ctx empty".to_string(),
             Some((n, Some(bytes))) => {
@@ -346,6 +367,9 @@ impl App {
                 event_rx = Some(self.start_network(being).await?);
                 self.screen = AppScreen::Chat;
                 self.render_topic_view(db);
+                // Agents with watches or unanswered messages come back
+                // on their own.
+                self.resume_agents(db).await;
             }
             None => {
                 self.screen = AppScreen::Registration;
@@ -425,6 +449,7 @@ impl App {
                     // layout cache is only dropped while something is
                     // actually spinning, so idle ticks cost nothing.
                     crate::spinner::tick();
+                    self.expire_permission();
                     if self.chat_panel.has_running_tools() || self.chat_panel.has_spinning_streams()
                     {
                         self.chat_panel.invalidate();
@@ -931,6 +956,13 @@ impl App {
                     self.completion = None;
                     return Ok(());
                 }
+                // Unsolicited suggestion (e.g. option keys after a
+                // finished value): Enter falls through and sends.
+                KeyCode::Enter
+                    if !newline && self.completion.as_ref().is_some_and(|c| !c.enter_accepts) =>
+                {
+                    self.completion = None;
+                }
                 KeyCode::Enter if !newline => {
                     let item = self
                         .completion
@@ -1079,8 +1111,15 @@ impl App {
             KeyCode::PageUp => self.chat_panel.scroll_up(10),
             KeyCode::PageDown => self.chat_panel.scroll_down(10),
 
-            // Quit
-            KeyCode::Esc => std::process::exit(0),
+            // Quit — only from an empty input line. With text in the
+            // buffer (e.g. a finished path the picker no longer shows
+            // for) Esc must not throw the draft away; it does nothing.
+            KeyCode::Esc => {
+                if self.input.text.trim().is_empty() {
+                    quit_cleanly();
+                }
+                return Ok(());
+            }
 
             _ => {}
         }
@@ -1174,6 +1213,39 @@ impl App {
             self.update_status_line_pending();
             self.pending_perm = Some(req);
         }
+    }
+
+    /// ` · agents: scout (gpu:torch 4m), helper` for the status row.
+    fn agents_status(&self) -> String {
+        if self.agent_cmd_txs.is_empty() {
+            return String::new();
+        }
+        let mut names: Vec<&String> = self.agent_cmd_txs.keys().collect();
+        names.sort();
+        let parts: Vec<String> = names
+            .into_iter()
+            .map(|n| match self.agent_status.get(n) {
+                Some(h) => agent::status::snapshot(h).short(),
+                None => n.clone(),
+            })
+            .collect();
+        format!(" · agents: {}", parts.join(", "))
+    }
+
+    /// Drop the on-screen permission prompt if its agent stopped waiting
+    /// (the request timed out, or the turn was stopped).
+    fn expire_permission(&mut self) {
+        if self.pending_perm.as_ref().is_some_and(|r| r.respond.is_closed()) {
+            if let Some(req) = self.pending_perm.take() {
+                self.system(format!(
+                    "🔐 `{}` for {} expired unanswered (treated as denied)",
+                    req.effect, req.agent_name
+                ));
+            }
+            self.status_line.clear();
+        }
+        self.perm_queue.retain(|r| !r.respond.is_closed());
+        self.promote_permission();
     }
 
     fn update_status_line_pending(&mut self) {
@@ -1278,7 +1350,7 @@ impl App {
     /// `/places`: where agents work on this machine.
     fn places_show(&mut self) {
         let places = agent::places::current();
-        self.system("Agent places (workspace · runs · data):");
+        self.system("Agent places (workspace · runs · rw · data):");
         for line in places.describe() {
             self.system(format!("  {line}"));
         }
@@ -1286,7 +1358,7 @@ impl App {
             self.system(format!("  ⚠ could not read the saved places: {err}"));
         }
         self.system(
-            "  change: /workspace <dir>|reset · /runs <dir>|reset · /data add|rm <dir>",
+            "  change: /workspace <dir>|reset · /runs <dir>|reset · /rw add|rm <dir> · /data add|rm <dir>",
         );
     }
 
@@ -1748,12 +1820,19 @@ impl App {
     }
 
     pub fn draw(&mut self) -> io::Result<()> {
+        // The agents' part is read live from their status handles (cheap
+        // mutex reads), so "running gpu:torch 12m" ticks while it runs.
+        let status_owned = if self.pending_perm.is_some() {
+            self.status_line.clone()
+        } else {
+            format!("{}{}", self.status_line, self.agents_status())
+        };
         let taffy_ui = &mut self.taffy_ui;
         let chat_panel = &mut self.chat_panel;
         let registration = &mut self.registration;
         let input_text = &self.input.text;
         let input_cursor = self.input.cursor;
-        let status_line = &self.status_line;
+        let status_line = &status_owned;
         let completion = &self.completion;
         let screen = self.screen;
         let sidebar_mode = self.sidebar_mode;
@@ -2146,6 +2225,347 @@ impl App {
         }
     }
 
+    /// Spawn (or resume) a local agent: its own network stack, model
+    /// backend, history compressor and supervised loop. `terms` are the
+    /// `/agent spawn` options (backend=, model=, thinking=); `topics`
+    /// the topics it answers on, the first being its home.
+    async fn spawn_agent(
+        &mut self,
+        db: &Database,
+        name: String,
+        terms: Vec<String>,
+        topics: Vec<String>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // A name collision leaves two agent loops answering
+        // the same @mention (e.g. one with a dead backend,
+        // one healthy) — confusing at best. Require a fresh
+        // name per spawn.
+        if self.agent_cmd_txs.contains_key(&name) {
+            self.chat_panel.push(
+                "system".into(), "system".into(),
+                format!("Agent '{name}' already exists. Pick another name (or restart to respawn)."),
+                None, None,
+            );
+            return Ok(());
+        }
+
+        // Optional terms after the name, e.g.
+        // `/agent spawn helper backend=lemonade` or
+        // `/agent spawn scout backend=kimi model=kimi-k2-thinking thinking=high`.
+        let mut backend_kind = agent::config::BackendKind::default();
+        let mut model: Option<String> = None;
+        let mut thinking: Option<agent::config::ThinkingLevel> = None;
+        for term in terms.iter().map(String::as_str) {
+            if let Some(value) = term.strip_prefix("backend=") {
+                match agent::config::BackendKind::parse(value) {
+                    Some(kind) => backend_kind = kind,
+                    None => {
+                        self.chat_panel.push(
+                            "system".into(), "system".into(),
+                            format!("Unknown backend '{value}'. Try: llamacpp, lemonade, kimi, kimi-coding, anthropic"),
+                            None, None,
+                        );
+                        return Ok(());
+                    }
+                }
+            } else if let Some(value) = term.strip_prefix("model=") {
+                model = Some(value.to_string());
+            } else if let Some(value) = term.strip_prefix("thinking=") {
+                match agent::config::ThinkingLevel::parse(value) {
+                    Some(level) => thinking = Some(level),
+                    None => {
+                        self.chat_panel.push(
+                            "system".into(), "system".into(),
+                            format!("Unknown thinking level '{value}'. Try: low, medium, high"),
+                            None, None,
+                        );
+                        return Ok(());
+                    }
+                }
+            } else {
+                self.chat_panel.push(
+                    "system".into(), "system".into(),
+                    format!("Unknown term '{term}'. {SPAWN_USAGE}"),
+                    None, None,
+                );
+                return Ok(());
+            }
+        }
+
+        // Cloud backends need an API key BEFORE we
+        // provision anything — resolving it late would
+        // leave an orphan Being in the DB.
+        let api_key = match backend_kind.key_provider() {
+            Some(provider) => match llung_core::secrets::load_api_key(provider).await {
+                Ok(key) => Some(key),
+                Err(e) => {
+                    self.chat_panel.push(
+                        "system".into(), "system".into(),
+                        format!(
+                            "{backend_kind:?} backend needs an API key: {e} \
+                             (`/key set {provider}`)"
+                        ),
+                        None, None,
+                    );
+                    return Ok(());
+                }
+            },
+            None => None,
+        };
+
+        // Provision in DB: new Being + new Machine — or, for a name
+        // spawned before, the SAME identity: its kernel state, standing
+        // grants, watches and unanswered messages come back with it.
+        let (agent_id, resumed) = agent::provision_or_resume_agent(db, &name)?;
+        let home_topic = topics
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.current_topic.clone());
+        let restored_watches = db.watch_load(&agent_id.being.being_id).map(|w| w.len()).unwrap_or(0);
+        let restored_inbox = db.inbox_load(&agent_id.being.being_id).map(|i| i.len()).unwrap_or(0);
+
+        // Start the agent's own network stack
+        let (agent_app, agent_event_rx) = LlungApp::init(
+            CoreConfig {
+                db_path: self.config.db_path.clone(),
+                chat_topic: home_topic.clone(),
+                relays: CoreConfig::relays_from_env(),
+            },
+            agent_id.machine,
+            agent_id.being.clone(),
+        ).await?;
+
+        // Spawn the agent loop. The Aukora kernel and the
+        // wasm tool worker are wired up inside `new`; the
+        // history compressor shares the agent's model
+        // backend (with a compressor system prompt).
+        let agent_cmd_tx = agent_app.command_tx();
+
+        // Permission prompts arrive on the app-wide
+        // `perm_tx` (created in `run`); our answer goes
+        // back on the request's oneshot. `/grant`
+        // commands travel the parallel cmd channel.
+        let (grant_tx, grant_cmd_rx) = mpsc::channel::<agent::AgentCommand>(8);
+
+        // Same-process wiring: our node and the agent's
+        // node never discover each other when the host
+        // filters multicast (broken mDNS), so hand the
+        // agent our listen addresses and have it dial us
+        // directly. Without this every topic publish dies
+        // with NoPeersSubscribedToTopic.
+        if let Some(our_tx) = &self.cmd_tx {
+            let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+            if our_tx
+                .send(NetworkCommand::GetListenAddrs { responder: resp_tx })
+                .await
+                .is_ok()
+            {
+                if let Ok(addrs) = resp_rx.await {
+                    for addr in addrs {
+                        let _ = agent_cmd_tx
+                            .send(NetworkCommand::Dial { multiaddr: addr })
+                            .await;
+                    }
+                }
+            }
+        }
+        // Model default is backend-specific: a Kimi
+        // spawn without model= gets the Kimi default.
+        let agent_config = AgentConfig {
+            name: name.clone(),
+            model: model.clone().unwrap_or_else(|| backend_kind.default_model()),
+            backend: backend_kind,
+            thinking,
+            ..Default::default()
+        };
+        // Multimodal input: resolve attachment cids
+        // against the media cache so a vision backend
+        // (SenseNova + mmproj, Claude) can SEE images the
+        // chat carries — the agent's own published plots
+        // included. A dedicated connection: rusqlite
+        // `Connection` is Send but not Sync.
+        let media_lookup = {
+            let media_db = Database::open(
+                self.config.db_path.to_str().ok_or("non-UTF8 db path")?,
+            )?;
+            let media_db = std::sync::Arc::new(std::sync::Mutex::new(media_db));
+            move |cid: &str| media_db.lock().ok()?.get_avatar_cache(cid).ok().flatten()
+        };
+        // The agent's model, plus (Anthropic) a cheaper
+        // model for history compression.
+        let (backend, cheap_compressor): (
+            Box<dyn agent::interface::Backend>,
+            Option<(Box<dyn agent::interface::Backend>, String)>,
+        ) = match agent_config.backend {
+            agent::config::BackendKind::Anthropic => {
+                let mut claude = agent::interface::Anthropic::from_config(&agent_config)
+                    .with_media_lookup(media_lookup);
+                if let Some(key) = api_key {
+                    claude = claude.with_api_key(key);
+                }
+                let compressor = claude.compressor();
+                let label = compressor.model().to_string();
+                (Box::new(claude), Some((Box::new(compressor), label)))
+            }
+            _ => {
+                let mut backend = OpenAiCompatible::from_config(&agent_config)
+                    .with_media_lookup(media_lookup);
+                if let Some(key) = api_key {
+                    backend = backend.with_api_key(key);
+                }
+                // llama-server identifies models by their
+                // full GGUF path — ask which model it
+                // serves instead of guessing a friendly
+                // name. Failure keeps the configured
+                // fallback; probe() reports the outage
+                // right below when the server is down.
+                if agent_config.backend == agent::config::BackendKind::LlamaCpp {
+                    backend.discover_model().await;
+                }
+                (Box::new(backend), None)
+            }
+        };
+
+        // Warn early when the model server isn't there —
+        // otherwise the agent simply never answers and it
+        // looks like a hang.
+        let backend_up = match backend.probe().await {
+            Ok(()) => true,
+            Err(e) => {
+                self.chat_panel.push(
+                    "system".into(), "system".into(),
+                    format!(
+                        "Warning: model backend {backend_kind:?} unreachable ({e}). \
+                         The agent will fail until it is up — or respawn with backend=..."
+                    ),
+                    None, None,
+                );
+                false
+            }
+        };
+
+        // History compression: on the local llamacpp
+        // backend SmolVLM does it (same llama-server,
+        // router mode); on Anthropic the cheap model;
+        // elsewhere the agent's own model.
+        // The profile sizes the history view: a frontier
+        // model sees ~400 KB verbatim before any compression.
+        let profile = agent::config::ModelProfile::for_backend(agent_config.backend);
+        // LLUNG_COMPRESSOR=rules: plain truncation, never a
+        // model call (explicit; not upgraded to the agent's model).
+        let rules_only = std::env::var("LLUNG_COMPRESSOR")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("rules"));
+        let compressor = if rules_only {
+            HistoryCompressor::rules_only(profile.context_budget)
+        } else if let Some((model, label)) = cheap_compressor {
+            HistoryCompressor::with_model(model).with_label(label)
+        } else if agent::history::uses_smolvlm(&agent_config) {
+            let mut smol = OpenAiCompatible::smolvlm(9931);
+            if !smol.discover_smolvlm().await && backend_up {
+                self.chat_panel.push(
+                    "system".into(), "system".into(),
+                    "Warning: llama-server lists no SmolVLM model (router mode, \
+                     see scripts/serve-sensenova.sh). History compression falls \
+                     back to truncation.".into(),
+                    None, None,
+                );
+            }
+            HistoryCompressor::with_model(Box::new(smol)).with_label("SmolVLM")
+        } else {
+            HistoryCompressor::with_model(
+                backend.try_duplicate().ok_or("model backend cannot be duplicated")?,
+            )
+        }
+        .with_budget(profile.context_budget);
+        let stream_tx = self
+            .stream_tx
+            .clone()
+            .ok_or("streaming channel not initialized")?;
+        let perm_tx = self
+            .perm_tx
+            .clone()
+            .ok_or("permission channel not initialized")?;
+        let ctx = AgentLoopContext::new(
+            agent_config.clone(),
+            backend,
+            compressor,
+            Database::open(
+                self.config.db_path.to_str().ok_or("non-UTF8 db path")?,
+            )?,
+            agent_cmd_tx.clone(),
+            home_topic.clone(),
+            agent_id.being.being_id.clone(),
+            name.clone(),
+            stream_tx,
+            perm_tx,
+        );
+        // Readable while the loop is busy in a turn: /status, the
+        // status row.
+        self.agent_status.insert(name.clone(), ctx.status_handle());
+        // Supervised: a panic in the loop is logged and shown in
+        // /status instead of the agent silently going deaf.
+        agent::spawn_agent_loop(ctx, agent_event_rx, grant_cmd_rx);
+        // Every topic it answered on before, not just the first.
+        for topic in topics.iter().skip(1) {
+            let _ = agent_cmd_tx
+                .send(NetworkCommand::SubscribeTopic {
+                    topic: IdentTopic::new(topic),
+                })
+                .await;
+            let _ = grant_tx
+                .send(agent::AgentCommand::JoinTopic { topic: topic.clone() })
+                .await;
+        }
+        // Remember how it was spawned: `/agent spawn <name>` without
+        // terms and the startup resume reuse this.
+        let spec = SpawnSpec { terms: terms.clone(), topics: topics.clone() };
+        if let Ok(json) = serde_json::to_string(&spec) {
+            if let Err(e) = db.agent_spawn_save(&name, &agent_id.being.being_id, &json) {
+                tracing::warn!("agent spawn not remembered: {e}");
+            }
+        }
+
+        // The agent's Being is already a peer (its own
+        // machine + being in the DB, listed in known_peers
+        // below). Keep only what /invite needs: a handle
+        // to tell its network stack to join a topic.
+        self.agent_cmd_txs.insert(name.clone(), agent_cmd_tx);
+
+        // Also add to known_peers so presence rendering works
+        self.agent_grant_txs.insert(name.clone(), grant_tx);
+        self.known_peers.insert(
+            agent_id.being.being_id.clone(),
+            PeerInfo {
+                name: name.clone(),
+                avatar_cid: None,
+                avatar: None,
+                enc_public_key: None,
+            }
+        );
+
+        self.chat_panel.push(
+            "system".into(), "system".into(),
+            // Already in this topic: its network joined
+            // #current_topic at init and the loop answers
+            // there — no /invite step needed.
+            format!(
+                "Agent '{name}' is {state} in #{home_topic} (backend: {backend_kind:?}) — talk to it with @{name}. \
+                 To bring it to another topic later: /join #other, then /invite {name}{restored}",
+                state = if resumed { "back (same identity)" } else { "ready" },
+                restored = if restored_watches + restored_inbox > 0 {
+                    format!(
+                        ". Restored: {restored_watches} watch(es), {restored_inbox} unanswered message(s)"
+                    )
+                } else {
+                    String::new()
+                },
+            ),
+            None, None,
+        );
+        self.update_status_line(db);
+        Ok(())
+    }
+
     async fn handle_command(
         &mut self,
         cmd: &str,
@@ -2157,17 +2577,7 @@ impl App {
         };
 
         match name {
-            "/quit" | "/q" => {
-                {
-                    use std::io::Write;
-                    let mut out = std::io::stdout();
-                    let _ = out.write_all(&crate::terminal::cleanup_sequence());
-                    let _ = out.flush();
-                }
-                crossterm::terminal::disable_raw_mode().ok();
-                let _ = std::io::stdout().execute(crossterm::terminal::LeaveAlternateScreen);
-                std::process::exit(0);
-            }
+            "/quit" | "/q" => quit_cleanly(),
             "/peers" => self.toggle_sidebar(SidebarMode::Peers),
             "/chats" => self.toggle_sidebar(SidebarMode::Chats),
             "/media" => self.toggle_sidebar(SidebarMode::Media),
@@ -2214,303 +2624,25 @@ impl App {
                     "spawn" => {
                         let name = parts.next().unwrap_or("").to_string();
                         if name.is_empty() {
-                            self.chat_panel.push(
-                                "system".into(), "system".into(),
-                                "Usage: /agent spawn <name> [backend=llamacpp|lemonade|kimi|kimi-coding|anthropic] [model=<id>] [thinking=low|medium|high]".into(),
-                                None, None,
-                            );
+                            self.system(SPAWN_USAGE);
                             return Ok(());
                         }
-
-                        // A name collision leaves two agent loops answering
-                        // the same @mention (e.g. one with a dead backend,
-                        // one healthy) — confusing at best. Require a fresh
-                        // name per spawn.
-                        if self.agent_cmd_txs.contains_key(&name) {
-                            self.chat_panel.push(
-                                "system".into(), "system".into(),
-                                format!("Agent '{name}' already exists. Pick another name (or restart to respawn)."),
-                                None, None,
-                            );
-                            return Ok(());
-                        }
-
-                        // Optional terms after the name, e.g.
-                        // `/agent spawn helper backend=lemonade` or
-                        // `/agent spawn scout backend=kimi model=kimi-k2-thinking thinking=high`.
-                        const SPAWN_USAGE: &str = "Usage: /agent spawn <name> [backend=llamacpp|lemonade|kimi|kimi-coding|anthropic] [model=<id>] [thinking=low|medium|high]";
-                        let mut backend_kind = agent::config::BackendKind::default();
-                        let mut model: Option<String> = None;
-                        let mut thinking: Option<agent::config::ThinkingLevel> = None;
-                        for term in parts {
-                            if let Some(value) = term.strip_prefix("backend=") {
-                                match agent::config::BackendKind::parse(value) {
-                                    Some(kind) => backend_kind = kind,
-                                    None => {
-                                        self.chat_panel.push(
-                                            "system".into(), "system".into(),
-                                            format!("Unknown backend '{value}'. Try: llamacpp, lemonade, kimi, kimi-coding, anthropic"),
-                                            None, None,
-                                        );
-                                        return Ok(());
-                                    }
-                                }
-                            } else if let Some(value) = term.strip_prefix("model=") {
-                                model = Some(value.to_string());
-                            } else if let Some(value) = term.strip_prefix("thinking=") {
-                                match agent::config::ThinkingLevel::parse(value) {
-                                    Some(level) => thinking = Some(level),
-                                    None => {
-                                        self.chat_panel.push(
-                                            "system".into(), "system".into(),
-                                            format!("Unknown thinking level '{value}'. Try: low, medium, high"),
-                                            None, None,
-                                        );
-                                        return Ok(());
-                                    }
-                                }
-                            } else {
-                                self.chat_panel.push(
-                                    "system".into(), "system".into(),
-                                    format!("Unknown term '{term}'. {SPAWN_USAGE}"),
-                                    None, None,
-                                );
-                                return Ok(());
+                        let mut terms: Vec<String> = parts.map(String::from).collect();
+                        let stored = stored_spawn(db, &name);
+                        // Bare `/agent spawn <name>` for an agent spawned
+                        // before: same backend/model/thinking as last time.
+                        if terms.is_empty() {
+                            if let Some(spec) = &stored {
+                                terms = spec.terms.clone();
                             }
                         }
-
-                        // Cloud backends need an API key BEFORE we
-                        // provision anything — resolving it late would
-                        // leave an orphan Being in the DB.
-                        let api_key = match backend_kind.key_provider() {
-                            Some(provider) => match llung_core::secrets::load_api_key(provider).await {
-                                Ok(key) => Some(key),
-                                Err(e) => {
-                                    self.chat_panel.push(
-                                        "system".into(), "system".into(),
-                                        format!(
-                                            "{backend_kind:?} backend needs an API key: {e} \
-                                             (`/key set {provider}`)"
-                                        ),
-                                        None, None,
-                                    );
-                                    return Ok(());
-                                }
-                            },
-                            None => None,
-                        };
-
-                        // Provision in DB: new Being + new Machine
-                        let agent_id = agent::provision_agent(db, &name)?;
-            
-                        // Start the agent's own network stack
-                        let (agent_app, agent_event_rx) = LlungApp::init(
-                            CoreConfig {
-                                db_path: self.config.db_path.clone(),
-                                chat_topic: self.current_topic.clone(),
-                                relays: CoreConfig::relays_from_env(),
-                            },
-                            agent_id.machine,
-                            agent_id.being.clone(),
-                        ).await?;
-
-                        // Spawn the agent loop. The Aukora kernel and the
-                        // wasm tool worker are wired up inside `new`; the
-                        // history compressor shares the agent's model
-                        // backend (with a compressor system prompt).
-                        let agent_cmd_tx = agent_app.command_tx();
-
-                        // Permission prompts arrive on the app-wide
-                        // `perm_tx` (created in `run`); our answer goes
-                        // back on the request's oneshot. `/grant`
-                        // commands travel the parallel cmd channel.
-                        let (grant_tx, grant_cmd_rx) = mpsc::channel::<agent::AgentCommand>(8);
-
-                        // Same-process wiring: our node and the agent's
-                        // node never discover each other when the host
-                        // filters multicast (broken mDNS), so hand the
-                        // agent our listen addresses and have it dial us
-                        // directly. Without this every topic publish dies
-                        // with NoPeersSubscribedToTopic.
-                        if let Some(our_tx) = &self.cmd_tx {
-                            let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
-                            if our_tx
-                                .send(NetworkCommand::GetListenAddrs { responder: resp_tx })
-                                .await
-                                .is_ok()
-                            {
-                                if let Ok(addrs) = resp_rx.await {
-                                    for addr in addrs {
-                                        let _ = agent_cmd_tx
-                                            .send(NetworkCommand::Dial { multiaddr: addr })
-                                            .await;
-                                    }
-                                }
+                        let mut topics = vec![self.current_topic.clone()];
+                        for t in stored.map(|s| s.topics).unwrap_or_default() {
+                            if !topics.contains(&t) {
+                                topics.push(t);
                             }
                         }
-                        // Model default is backend-specific: a Kimi
-                        // spawn without model= gets the Kimi default.
-                        let agent_config = AgentConfig {
-                            name: name.clone(),
-                            model: model.clone().unwrap_or_else(|| backend_kind.default_model()),
-                            backend: backend_kind,
-                            thinking,
-                            ..Default::default()
-                        };
-                        // Multimodal input: resolve attachment cids
-                        // against the media cache so a vision backend
-                        // (SenseNova + mmproj, Claude) can SEE images the
-                        // chat carries — the agent's own published plots
-                        // included. A dedicated connection: rusqlite
-                        // `Connection` is Send but not Sync.
-                        let media_lookup = {
-                            let media_db = Database::open(
-                                self.config.db_path.to_str().ok_or("non-UTF8 db path")?,
-                            )?;
-                            let media_db = std::sync::Arc::new(std::sync::Mutex::new(media_db));
-                            move |cid: &str| media_db.lock().ok()?.get_avatar_cache(cid).ok().flatten()
-                        };
-                        // The agent's model, plus (Anthropic) a cheaper
-                        // model for history compression.
-                        let (backend, cheap_compressor): (
-                            Box<dyn agent::interface::Backend>,
-                            Option<(Box<dyn agent::interface::Backend>, String)>,
-                        ) = match agent_config.backend {
-                            agent::config::BackendKind::Anthropic => {
-                                let mut claude = agent::interface::Anthropic::from_config(&agent_config)
-                                    .with_media_lookup(media_lookup);
-                                if let Some(key) = api_key {
-                                    claude = claude.with_api_key(key);
-                                }
-                                let compressor = claude.compressor();
-                                let label = compressor.model().to_string();
-                                (Box::new(claude), Some((Box::new(compressor), label)))
-                            }
-                            _ => {
-                                let mut backend = OpenAiCompatible::from_config(&agent_config)
-                                    .with_media_lookup(media_lookup);
-                                if let Some(key) = api_key {
-                                    backend = backend.with_api_key(key);
-                                }
-                                // llama-server identifies models by their
-                                // full GGUF path — ask which model it
-                                // serves instead of guessing a friendly
-                                // name. Failure keeps the configured
-                                // fallback; probe() reports the outage
-                                // right below when the server is down.
-                                if agent_config.backend == agent::config::BackendKind::LlamaCpp {
-                                    backend.discover_model().await;
-                                }
-                                (Box::new(backend), None)
-                            }
-                        };
-
-                        // Warn early when the model server isn't there —
-                        // otherwise the agent simply never answers and it
-                        // looks like a hang.
-                        let backend_up = match backend.probe().await {
-                            Ok(()) => true,
-                            Err(e) => {
-                                self.chat_panel.push(
-                                    "system".into(), "system".into(),
-                                    format!(
-                                        "Warning: model backend {backend_kind:?} unreachable ({e}). \
-                                         The agent will fail until it is up — or respawn with backend=..."
-                                    ),
-                                    None, None,
-                                );
-                                false
-                            }
-                        };
-
-                        // History compression: on the local llamacpp
-                        // backend SmolVLM does it (same llama-server,
-                        // router mode); on Anthropic the cheap model;
-                        // elsewhere the agent's own model.
-                        // The profile sizes the history view: a frontier
-                        // model sees ~400 KB verbatim before any compression.
-                        let profile = agent::config::ModelProfile::for_backend(agent_config.backend);
-                        // LLUNG_COMPRESSOR=rules: plain truncation, never a
-                        // model call (explicit; not upgraded to the agent's model).
-                        let rules_only = std::env::var("LLUNG_COMPRESSOR")
-                            .is_ok_and(|v| v.eq_ignore_ascii_case("rules"));
-                        let compressor = if rules_only {
-                            HistoryCompressor::rules_only(profile.context_budget)
-                        } else if let Some((model, label)) = cheap_compressor {
-                            HistoryCompressor::with_model(model).with_label(label)
-                        } else if agent::history::uses_smolvlm(&agent_config) {
-                            let mut smol = OpenAiCompatible::smolvlm(9931);
-                            if !smol.discover_smolvlm().await && backend_up {
-                                self.chat_panel.push(
-                                    "system".into(), "system".into(),
-                                    "Warning: llama-server lists no SmolVLM model (router mode, \
-                                     see scripts/serve-sensenova.sh). History compression falls \
-                                     back to truncation.".into(),
-                                    None, None,
-                                );
-                            }
-                            HistoryCompressor::with_model(Box::new(smol)).with_label("SmolVLM")
-                        } else {
-                            HistoryCompressor::with_model(
-                                backend.try_duplicate().ok_or("model backend cannot be duplicated")?,
-                            )
-                        }
-                        .with_budget(profile.context_budget);
-                        let stream_tx = self
-                            .stream_tx
-                            .clone()
-                            .ok_or("streaming channel not initialized")?;
-                        let perm_tx = self
-                            .perm_tx
-                            .clone()
-                            .ok_or("permission channel not initialized")?;
-                        let ctx = AgentLoopContext::new(
-                            agent_config.clone(),
-                            backend,
-                            compressor,
-                            Database::open(
-                                self.config.db_path.to_str().ok_or("non-UTF8 db path")?,
-                            )?,
-                            agent_cmd_tx.clone(),
-                            self.current_topic.clone(),
-                            agent_id.being.being_id.clone(),
-                            name.clone(),
-                            stream_tx,
-                            perm_tx,
-                        );
-                        tokio::spawn(run_agent_loop(ctx, agent_event_rx, grant_cmd_rx));
-
-                        // The agent's Being is already a peer (its own
-                        // machine + being in the DB, listed in known_peers
-                        // below). Keep only what /invite needs: a handle
-                        // to tell its network stack to join a topic.
-                        self.agent_cmd_txs.insert(name.clone(), agent_cmd_tx);
-
-                        // Also add to known_peers so presence rendering works
-                        self.agent_grant_txs.insert(name.clone(), grant_tx);
-                        self.known_peers.insert(
-                            agent_id.being.being_id.clone(),
-                            PeerInfo {
-                                name: name.clone(),
-                                avatar_cid: None,
-                                avatar: None,
-                                enc_public_key: None,
-                            }
-                        );
-
-                        self.chat_panel.push(
-                            "system".into(), "system".into(),
-                            // Already in this topic: its network joined
-                            // #current_topic at init and the loop answers
-                            // there — no /invite step needed.
-                            format!(
-                                "Agent '{name}' is ready in #{topic} (backend: {backend_kind:?}) — talk to it with @{name}. \
-                                 To bring it to another topic later: /join #other, then /invite {name}",
-                                topic = self.current_topic,
-                            ),
-                            None, None,
-                        );
-                        self.update_status_line(db);
+                        self.spawn_agent(db, name, terms, topics).await?;
                     }
                     _ => {
                         self.chat_panel.push(
@@ -2659,6 +2791,8 @@ impl App {
                     }
                 }
             }
+            "/stop" => self.stop_agents(args.trim()).await,
+            "/status" => self.show_agent_status(),
             "/tools" => {
                 for line in Self::format_tool_listing(args.trim()) {
                     self.chat_panel
@@ -2691,7 +2825,7 @@ impl App {
                     }
                 }
             }
-            "/places" | "/workspace" | "/runs" | "/data" => {
+            "/places" | "/workspace" | "/runs" | "/data" | "/rw" => {
                 match parse_places_command(name, args) {
                     Err(usage) => self.system(usage),
                     Ok(None) => self.places_show(),
@@ -2752,6 +2886,83 @@ impl App {
         match result {
             Some((_mime, data)) => self.on_image_fetched(db, &cid, &data),
             None => tracing::debug!(%cid, "image not on any relay (yet)"),
+        }
+    }
+
+    /// `/stop [agent]`: abort the running turn of one agent, or of every
+    /// local agent. Queued messages and watches stay.
+    async fn stop_agents(&mut self, agent: &str) {
+        let targets: Vec<String> = if agent.is_empty() {
+            let mut all: Vec<String> = self.agent_grant_txs.keys().cloned().collect();
+            all.sort();
+            all
+        } else {
+            vec![agent.trim_start_matches('@').to_string()]
+        };
+        if targets.is_empty() {
+            self.system("no local agents — spawn one with /agent spawn");
+            return;
+        }
+        for name in targets {
+            let busy = self
+                .agent_status
+                .get(&name)
+                .is_some_and(|h| agent::status::snapshot(h).turn_since.is_some());
+            match self.agent_grant_txs.get(&name) {
+                None => self.system(format!("no local agent named '{name}'")),
+                Some(_) if !busy => self.system(format!("{name}: not in a turn")),
+                Some(tx) => {
+                    // try_send: never block the UI on a full channel.
+                    match tx.try_send(agent::AgentCommand::Stop) {
+                        Ok(()) => self.system(format!("{name}: stopping the current turn…")),
+                        Err(e) => self.system(format!("{name}: stop not delivered ({e})")),
+                    }
+                }
+            }
+        }
+    }
+
+    /// `/status`: what every local agent is doing, plus its watches.
+    fn show_agent_status(&mut self) {
+        if self.agent_status.is_empty() {
+            self.system("no local agents — spawn one with /agent spawn");
+            return;
+        }
+        let mut names: Vec<String> = self.agent_status.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            let st = agent::status::snapshot(&self.agent_status[&name]);
+            self.system(st.summary());
+            for w in &st.watches {
+                self.system(format!("    ⏰ {w}"));
+            }
+            if let Some(e) = &st.last_error {
+                self.system(format!("    last problem: {e}"));
+            }
+        }
+    }
+
+    /// Bring back, at startup, every remembered agent with unfinished
+    /// business (watches or unanswered messages) — a watch set before a
+    /// restart must still wake its agent.
+    async fn resume_agents(&mut self, db: &Database) {
+        let spawns = db.agent_spawn_load_all().unwrap_or_default();
+        for (name, being_id, spec) in spawns {
+            let watches = db.watch_load(&being_id).map(|w| w.len()).unwrap_or(0);
+            let inbox = db.inbox_load(&being_id).map(|i| i.len()).unwrap_or(0);
+            if watches + inbox == 0 || self.agent_grant_txs.contains_key(&name) {
+                continue;
+            }
+            let spec: SpawnSpec = serde_json::from_str(&spec).unwrap_or_default();
+            let topics = if spec.topics.is_empty() {
+                vec![self.current_topic.clone()]
+            } else {
+                spec.topics.clone()
+            };
+            tracing::info!(agent = %name, watches, inbox, "resuming agent");
+            if let Err(e) = self.spawn_agent(db, name.clone(), spec.terms, topics).await {
+                self.system(format!("could not resume agent '{name}': {e}"));
+            }
         }
     }
 
@@ -2866,6 +3077,9 @@ impl App {
             "  /branch next|prev — switch to a sibling branch at the same fork".into(),
             "  /branch tip — return to the newest branch".into(),
             "  /tools [name] — list tools, or show one tool's description and arguments".into(),
+            "  /agent spawn <name> again (no options) — resume an earlier agent: same identity, backend, topics, watches and unanswered messages".into(),
+            "  /status — what each local agent is doing (phase, turn time, queue, watches)".into(),
+            "  /stop [agent] — abort an agent's running turn (default: all); queued messages and watches stay".into(),
             "  /grant list — standing tool grants per local agent".into(),
             "  /grant <effect> perpetual [agent] — pre-authorize a tool (e.g. bash, repl, gpu:torch); agent defaults to all · or answer Y at a prompt".into(),
             "  /grant revoke <effect> [agent] — remove a standing grant".into(),
@@ -2873,7 +3087,7 @@ impl App {
             "  /key list — API keys per provider · /key set <provider> — store one (hidden input, login keyring) · /key delete <provider>".into(),
             "  /plot <csv-path> [kind=scatter|histogram|cdf] [x=col] [y=col] [z=col] — run plot_device on a file yourself".into(),
             "  /places — where agents work: workspace (code), runs (writable scratch: checkpoints, plots), data (read-only)".into(),
-            "  /workspace <dir>|reset · /runs <dir>|reset · /data add|rm <dir> — change them (saved; agents are told next turn)".into(),
+            "  /workspace <dir>|reset · /runs <dir>|reset · /rw add|rm <dir> · /data add|rm <dir> — change them (saved; agents are told next turn)".into(),
             "  /attach <path> [caption] — send an image".into(),
             "  /peers · /chats · /media — toggle the sidebars".into(),
             "  /theme <name | light/dark | path.json> · /theme reload — theme picker".into(),
@@ -2997,6 +3211,20 @@ impl App {
                         .send(agent::AgentCommand::JoinTopic { topic: topic_id.clone() })
                         .await;
                 }
+                // Remembered, so a resumed agent answers here too.
+                if let Some(mut spec) = stored_spawn(db, q) {
+                    if !spec.topics.contains(&topic_id) {
+                        spec.topics.push(topic_id.clone());
+                        let being = db
+                            .agent_spawn_load_all()
+                            .ok()
+                            .and_then(|all| all.into_iter().find(|(n, _, _)| n == q))
+                            .map(|(_, b, _)| b);
+                        if let (Some(being), Ok(json)) = (being, serde_json::to_string(&spec)) {
+                            let _ = db.agent_spawn_save(q, &being, &json);
+                        }
+                    }
+                }
                 continue;
             }
             // REMOTE PEER: resolve via known_peers / DHT
@@ -3081,6 +3309,20 @@ enum KeyCommand {
 }
 
 /// `/key` subcommands; providers mirror `llung_core::secrets`.
+/// Restore the terminal (keyboard flags, raw mode, alt screen) and
+/// exit. A bare `process::exit` leaves the shell in raw mode.
+fn quit_cleanly() -> ! {
+    {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        let _ = out.write_all(&crate::terminal::cleanup_sequence());
+        let _ = out.flush();
+    }
+    crossterm::terminal::disable_raw_mode().ok();
+    let _ = std::io::stdout().execute(crossterm::terminal::LeaveAlternateScreen);
+    std::process::exit(0);
+}
+
 fn parse_key_command(args: &str) -> Result<KeyCommand, String> {
     let parts: Vec<&str> = args.split_whitespace().collect();
     match parts.as_slice() {
@@ -3096,17 +3338,21 @@ fn parse_key_command(args: &str) -> Result<KeyCommand, String> {
 }
 
 const PLACES_USAGE: &str = "\
-Usage: /places | /workspace [<dir> | reset] | /runs [<dir> | reset] | /data [add <dir> | rm <dir>]
+Usage: /places | /workspace [<dir> | reset] | /runs [<dir> | reset] | /rw [add <dir> | rm <dir>]
+       | /data [add <dir> | rm <dir>]
 
 workspace — the code agents read (writes need your approval); default:
             the launch directory
 runs      — agents' writable scratch: experiment runs, checkpoints,
             plots; default: the app data dir. Must already exist (an
             unmounted drive is refused, never created)
+rw        — extra read/write/exec directories, no approval needed
+            (e.g. experiments/ in the workspace); as many as you like
 data      — read-only input directories (CSV files, traces)
 
 Changes are saved to ~/.config/llung/places.json. LLUNG_WORKSPACE,
-LLUNG_RUNS_DIR and LLUNG_RO_BINDS override the saved values at launch.";
+LLUNG_RUNS_DIR override the saved values at launch; LLUNG_RW_BINDS and
+LLUNG_RO_BINDS (colon-separated) add to them.";
 
 /// `/places`, `/workspace`, `/runs`, `/data`. `Ok(None)` = show.
 fn parse_places_command(
@@ -3132,12 +3378,17 @@ fn parse_places_command(
                 Change::Runs(value)
             }))
         }
-        "/data" => {
+        "/data" | "/rw" => {
+            let rw = name == "/rw";
             let (sub, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
             match (sub, unquote(rest)) {
                 ("" | "list", _) => Ok(None),
-                ("add", p) if !p.is_empty() => Ok(Some(Change::AddData(p))),
-                ("rm" | "remove", p) if !p.is_empty() => Ok(Some(Change::RemoveData(p))),
+                ("add", p) if !p.is_empty() => {
+                    Ok(Some(if rw { Change::AddRw(p) } else { Change::AddData(p) }))
+                }
+                ("rm" | "remove", p) if !p.is_empty() => {
+                    Ok(Some(if rw { Change::RemoveRw(p) } else { Change::RemoveData(p) }))
+                }
                 _ => Err(PLACES_USAGE.into()),
             }
         }
@@ -3213,7 +3464,7 @@ fn tier_label(tier: agent::effects::Tier) -> &'static str {
 /// `/plot` paths accept the mention form too: strip a leading `@`,
 /// expand `~`.
 fn normalize_plot_path(token: &str) -> String {
-    shellexpand::tilde(token.strip_prefix('@').unwrap_or(token)).to_string()
+    crate::completion::absolutize_cwd(token.strip_prefix('@').unwrap_or(token))
 }
 
 /// pi-style file mentions: tokens like `@/path/to.csv` or `@~/data.csv`
@@ -3227,11 +3478,13 @@ fn expand_file_mentions(text: &str) -> String {
 fn expand_one_mention(token: &str) -> String {
     let Some(rest) = token
         .strip_prefix('@')
-        .filter(|r| r.starts_with('/') || r.starts_with('~'))
+        .filter(|r| {
+            r.starts_with('/') || r.starts_with('~') || crate::completion::is_cwd_relative(r)
+        })
     else {
         return token.to_string();
     };
-    let expanded = shellexpand::tilde(rest).to_string();
+    let expanded = crate::completion::absolutize_cwd(rest);
     let Ok(meta) = std::fs::metadata(&expanded) else {
         return token.to_string();
     };
@@ -3387,6 +3640,8 @@ mod tests {
             );
             assert_eq!(p("/data", "add ~/Code/data"), format!("{:?}", Ok::<_, String>(Some(Change::AddData("~/Code/data".into())))));
             assert_eq!(p("/data", "rm /x"), format!("{:?}", Ok::<_, String>(Some(Change::RemoveData("/x".into())))));
+            assert_eq!(p("/rw", "add experiments"), format!("{:?}", Ok::<_, String>(Some(Change::AddRw("experiments".into())))));
+            assert_eq!(p("/rw", "rm /x"), format!("{:?}", Ok::<_, String>(Some(Change::RemoveRw("/x".into())))));
             assert_eq!(p("/data", ""), "Ok(None)");
             assert!(p("/data", "add").starts_with("Err"));
             assert!(p("/data", "zap /x").starts_with("Err"));

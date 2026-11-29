@@ -26,10 +26,9 @@ latent steps, the chunked MUX spans are exactly one statement each.
 
 from __future__ import annotations
 
+import codetok
 import numpy as np
 import torch
-
-import codetok
 
 OPS = ("+", "-", "*")
 

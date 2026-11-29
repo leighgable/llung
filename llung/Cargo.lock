@@ -87,6 +87,7 @@ dependencies = [
  "base64 0.22.1",
  "bincode",
  "ed25519-dalek",
+ "futures",
  "globset",
  "grep-regex",
  "grep-searcher",

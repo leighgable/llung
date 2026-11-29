@@ -8,10 +8,14 @@ pub mod paths;
 pub mod permissions;
 pub mod places;
 pub mod sandbox;
+pub mod status;
 pub mod tools;
+pub mod watch;
 pub mod web;
 
-pub use orchestrator::{AgentCommand, AgentLoopContext, AgentStream, run_agent_loop};
+pub use orchestrator::{
+    AgentCommand, AgentLoopContext, AgentStream, run_agent_loop, spawn_agent_loop,
+};
 
 use llung_core::{
     identity::being::{Being, BeingKind},
@@ -33,4 +37,18 @@ pub fn provision_agent(
         db.create_being_for_machine(&machine.peer_id.to_base58(), name, BeingKind::Agent)?;
 
     Ok(AgentIdentity { machine, being })
+}
+
+/// Like [`provision_agent`], but an agent spawned under this name before
+/// keeps its identity: same being id, so its kernel state, standing
+/// grants, watches and unanswered messages (all keyed by being id) come
+/// back with it. Returns whether it was resumed.
+pub fn provision_or_resume_agent(
+    db: &Database,
+    name: &str,
+) -> Result<(AgentIdentity, bool), Box<dyn std::error::Error>> {
+    if let Some((machine, being)) = db.find_agent_identity(name)? {
+        return Ok((AgentIdentity { machine, being }, true));
+    }
+    Ok((provision_agent(db, name)?, false))
 }
