@@ -118,6 +118,45 @@ pub const CREATE_KERNEL_PINNED_TABLE: &str = "
     );
 ";
 
+// An agent's wake-up watches (`watch` tool): the harness polls these
+// between turns and starts a turn when one fires. `spec` is JSON owned by
+// the agent crate. Persisted so a watch outlives an app restart.
+pub const CREATE_AGENT_WATCHES_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS agent_watches (
+        agent_id TEXT NOT NULL,
+        watch_id TEXT NOT NULL,
+        spec TEXT NOT NULL,
+        PRIMARY KEY (agent_id, watch_id)
+    );
+";
+
+// An agent's durable inbox: addressed messages (and wake-ups) that have
+// not been answered yet. Removed when their turn ends; `attempts` stops
+// a message that crashes the app from being replayed forever.
+pub const CREATE_AGENT_INBOX_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS agent_inbox (
+        agent_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        topic TEXT NOT NULL,
+        text TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        enqueued_at INTEGER NOT NULL,
+        PRIMARY KEY (agent_id, message_id)
+    );
+";
+
+// How each local agent was spawned (backend, model, topics, ...: JSON
+// owned by the UI), so it can be resumed after a restart with the same
+// identity.
+pub const CREATE_AGENT_SPAWNS_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS agent_spawns (
+        name TEXT PRIMARY KEY,
+        being_id TEXT NOT NULL,
+        spec TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+";
+
 pub const CREATE_MESSAGE_ATTACHMENTS_TABLE: &str = "
     CREATE TABLE IF NOT EXISTS message_attachments (
         message_id TEXT NOT NULL,
@@ -159,6 +198,9 @@ pub fn run_migrations(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch(CREATE_KERNEL_PINNED_TABLE)?;
     conn.execute_batch(CREATE_AUKORA_SUPERVISOR_TABLE)?;
     conn.execute_batch(CREATE_KERNEL_STANDING_TABLE)?;
+    conn.execute_batch(CREATE_AGENT_WATCHES_TABLE)?;
+    conn.execute_batch(CREATE_AGENT_INBOX_TABLE)?;
+    conn.execute_batch(CREATE_AGENT_SPAWNS_TABLE)?;
 
     // Older databases have a `beings` table without the `kind` column.
     let mut stmt = conn.prepare("PRAGMA table_info(beings)")?;

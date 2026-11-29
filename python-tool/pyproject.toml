@@ -5,4 +5,7 @@ description = "Python environment for the llung repl tool (sandboxed agent inter
 requires-python = ">=3.14"
 dependencies = [
     "numpy",
+    "matplotlib",
+    "plotly",
+    "pandas"
 ]

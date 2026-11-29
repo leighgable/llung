@@ -3,7 +3,9 @@
 // Stateful REPL tool (SANDBOXES.md): long-running interpreters spawned
 // INSIDE the Phase 3 bubblewrap sandbox, with stdin/stdout piped across
 // turns. One session per (agent, session-name) keeps its variables and
-// definitions between tool calls.
+// definitions between tool calls. Interpreters: python, chibi-scheme,
+// futhark, and torch (the fat ROCm torch closure, GPU sandbox, only via
+// the gpu:torch effect).
 //
 // Turn delimiters: interactive interpreters don't exit after a command,
 // so the harness must know when output finished. After every input we
@@ -34,6 +36,10 @@ use crate::sandbox::closure;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const MAX_TIMEOUT_SECS: u64 = 120;
+/// gpu:torch evaluations may run longer: the first Triton kernel use
+/// JIT-compiles and autotunes for minutes (e.g. `cli.py check` on a
+/// model using the prefix kernels). Training itself is detached.
+const MAX_TORCH_TIMEOUT_SECS: u64 = 900;
 /// Futhark idle-read: stdout silence that ends a turn.
 const IDLE_QUIET: Duration = Duration::from_millis(500);
 /// Futhark idle-read: if nothing arrived at all, call the turn done.
@@ -64,6 +70,25 @@ pub enum Interp {
     Python,
     Chibi,
     Futhark,
+    /// The torch trainer interpreter: python with the fat ROCm torch
+    /// closure bound. Always spawned in the GPU-enabled sandbox and
+    /// reachable only through the `gpu:torch` effect.
+    Torch,
+}
+
+/// Pre-resolve every interpreter's toolchain closure (the same
+/// `which` + `store_closure` lookups `ReplSession::spawn` does) so the
+/// first session start skips them. Starts no process: this is lookup
+/// only, so it needs no grant — not even for the `gpu:torch` closure.
+/// Missing interpreters and non-Nix hosts are skipped silently.
+pub(crate) fn warm_closures() {
+    for interp in [Interp::Python, Interp::Chibi, Interp::Futhark, Interp::Torch] {
+        for dep in interp.deps() {
+            if let Some(path) = closure::which(dep) {
+                let _ = closure::store_closure(&path);
+            }
+        }
+    }
 }
 
 impl Interp {
@@ -72,8 +97,9 @@ impl Interp {
             "python" | "python3" => Ok(Interp::Python),
             "chibi" | "chibi-scheme" => Ok(Interp::Chibi),
             "futhark" => Ok(Interp::Futhark),
+            "torch" | "pytorch" | "python-torch" => Ok(Interp::Torch),
             other => Err(format!(
-                "repl: unknown interpreter '{other}' (python | chibi-scheme | futhark)"
+                "repl: unknown interpreter '{other}' (python | chibi-scheme | futhark | torch)"
             )),
         }
     }
@@ -83,16 +109,23 @@ impl Interp {
             Interp::Python => "python",
             Interp::Chibi => "chibi",
             Interp::Futhark => "futhark",
+            Interp::Torch => "torch",
         }
     }
 
     /// Host binaries whose store closure the sandbox needs. Futhark's
-    /// c backend shells out to `cc` at run time.
+    /// c backend shells out to `cc` at run time; Triton compiles its
+    /// runtime shims with `gcc` AT KERNEL-LAUNCH TIME (not a build dep
+    /// of the python env, so it must be bound explicitly); torch
+    /// resolves to the dedicated `torch-python` wrapper (flake:
+    /// torch-interp) so the lean `python3` keeps meaning the plain
+    /// python closure.
     fn deps(&self) -> &'static [&'static str] {
         match self {
             Interp::Python => &["python3"],
             Interp::Chibi => &["chibi-scheme"],
             Interp::Futhark => &["futhark", "cc"],
+            Interp::Torch => &["torch-python", "gcc"],
         }
     }
 
@@ -108,6 +141,9 @@ impl Interp {
                     deps: self.deps(),
                     gpu,
                     extra_ro_binds: empty.clone(),
+                    rw_subdirs: Vec::new(),
+                    require_runs: false,
+                    max_timeout_secs: MAX_TIMEOUT_SECS,
                 }
             };
         match self {
@@ -139,6 +175,25 @@ impl Interp {
                     vec!["repl".into()],
                     backend != Backend::C,
                 ))
+            }
+            Interp::Torch => {
+                // Same sentinel protocol as python — it IS python,
+                // just the fat torch closure with the GPU sandbox
+                // always on. Reached via the gpu:torch effect; the
+                // plain repl tool refuses this interpreter. The
+                // trainer writes runs into the runs directory (mounted
+                // rw in every session); torch REQUIRES it.
+                let _ = backend;
+                let mut cfg = base(
+                    SentinelStyle::Print,
+                    PromptStyle::None,
+                    "torch-python",
+                    vec!["-i".into(), "-q".into(), "-B".into()],
+                    true,
+                );
+                cfg.require_runs = true;
+                cfg.max_timeout_secs = MAX_TORCH_TIMEOUT_SECS;
+                Ok(cfg)
             }
         }
     }
@@ -229,6 +284,16 @@ pub struct SessionConfig {
     /// Extra read-only binds, e.g. a test script living outside the
     /// workspace. Real interpreter configs leave this empty.
     pub extra_ro_binds: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    /// Workspace subdirectories mounted READ-WRITE over the ro
+    /// workspace mount. Created if missing at spawn time. (The built-in
+    /// interpreters use the runs directory instead; see `places`.)
+    pub rw_subdirs: Vec<std::path::PathBuf>,
+    /// Refuse to start without a mounted runs directory (torch: the
+    /// trainer's checkpoints must not silently go nowhere). Other
+    /// sessions just start without it.
+    pub require_runs: bool,
+    /// Upper clamp for a call's `timeout_secs`.
+    pub max_timeout_secs: u64,
 }
 
 impl SessionConfig {
@@ -240,14 +305,14 @@ impl SessionConfig {
 
 #[derive(Debug, Deserialize)]
 pub struct ReplArgs {
-    /// python | chibi-scheme | futhark
+    /// python | chibi-scheme | futhark | torch (torch only via gpu:torch)
     pub interp: String,
     /// Code to evaluate this turn.
     pub input: String,
     /// Session name separating independent states (default: the interpreter name).
     #[serde(default)]
     pub session: Option<String>,
-    /// Per-evaluation wall-clock seconds (default 30, max 120).
+    /// Per-evaluation wall-clock seconds (default 30; max 120, torch 900).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
     /// Futhark only: c (default) | opencl | cuda. Non-c backends need the
@@ -265,6 +330,19 @@ fn parse_args(arguments_json: &str) -> Result<(Interp, Backend, ReplArgs), Strin
         Some(b) => Backend::parse(b)?,
     };
     Ok((interp, backend, args))
+}
+
+/// Args for a `gpu:<interp>` effect. The effect name already says
+/// which interpreter runs, so the gpu schemas only require `input`:
+/// fill in `interp` when the model (correctly) leaves it out.
+fn parse_gpu_args(arguments_json: &str, interp: &str) -> Result<(Interp, Backend, ReplArgs), String> {
+    let mut value: serde_json::Value = serde_json::from_str(arguments_json)
+        .map_err(|e| format!("gpu:{interp}: arguments must be a JSON object with 'input': {e}"))?;
+    let Some(obj) = value.as_object_mut() else {
+        return Err(format!("gpu:{interp}: arguments must be a JSON object with 'input'"));
+    };
+    obj.entry("interp").or_insert_with(|| interp.into());
+    parse_args(&value.to_string()).map_err(|e| e.replacen("repl:", &format!("gpu:{interp}:"), 1))
 }
 
 /// Shared output buffers + wakeup for one session's reader tasks.
@@ -334,12 +412,20 @@ pub struct ReplSession {
     /// Set when the interpreter can no longer be talked to (write
     /// failure or a timed-out runaway); the manager then drops it.
     dead: bool,
+    /// An evaluation is in flight. Still set when the next call comes
+    /// in means that evaluation's future was DROPPED (the turn was
+    /// stopped or timed out): the interpreter may still be running it
+    /// and its sentinel would answer the next input — restart instead.
+    in_flight: bool,
+    /// `Places::generation` the mounts were built from. A session from
+    /// an older generation is restarted (mounts can't change live).
+    generation: u64,
 }
 
 impl ReplSession {
     /// Spawn the interpreter inside a fresh bubblewrap sandbox with the
     /// toolchain closure bound and stdout merged with stderr.
-    async fn spawn(config: &SessionConfig) -> Result<ReplSession, String> {
+    async fn spawn(config: &SessionConfig, places: &crate::places::Places) -> Result<ReplSession, String> {
         if std::env::var("LLUNG_SANDBOX").as_deref() == Ok("off") {
             return Err("repl: LLUNG_SANDBOX=off is not supported for repl sessions (they need persistent pipes)".into());
         }
@@ -359,18 +445,75 @@ impl ReplSession {
         for (src, dest) in &config.extra_ro_binds {
             sb.bind_ro(src, dest);
         }
-        let workspace = std::env::var("LLUNG_WORKSPACE")
-            .map(std::path::PathBuf::from)
-            .or_else(|_| std::env::current_dir())
-            .map_err(|e| format!("repl: cannot resolve workspace: {e}"))?;
+        let workspace = places.workspace().to_path_buf();
         sb.workspace(&workspace, false);
+        // Bind-mount rw_subdirs AFTER the ro workspace mount: bwrap
+        // applies mounts in order, so the later rw bind of the subdir
+        // shadows the ro parent (same shadowing rule as tmpfs /tmp).
+        for sub in &config.rw_subdirs {
+            let path = workspace.join(sub);
+            if let Err(e) = std::fs::create_dir_all(&path) {
+                return Err(format!(
+                    "repl: cannot create rw mount '{}' in the workspace: {e}",
+                    path.display()
+                ));
+            }
+            sb.bind_rw(&path, &path);
+        }
+        // Data directories: data that is too big for the workspace —
+        // e.g. TBs of precomputed teacher traces on an external drive.
+        // Same absolute path inside the sandbox, read at native
+        // bind-mount speed, never writable. Missing ones are skipped.
+        for dir in places.data_dirs() {
+            sb.bind_ro(&dir, &dir);
+        }
+        // Extra rw directories (/rw add): read/write/exec at their own
+        // paths, listed in $LLUNG_RW_DIRS.
+        let rw = places.rw_dirs();
+        for dir in &rw {
+            sb.bind_rw(dir, dir);
+        }
+        if !rw.is_empty() {
+            sb.setenv("LLUNG_RW_DIRS", crate::places::join_paths(&rw));
+        }
+        // Runs: the writable scratch area (checkpoints, metrics,
+        // plots), also exported as $LLUNG_RUNS_DIR. bwrap orders mounts
+        // by depth, so a runs dir inside the workspace or a data dir
+        // stays writable.
+        match places.runs_ready() {
+            Ok(runs) => {
+                sb.bind_rw(&runs, &runs);
+                sb.setenv("LLUNG_RUNS_DIR", runs.to_string_lossy().into_owned());
+            }
+            Err(e) if config.require_runs => return Err(format!("repl: {e}")),
+            Err(e) => tracing::warn!("repl session starts without a runs directory: {e}"),
+        }
         if config.gpu {
             sb.enable_gpu();
             // GPU drivers live outside the store closure; propagate the
-            // host's library path (set by the devShell shellHook).
+            // host's library path and ROCm overrides (set by the
+            // devShell shellHook — e.g. HSA_OVERRIDE_GFX_VERSION for
+            // the gfx1150 iGPU).
             if let Ok(ld) = std::env::var("LD_LIBRARY_PATH") {
                 sb.setenv("LD_LIBRARY_PATH", ld);
             }
+            if let Ok(hsa) = std::env::var("HSA_OVERRIDE_GFX_VERSION") {
+                sb.setenv("HSA_OVERRIDE_GFX_VERSION", hsa);
+            }
+            // Triton (torch kernels, e.g. the `prefix` attention kernels)
+            // JIT-compiles and AUTOTUNES on first use: minutes per
+            // process. HOME is a fresh tmpfs here, so its default cache
+            // (~/.triton) would be lost every session: keep the cache in
+            // the runs dir instead, and persist autotune results too.
+            // Deliberately NOT the host's ~/.triton: a cache the sandbox
+            // can write and the host then loads kernels from would be an
+            // escape hatch.
+            if let Ok(runs) = places.runs_ready() {
+                let cache = runs.join(".cache").join("triton");
+                sb.setenv("TRITON_CACHE_DIR", cache.to_string_lossy().into_owned());
+            }
+            sb.setenv("TRITON_CACHE_AUTOTUNING", "1");
+            sb.setenv("TRITON_DEFAULT_FP_FUSION", "1");
         }
         let mut child = sb.spawn_piped().await?;
         let stdin = child.stdin.take().expect("stdin is piped");
@@ -427,6 +570,8 @@ impl ReplSession {
             style: config.sentinel,
             prompt: config.prompt,
             dead: false,
+            in_flight: false,
+            generation: places.generation,
         })
     }
 
@@ -452,10 +597,13 @@ impl ReplSession {
             return Err(format!("repl: writing to interpreter: {e} (session is dead)"));
         }
         let _ = self.stdin.flush().await;
-        match self.style {
+        self.in_flight = true;
+        let result = match self.style {
             SentinelStyle::None => self.await_idle(timeout).await,
             _ => self.await_sentinel(timeout).await,
-        }
+        };
+        self.in_flight = false;
+        result
     }
 
     /// Sentinel read: drain everything up to and including the token.
@@ -588,6 +736,21 @@ impl ReplManager {
         config: &SessionConfig,
         args: &ReplArgs,
     ) -> Result<String, String> {
+        let places = crate::places::current();
+        self.evaluate_in(agent, config, args, &places).await
+    }
+
+    /// [`Self::evaluate`] with explicit places. A live session spawned
+    /// under a different places generation is restarted first (its
+    /// mounts are stale), and the output says so — the model must know
+    /// its variables are gone.
+    pub async fn evaluate_in(
+        &mut self,
+        agent: &str,
+        config: &SessionConfig,
+        args: &ReplArgs,
+        places: &crate::places::Places,
+    ) -> Result<String, String> {
         let name = args
             .session
             .clone()
@@ -596,19 +759,45 @@ impl ReplManager {
         if self.sessions.get(&key).is_some_and(|s| s.dead) {
             self.sessions.remove(&key);
         }
+        let mut interrupted = false;
+        if self.sessions.get(&key).is_some_and(|s| s.in_flight) {
+            // The previous evaluation was abandoned mid-run (/stop, turn
+            // timeout): its output would desync the sentinel protocol.
+            if let Some(mut stale) = self.sessions.remove(&key) {
+                stale.kill().await;
+            }
+            interrupted = true;
+        }
+        let mut restarted = false;
+        if self.sessions.get(&key).is_some_and(|s| s.generation != places.generation) {
+            if let Some(mut stale) = self.sessions.remove(&key) {
+                stale.kill().await;
+            }
+            restarted = true;
+        }
         if !self.sessions.contains_key(&key) {
-            let session = ReplSession::spawn(config).await?;
+            let session = ReplSession::spawn(config, places).await?;
             self.sessions.insert(key.clone(), session);
         }
         let timeout = Duration::from_secs(
             args.timeout_secs
                 .unwrap_or(DEFAULT_TIMEOUT_SECS)
-                .clamp(1, MAX_TIMEOUT_SECS),
+                .clamp(1, config.max_timeout_secs),
         );
         let session = self.sessions.get_mut(&key).expect("just inserted");
         let result = session.evaluate(&args.input, timeout).await;
         if session.dead {
             self.sessions.remove(&key);
+        }
+        if restarted {
+            return result
+                .map(|out| format!("{RESTART_NOTE}\n{out}"))
+                .map_err(|e| format!("{RESTART_NOTE}\n{e}"));
+        }
+        if interrupted {
+            return result
+                .map(|out| format!("{INTERRUPTED_NOTE}\n{out}"))
+                .map_err(|e| format!("{INTERRUPTED_NOTE}\n{e}"));
         }
         result
     }
@@ -629,6 +818,16 @@ impl ReplManager {
     }
 }
 
+/// Prefixed to the first output of a session restarted because its
+/// previous evaluation was abandoned (turn stopped or timed out).
+pub const INTERRUPTED_NOTE: &str = "[session restarted: your previous evaluation in it was \
+     interrupted (turn stopped or timed out) — its variables are gone]";
+
+/// Prefixed to the first output of a session restarted because the
+/// places changed.
+pub const RESTART_NOTE: &str = "[session restarted: the operator changed the workspace/runs/data \
+                                directories — earlier variables and imports are gone]";
+
 fn config_default_session(config: &SessionConfig) -> String {
     // Matches Interp::default_session for the built-in configs; custom
     // (test) configs fall back to the program name.
@@ -636,15 +835,27 @@ fn config_default_session(config: &SessionConfig) -> String {
         "python3" => "python".into(),
         "chibi-scheme" => "chibi".into(),
         "futhark" => "futhark".into(),
+        "torch-python" => "torch".into(),
         other => other.into(),
     }
 }
 
 /// Tier::Repl executor: the `repl` tool (python, chibi-scheme, futhark
-/// c backend). Non-c futhark backends are refused here — they require
-/// the `gpu:futhark` effect.
-pub async fn run(agent: &str, arguments_json: &str) -> Result<String, String> {
+/// c backend). Non-c futhark backends and the torch interpreter are
+/// refused here — they require the `gpu:futhark` / `gpu:torch` effects.
+pub async fn run(
+    agent: &str,
+    arguments_json: &str,
+    places: &crate::places::Places,
+) -> Result<String, String> {
     let (interp, backend, args) = parse_args(arguments_json)?;
+    if interp == Interp::Torch {
+        return Err(
+            "repl: interp 'torch' runs in the GPU sandbox and requires the gpu:torch effect — \
+             call TOOL {\"name\":\"gpu:torch\",\"arguments\":{...}} instead"
+                .into(),
+        );
+    }
     if backend != Backend::C {
         return Err(format!(
             "repl: futhark backend '{}' requires the gpu:futhark grant — Phase 5 wires the prompt",
@@ -659,17 +870,23 @@ pub async fn run(agent: &str, arguments_json: &str) -> Result<String, String> {
     manager()
         .lock()
         .await
-        .evaluate(agent, &config, &args)
+        .evaluate_in(agent, &config, &args, places)
         .await
 }
 
-/// Tier::Gpu executor (currently only `gpu:futhark`): futhark repl with
-/// the opencl backend inside the GPU-enabled sandbox. Phase 5 adds the
-/// human grant prompt on top of the kernel check.
-pub async fn run_gpu(agent: &str, effect_name: &str, arguments_json: &str) -> Result<String, String> {
+/// Tier::Gpu executor (`gpu:futhark`, `gpu:torch`): futhark repl with
+/// the opencl backend, or the torch trainer interpreter — both inside
+/// the GPU-enabled sandbox. The human grant prompt sits in the
+/// orchestrator (Phase 5), on top of the kernel check.
+pub async fn run_gpu(
+    agent: &str,
+    effect_name: &str,
+    arguments_json: &str,
+    places: &crate::places::Places,
+) -> Result<String, String> {
     match effect_name {
         "futhark" => {
-            let (interp, _backend, mut args) = parse_args(arguments_json)?;
+            let (interp, _backend, mut args) = parse_gpu_args(arguments_json, "futhark")?;
             if interp != Interp::Futhark {
                 return Err("gpu:futhark expects args for interp='futhark'".into());
             }
@@ -678,11 +895,23 @@ pub async fn run_gpu(agent: &str, effect_name: &str, arguments_json: &str) -> Re
             manager()
                 .lock()
                 .await
-                .evaluate(agent, &config, &args)
+                .evaluate_in(agent, &config, &args, places)
+                .await
+        }
+        "torch" => {
+            let (interp, _backend, args) = parse_gpu_args(arguments_json, "torch")?;
+            if interp != Interp::Torch {
+                return Err("gpu:torch expects args for interp='torch'".into());
+            }
+            let config = SessionConfig::for_interp(Interp::Torch, Backend::C)?;
+            manager()
+                .lock()
+                .await
+                .evaluate_in(agent, &config, &args, places)
                 .await
         }
         other => Err(format!(
-            "gpu:{other} has no executor (only gpu:futhark, opencl backend)"
+            "gpu:{other} has no executor (gpu:futhark opencl, gpu:torch)"
         )),
     }
 }
@@ -737,6 +966,9 @@ done
             deps: &[],
             gpu: false,
             extra_ro_binds: vec![(script.to_path_buf(), in_sandbox)],
+            rw_subdirs: Vec::new(),
+            require_runs: false,
+            max_timeout_secs: MAX_TIMEOUT_SECS,
         }
     }
 
@@ -934,8 +1166,8 @@ done
         manager().lock().await.kill_session("test-futhark:futhark").await;
     }
 
-    #[test]
-    fn arg_parsing_and_unknown_names() {
+    #[tokio::test]
+    async fn arg_parsing_and_unknown_names() {
         let (interp, backend, args) = parse_args(
             &serde_json::json!({"interp": "futhark", "input": "1", "backend": "opencl"}).to_string(),
         )
@@ -949,6 +1181,281 @@ done
             .contains("input"));
         assert!(Interp::parse("cobol").unwrap_err().contains("unknown interpreter"));
         assert!(Backend::parse("metal").unwrap_err().contains("unknown backend"));
+        // Torch parses under all its aliases and never routes through
+        // the plain repl executor.
+        assert_eq!(Interp::parse("torch").unwrap(), Interp::Torch);
+        // gpu:torch's schema requires only `input`: interp is implied.
+        let (interp, _, args) = parse_gpu_args(r#"{"input":"1+1","session":"train"}"#, "torch").unwrap();
+        assert_eq!(interp, Interp::Torch);
+        assert_eq!(args.session.as_deref(), Some("train"));
+        let (interp, _, _) = parse_gpu_args(r#"{"input":"1"}"#, "futhark").unwrap();
+        assert_eq!(interp, Interp::Futhark);
+        // An explicit mismatching interp is kept (and refused by run_gpu).
+        let (interp, _, _) = parse_gpu_args(r#"{"input":"1","interp":"python"}"#, "torch").unwrap();
+        assert_eq!(interp, Interp::Python);
+        assert!(parse_gpu_args(r#"{"session":"x"}"#, "torch").unwrap_err().contains("gpu:torch"));
+        assert_eq!(Interp::parse("pytorch").unwrap(), Interp::Torch);
+        assert_eq!(Interp::parse("python-torch").unwrap(), Interp::Torch);
+        assert_eq!(Interp::Torch.default_session(), "torch");
+        assert!(run("tester", &serde_json::json!({"interp": "torch", "input": "1"}).to_string(), &crate::places::current())
+            .await
+            .unwrap_err()
+            .contains("gpu:torch"));
+    }
+
+    /// Phase 0 acceptance (RESEARCH-HARNESS-PLAN.md 0.1): a torch REPL
+    /// session survives across calls and a matmul runs on the iGPU
+    /// (HIP/`cuda`) inside the GPU-enabled bwrap sandbox.
+    #[tokio::test]
+    async fn torch_repl_runs_on_the_gpu_when_available() {
+        if skip_without_bwrap() || closure::which("torch-python").is_none() {
+            eprintln!("torch-python not on PATH; skipping");
+            return;
+        }
+        let config = SessionConfig::for_interp(Interp::Torch, Backend::C).unwrap();
+        let mut args = ReplArgs {
+            interp: "torch".into(),
+            input: "import torch; assert torch.cuda.is_available(), 'no GPU visible inside the sandbox'; dev = 'cuda'; x = torch.zeros(8, 8, device=dev); print('dev', dev, torch.__version__, torch.cuda.get_device_name(0))".into(),
+            session: Some("acc".into()),
+            timeout_secs: Some(90),
+            backend: None,
+        };
+        let out = manager()
+            .lock()
+            .await
+            .evaluate("test-torch", &config, &args)
+            .await
+            .expect("import torch on GPU");
+        assert!(out.contains("dev cuda"), "the iGPU must be visible inside the sandbox: {out:?}");
+        // State persists: x is still there; matmul on the iGPU.
+        args.input = "y = x @ torch.ones(8, 8, device=dev); print('matmul_sum', y.sum().item())".into();
+        let out = manager()
+            .lock()
+            .await
+            .evaluate("test-torch", &config, &args)
+            .await
+            .expect("matmul");
+        assert!(out.contains("matmul_sum 0.0"), "8x0 @ 8x1 must sum to 0: {out:?}");
+        // Triton's cache must outlive the session (HOME is a tmpfs):
+        // it lives in the runs dir, with autotune results persisted.
+        args.input = "import os; print('triton_cache', os.environ['TRITON_CACHE_DIR'].startswith(os.environ['LLUNG_RUNS_DIR']), os.environ['TRITON_CACHE_AUTOTUNING'])".into();
+        let out = manager()
+            .lock()
+            .await
+            .evaluate("test-torch", &config, &args)
+            .await
+            .expect("triton env");
+        assert!(out.contains("triton_cache True 1"), "{out:?}");
+        manager().lock().await.kill_session("test-torch:acc").await;
+    }
+
+    /// The `prefix` Triton kernels (flake input prefix-src) run forward
+    /// AND backward inside the GPU sandbox. Ignored by default: a fresh
+    /// test runs dir means a cold Triton cache (minutes of JIT +
+    /// autotune). `cargo test -p agent prefix_kernel -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn prefix_kernel_runs_in_the_gpu_sandbox() {
+        if skip_without_bwrap() || closure::which("torch-python").is_none() {
+            eprintln!("torch-python not on PATH; skipping");
+            return;
+        }
+        let config = SessionConfig::for_interp(Interp::Torch, Backend::C).unwrap();
+        let args = ReplArgs {
+            interp: "torch".into(),
+            input: "import torch\n\
+                    from prefix.kernels.ops import prefix_sliding_attention\n\
+                    from prefix.kernels.reference import attention_ref\n\
+                    q, k, v = (torch.randn(1, 2, 128, 64, device='cuda', requires_grad=True) for _ in range(3))\n\
+                    out = prefix_sliding_attention(q, k, v, prefix_length=8, window_size=32)\n\
+                    out.sum().backward()\n\
+                    ref, _ = attention_ref(q.detach(), k.detach(), v.detach(), prefix_length=8, window_size=32)\n\
+                    print('prefix_err', (out - ref).abs().max().item() < 1e-4, q.grad is not None)"
+                .into(),
+            session: Some("prefix".into()),
+            timeout_secs: Some(900),
+            backend: None,
+        };
+        let out = manager()
+            .lock()
+            .await
+            .evaluate("test-prefix", &config, &args)
+            .await
+            .expect("prefix kernels in the sandbox");
+        assert!(out.contains("prefix_err True True"), "{out:?}");
+        manager().lock().await.kill_session("test-prefix:prefix").await;
+    }
+
+    #[test]
+    fn torch_config_uses_gpu_and_requires_runs() {
+        let cfg = SessionConfig::for_interp(Interp::Torch, Backend::C).unwrap();
+        assert!(cfg.gpu, "torch sessions always spawn in the GPU sandbox");
+        assert_eq!(cfg.program, "torch-python");
+        assert_eq!(cfg.sentinel, SentinelStyle::Print, "it IS python");
+        assert!(cfg.rw_subdirs.is_empty(), "the runs directory replaced experiments/");
+        assert!(cfg.require_runs, "checkpoints must not silently go nowhere");
+        assert!(
+            cfg.deps.contains(&"gcc"),
+            "triton compiles runtime shims at kernel-launch time"
+        );
+    }
+
+    /// Triton acceptance: custom kernels compile AND run on the iGPU
+    /// inside the torch sandbox. Triton compiles through a C toolchain
+    /// at RUNTIME — the sandbox must let that happen (writable /tmp
+    /// for the cache, compiler on PATH via the closure).
+    #[tokio::test]
+    async fn triton_kernel_compiles_inside_the_torch_sandbox() {
+        if skip_without_bwrap() || closure::which("torch-python").is_none() {
+            eprintln!("torch-python not on PATH; skipping");
+            return;
+        }
+        let config = SessionConfig::for_interp(Interp::Torch, Backend::C).unwrap();
+        let args = ReplArgs {
+            interp: "torch".into(),
+            // Write the kernel to a REAL file (triton inspects source),
+        // then run it as a subprocess and report back.
+            input: r#"
+import os, subprocess, sys
+smoke = os.path.join(os.environ["LLUNG_RUNS_DIR"], "triton-smoke")
+os.makedirs(smoke, exist_ok=True)
+src = '''
+import torch, triton, triton.language as tl
+@triton.jit
+def add_k(x_ptr, y_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    tl.store(out_ptr + offs, tl.load(x_ptr + offs, mask=mask) + tl.load(y_ptr + offs, mask=mask), mask=mask)
+if __name__ == "__main__":
+    n = 1024
+    x = torch.randn(n, device="cuda"); y = torch.randn(n, device="cuda"); out = torch.empty_like(x)
+    add_k[(1,)](x, y, out, n, BLOCK=1024)
+    torch.cuda.synchronize()
+    print("triton_ok", torch.allclose(out, x + y))
+'''
+open(os.path.join(smoke, "k.py"), "w").write(src)
+r = subprocess.run([sys.executable, os.path.join(smoke, "k.py")], capture_output=True, text=True, timeout=180)
+print(r.stdout.strip() or r.stderr[-500:])
+"#
+            .into(),
+            session: Some("triton".into()),
+            timeout_secs: Some(240),
+            backend: None,
+        };
+        let out = manager()
+            .lock()
+            .await
+            .evaluate("test-torch", &config, &args)
+            .await
+            .expect("triton smoke");
+        assert!(
+            out.contains("triton_ok True"),
+            "custom triton kernels must compile and run in the sandbox: {out:?}"
+        );
+        manager().lock().await.kill_session("test-torch:triton").await;
+        // Fixture cleanup (host side; the runs bind is rw).
+        let _ = std::fs::remove_dir_all(crate::places::current().runs().join("triton-smoke"));
+    }
+
+    #[test]
+    fn parse_ro_binds_filters_and_splits() {
+        let dir = std::env::temp_dir().join(format!("llung-robinds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().into_owned();
+
+        use crate::paths::parse_ro_binds;
+        assert!(parse_ro_binds(None).is_empty());
+        assert!(parse_ro_binds(Some("")).is_empty());
+        // Colon-split, empties dropped, nonexistent paths skipped (the
+        // session binds each under the SAME absolute path, so configs
+        // can reference them verbatim).
+        let parsed = parse_ro_binds(Some(&format!(":/nonexistent-xyz:{dir_s}::")));
+        assert_eq!(parsed, vec![dir.clone()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Data directories are actually readable inside a session — the
+    /// streaming-traces path. Places passed explicitly: no env mutation.
+    #[tokio::test]
+    async fn data_dir_is_readable_inside_a_session() {
+        if skip_without_bwrap() || closure::which("python3").is_none() {
+            eprintln!("python3/bwrap not available; skipping");
+            return;
+        }
+        // NOT under /tmp: the sandbox mounts a fresh tmpfs over /tmp,
+        // which would shadow the bind (same rule as argv()'s note).
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!(
+                "llung-robind-live-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("trace shard 0001.bin"), b"trace-bytes").unwrap();
+
+        let places = crate::places::Places::fixed(
+            std::env::current_dir().unwrap(),
+            std::env::temp_dir().join(format!("llung-robind-runs-{}", std::process::id())),
+            vec![dir.clone()],
+        );
+        let (interp, backend, mut args) = parse_args(
+            &serde_json::json!({"interp": "python", "input": "pass", "timeout_secs": 15})
+                .to_string(),
+        )
+        .unwrap();
+        // The path inside the sandbox is the SAME absolute path.
+        args.input = format!(
+            "print(open({:?}).read())",
+            dir.join("trace shard 0001.bin").to_string_lossy()
+        );
+        let config = SessionConfig::for_interp(interp, backend).unwrap();
+        let out = manager()
+            .lock()
+            .await
+            .evaluate_in("test-robind", &config, &args, &places)
+            .await
+            .expect("read through the data bind");
+        assert!(
+            out.contains("trace-bytes"),
+            "external data must be streamable in the sandbox: {out:?}"
+        );
+        manager().lock().await.kill_session("test-robind:python").await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Changing the places restarts a live session (its mounts are
+    /// stale) and the output tells the model its state is gone.
+    #[tokio::test]
+    async fn places_change_restarts_the_session_and_says_so() {
+        if skip_without_bwrap() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("llung-repl-gen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = fake_interp_script(&dir);
+        let config = fake_config(&script);
+        let ws = std::env::current_dir().unwrap();
+        let runs = std::env::temp_dir().join(format!("llung-gen-runs-{}", std::process::id()));
+        let mut v1 = crate::places::Places::fixed(&ws, &runs, vec![]);
+        v1.generation = 7;
+        let mut v2 = v1.clone();
+        v2.generation = 8;
+        let mut mgr = ReplManager::default();
+        let a = mgr.evaluate_in("gen", &config, &fake_args("x", "s", 10), &v1).await.unwrap();
+        assert_eq!(a.trim(), "result 1");
+        let b = mgr.evaluate_in("gen", &config, &fake_args("x", "s", 10), &v1).await.unwrap();
+        assert_eq!(b.trim(), "result 2", "same generation: same session");
+        let c = mgr.evaluate_in("gen", &config, &fake_args("x", "s", 10), &v2).await.unwrap();
+        assert!(c.starts_with(RESTART_NOTE), "{c}");
+        assert!(c.ends_with("result 1"), "fresh interpreter: {c}");
+        mgr.kill_session("gen:s").await;
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

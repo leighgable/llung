@@ -630,6 +630,10 @@ impl Database {
                 sender_id: row.get(3)?,
                 sender_name: row.get(4)?,
                 content: row.get(5)?,
+                // The attachment is not its own column: Media-kind
+                // payloads round-trip via `kind`, and `image_attachment`
+                // falls back to them after a reload.
+                attachment: None,
                 timestamp: row.get::<_, i64>(6)? as u64,
                 kind: row.get(7)?,
             })
@@ -655,6 +659,10 @@ impl Database {
                 sender_id: row.get(3)?,
                 sender_name: row.get(4)?,
                 content: row.get(5)?,
+                // The attachment is not its own column: Media-kind
+                // payloads round-trip via `kind`, and `image_attachment`
+                // falls back to them after a reload.
+                attachment: None,
                 timestamp: row.get::<_, i64>(6)? as u64,
                 kind: row.get(7)?,
             })
@@ -678,6 +686,8 @@ impl Database {
             sender_name: row.get(3)?,
             parent_id: row.get(4)?,
             content: row.get(5)?,
+            // See load_all_messages: attachments reload via the kind column.
+            attachment: None,
             timestamp: row.get::<_, i64>(6)? as u64,
             kind: row.get(7)?,
         })
@@ -726,6 +736,181 @@ impl Database {
         let mut rows = stmt.query_map([cid], |row| row.get::<_, Vec<u8>>(0))?;
         Ok(rows.next().transpose()?)
     }
+
+    /// One message by id.
+    pub fn get_message(&self, id: &str) -> Result<Option<ChatMessage>> {
+        self.conn
+            .query_row(
+                "SELECT id, topic, parent_id, sender_id, sender_name, content, timestamp, kind
+                 FROM messages WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(ChatMessage {
+                        id: row.get(0)?,
+                        topic: row.get(1)?,
+                        parent_id: row.get(2)?,
+                        sender_id: row.get(3)?,
+                        sender_name: row.get(4)?,
+                        content: row.get(5)?,
+                        attachment: None,
+                        timestamp: row.get::<_, i64>(6)? as u64,
+                        kind: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    // ── agent watches ──
+
+    pub fn watch_save(&self, agent_id: &str, watch_id: &str, spec: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO agent_watches (agent_id, watch_id, spec) VALUES (?1, ?2, ?3)
+             ON CONFLICT(agent_id, watch_id) DO UPDATE SET spec = excluded.spec",
+            params![agent_id, watch_id, spec],
+        )?;
+        Ok(())
+    }
+
+    pub fn watch_delete(&self, agent_id: &str, watch_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM agent_watches WHERE agent_id = ?1 AND watch_id = ?2",
+            params![agent_id, watch_id],
+        )?;
+        Ok(())
+    }
+
+    /// Every watch spec of an agent.
+    pub fn watch_load(&self, agent_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT spec FROM agent_watches WHERE agent_id = ?1 ORDER BY watch_id")?;
+        let rows = stmt.query_map([agent_id], |row| row.get::<_, String>(0))?;
+        rows.collect()
+    }
+
+    // ── agent inbox ──
+
+    /// Queue an addressed message for an agent (idempotent).
+    pub fn inbox_push(&self, agent_id: &str, message_id: &str, topic: &str, text: &str) -> Result<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO agent_inbox (agent_id, message_id, topic, text, attempts, enqueued_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+            params![agent_id, message_id, topic, text, now],
+        )?;
+        Ok(())
+    }
+
+    /// Record that a turn on this inbox item started.
+    pub fn inbox_attempt(&self, agent_id: &str, message_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agent_inbox SET attempts = attempts + 1 WHERE agent_id = ?1 AND message_id = ?2",
+            params![agent_id, message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn inbox_remove(&self, agent_id: &str, message_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM agent_inbox WHERE agent_id = ?1 AND message_id = ?2",
+            params![agent_id, message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Pending inbox items, oldest first: (message_id, topic, text, attempts).
+    pub fn inbox_load(&self, agent_id: &str) -> Result<Vec<(String, String, String, u32)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT message_id, topic, text, attempts FROM agent_inbox
+             WHERE agent_id = ?1 ORDER BY enqueued_at, rowid",
+        )?;
+        let rows = stmt.query_map([agent_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, i64>(3)? as u32))
+        })?;
+        rows.collect()
+    }
+
+    // ── agent spawns ──
+
+    pub fn agent_spawn_save(&self, name: &str, being_id: &str, spec: &str) -> Result<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.conn.execute(
+            "INSERT INTO agent_spawns (name, being_id, spec, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET being_id = excluded.being_id,
+               spec = excluded.spec, updated_at = excluded.updated_at",
+            params![name, being_id, spec, now],
+        )?;
+        Ok(())
+    }
+
+    /// Every remembered spawn: (name, being_id, spec).
+    pub fn agent_spawn_load_all(&self) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name, being_id, spec FROM agent_spawns ORDER BY name")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect()
+    }
+
+    pub fn agent_spawn_delete(&self, name: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM agent_spawns WHERE name = ?1", [name])?;
+        Ok(())
+    }
+
+    /// The newest agent Being named `name` with its machine identity —
+    /// lets a respawned agent keep its identity (kernel state, watches,
+    /// inbox) instead of provisioning a stranger.
+    pub fn find_agent_identity(
+        &self,
+        name: &str,
+    ) -> std::result::Result<Option<(MachineIdentity, Being)>, Box<dyn Error>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT b.being_id, b.human_name, b.kind, b.status, b.avatar_cid,
+                        m.peer_id, m.machine_name, m.secret_key
+                 FROM beings b JOIN machines m ON m.being_id = b.being_id
+                 WHERE b.human_name = ?1 AND b.kind = ?2
+                 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1",
+                params![name, BeingKind::Agent],
+                |row| {
+                    Ok((
+                        Being {
+                            being_id: row.get(0)?,
+                            human_name: row.get(1)?,
+                            kind: row.get(2)?,
+                            status: row.get(3)?,
+                            avatar_cid: row.get(4)?,
+                        },
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Vec<u8>>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((being, machine_name, secret)) = row else {
+            return Ok(None);
+        };
+        let keypair = Keypair::from_protobuf_encoding(&secret)?;
+        let peer_id = keypair.public().to_peer_id();
+        Ok(Some((
+            MachineIdentity {
+                keypair,
+                peer_id,
+                device_name: machine_name,
+                being_id: being.being_id.clone(),
+            },
+            being,
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -768,6 +953,46 @@ mod tests {
         // Reload from disk: the agent's machine row must be intact.
         let db2 = Database::open(&path).unwrap();
         let _ = db2.load_being().expect("db reopens after provisioning");
+
+        // A respawn finds the same identity by name.
+        let (machine, found) = db.find_agent_identity("plotter").unwrap().expect("found");
+        assert_eq!(found.being_id, being.being_id);
+        assert_eq!(machine.peer_id, agent_machine.peer_id);
+        assert!(db.find_agent_identity("nobody").unwrap().is_none());
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn agent_watches_inbox_and_spawns_round_trip() {
+        let path = temp_db_path("agent-state");
+        let (db, _) = Database::new(&path).unwrap();
+
+        db.watch_save("a", "w1", "{\"x\":1}").unwrap();
+        db.watch_save("a", "w1", "{\"x\":2}").unwrap();
+        db.watch_save("b", "w1", "{}").unwrap();
+        assert_eq!(db.watch_load("a").unwrap(), vec!["{\"x\":2}".to_string()]);
+        db.watch_delete("a", "w1").unwrap();
+        assert!(db.watch_load("a").unwrap().is_empty());
+
+        db.inbox_push("a", "m1", "t", "alice: hi").unwrap();
+        db.inbox_push("a", "m2", "t", "bob: yo").unwrap();
+        db.inbox_push("a", "m1", "t", "dup").unwrap();
+        db.inbox_attempt("a", "m1").unwrap();
+        let items = db.inbox_load("a").unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], ("m1".into(), "t".into(), "alice: hi".into(), 1));
+        db.inbox_remove("a", "m1").unwrap();
+        assert_eq!(db.inbox_load("a").unwrap().len(), 1);
+
+        db.agent_spawn_save("scout", "b1", "{}").unwrap();
+        db.agent_spawn_save("scout", "b2", "{\"m\":1}").unwrap();
+        assert_eq!(
+            db.agent_spawn_load_all().unwrap(),
+            vec![("scout".into(), "b2".into(), "{\"m\":1}".into())]
+        );
+        db.agent_spawn_delete("scout").unwrap();
+        assert!(db.agent_spawn_load_all().unwrap().is_empty());
 
         std::fs::remove_file(&path).ok();
     }

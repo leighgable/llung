@@ -9,11 +9,14 @@
 //   tier        prefix     examples                executor     prompt?
 //   ──────────  ─────────  ──────────────────────  ───────────  ──────
 //   Wasm        (bare)     landscape, plot_device  wasm worker  no
+//   Host        host:      show_image, watch       orchestrator no
 //   FsRead      fs:        glob, grep              host::       no
+//                          pdf_read                bwrap        no (read-only, no network)
 //   Edit        edit:      edit                    host::       no
 //   ProcBash    proc:      bash (Phase 3)          bwrap        YES
 //   Repl        repl:      python, chibi, futhark  REPL mgr     YES
-//   Gpu         gpu:       futhark-opencl/cuda     bwrap+GPU    YES, never implicit
+//   Gpu         gpu:       futhark, torch          bwrap+GPU    YES
+//   Net         net:       web_fetch, web_download host HTTP    YES
 //
 // Bare (prefix-less) names resolve through the registry: known host-tool
 // names map to their tier, everything else stays Wasm (preserving the
@@ -38,9 +41,21 @@ pub enum Tier {
     /// Long-running interpreter sessions (Phase 4). Prompts once per
     /// session.
     Repl,
-    /// GPU-backed execution (futhark opencl/cuda). Always prompts;
-    /// never covered by an implicit standing grant.
+    /// GPU-backed execution (futhark opencl/cuda, torch). Prompts
+    /// unless a standing grant names the exact effect (`gpu:torch`).
     Gpu,
+    /// Outbound network access from the host (web_fetch). Always
+    /// prompts (the URL is in the prompt): fetched text is untrusted
+    /// input, and a URL is also a way OUT — whatever the agent puts in
+    /// it reaches the server. Standing grants are allowed.
+    Net,
+    /// Side-effecting host tools that need the AGENT's context (network
+    /// stack, media cache) — e.g. `show_image` publishes a media
+    /// message from the agent's own being. The orchestrator executes
+    /// them (secure_execute_agent_tool has no such context) and commits
+    /// the receipt through the same kernel gate. Publishing to a topic
+    /// the agent already posts to is not privileged: no prompt.
+    Host,
 }
 
 impl Tier {
@@ -53,6 +68,8 @@ impl Tier {
             Tier::ProcBash => "proc",
             Tier::Repl => "repl",
             Tier::Gpu => "gpu",
+            Tier::Host => "host",
+            Tier::Net => "net",
         }
     }
 
@@ -60,14 +77,15 @@ impl Tier {
     /// Phase 5 wires this into the TUI permission flow; Phase 3/4
     /// executors should also refuse to run unprompted when true.
     pub fn requires_prompt(&self) -> bool {
-        matches!(self, Tier::ProcBash | Tier::Repl | Tier::Gpu)
+        matches!(self, Tier::ProcBash | Tier::Repl | Tier::Gpu | Tier::Net)
     }
 
-    /// May a standing (perpetual) grant authorize this tier? Gpu is the
-    /// exception: it always needs an explicit, named grant — never an
-    /// implied one — so a stray standing rule can't unlock the GPU.
+    /// May the prompt offer "always" (a standing grant) for this tier?
+    /// Every tier, Gpu included: a standing grant names one exact effect
+    /// (`gpu:torch`, never `gpu:*`), the prompt shows that effect, and
+    /// research agents need unattended GPU access. `/grant revoke` undoes it.
     pub fn standing_allowed(&self) -> bool {
-        !matches!(self, Tier::Gpu)
+        true
     }
 }
 
@@ -83,8 +101,18 @@ pub struct Effect<'a> {
 /// Bare-name registry: host tools and the sandboxed tools. `bash` runs
 /// through bubblewrap (Phase 3) — never in-process like the host tools.
 const BARE_TIERS: &[(&str, Tier)] = &[
+    ("show_image", Tier::Host),
+    // Wake-ups: the harness's own scheduler (agent context), no I/O
+    // beyond stat-ing agent-readable paths.
+    ("watch", Tier::Host),
+    ("unwatch", Tier::Host),
     ("glob", Tier::FsRead),
     ("grep", Tier::FsRead),
+    // Read-only and network-less, but a real process: PDFium + ONNX
+    // Runtime run inside bubblewrap (sandbox/pdf.rs), never in-process.
+    ("pdf_read", Tier::FsRead),
+    ("web_fetch", Tier::Net),
+    ("web_download", Tier::Net),
     ("edit", Tier::Edit),
     ("bash", Tier::ProcBash),
     ("repl", Tier::Repl),
@@ -104,6 +132,8 @@ pub fn classify(target_effect: &str) -> Effect<'_> {
             "proc" => Tier::ProcBash,
             "repl" => Tier::Repl,
             "gpu" => Tier::Gpu,
+            "host" => Tier::Host,
+            "net" => Tier::Net,
             // Unknown prefix: do not silently run it as something else.
             // Classify as Wasm under the full original string so the
             // worker reports the missing component with its real name.
@@ -141,6 +171,13 @@ mod tests {
         // The sandboxed shell is NOT a host tool: it must route to bwrap.
         assert_eq!(classify("bash").tier, Tier::ProcBash);
         assert_eq!(classify("proc:bash").tier, Tier::ProcBash);
+        assert_eq!(classify("pdf_read").tier, Tier::FsRead);
+        assert_eq!(classify("web_fetch").tier, Tier::Net);
+        assert_eq!(classify("net:web_fetch").name, "web_fetch");
+        assert_eq!(classify("web_download").tier, Tier::Net);
+        assert!(Tier::Net.requires_prompt(), "network access always asks");
+        assert!(Tier::Net.standing_allowed());
+        assert!(!Tier::FsRead.requires_prompt(), "reading a PDF does not");
     }
 
     #[test]
@@ -152,7 +189,13 @@ mod tests {
         assert_eq!(classify("repl:python").tier, Tier::Repl);
         assert_eq!(classify("repl:futhark").name, "futhark");
         assert_eq!(classify("gpu:futhark-opencl").tier, Tier::Gpu);
+        assert_eq!(classify("gpu:torch").tier, Tier::Gpu);
+        assert_eq!(classify("gpu:torch").name, "torch");
         assert_eq!(classify("edit:file").tier, Tier::Edit);
+        // host: tools are context-dependent orchestrator effects.
+        assert_eq!(classify("host:show_image").tier, Tier::Host);
+        assert_eq!(classify("host:show_image").name, "show_image");
+        assert_eq!(classify("show_image").tier, Tier::Host);
         // Explicit wasm prefix round-trips.
         assert_eq!(classify("wasm:landscape").tier, Tier::Wasm);
         assert_eq!(classify("wasm:landscape").name, "landscape");
@@ -162,9 +205,9 @@ mod tests {
     fn unknown_prefix_is_not_misclassified() {
         // An unknown prefix keeps the FULL original string as the wasm
         // name so the failure message names the real effect.
-        let e = classify("net:send");
+        let e = classify("xyz:send");
         assert_eq!(e.tier, Tier::Wasm);
-        assert_eq!(e.name, "net:send");
+        assert_eq!(e.name, "xyz:send");
     }
 
     #[test]
@@ -172,13 +215,14 @@ mod tests {
         assert!(!Tier::Wasm.requires_prompt());
         assert!(!Tier::FsRead.requires_prompt());
         assert!(!Tier::Edit.requires_prompt());
+        assert!(!Tier::Host.requires_prompt(), "publishing to the agent's own topic is not privileged");
         assert!(Tier::ProcBash.requires_prompt());
         assert!(Tier::Repl.requires_prompt());
         assert!(Tier::Gpu.requires_prompt());
 
         assert!(Tier::Wasm.standing_allowed());
         assert!(Tier::ProcBash.standing_allowed());
-        assert!(!Tier::Gpu.standing_allowed(), "GPU never gets implicit standing grants");
+        assert!(Tier::Gpu.standing_allowed(), "GPU may be granted perpetually (exact effect)");
     }
 
     #[test]

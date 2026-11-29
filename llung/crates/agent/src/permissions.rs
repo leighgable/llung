@@ -11,8 +11,8 @@
 //   n → Deny     record a Denied receipt in the merkle history, tell the
 //                model the operator said no
 //
-// `allow_standing` is false for tiers that never get implicit perpetual
-// grants (Gpu): those require an explicit, named `/grant`.
+// `allow_standing` is `Tier::standing_allowed()` (every tier today; a
+// standing grant always names one exact effect, e.g. `gpu:torch`).
 
 use crate::effects::Tier;
 use tokio::sync::oneshot;
@@ -22,14 +22,14 @@ pub struct PermissionRequest {
     /// Who is asking (agent display name + being id).
     pub agent_name: String,
     pub agent_id: String,
-    /// The manifest's target_effect (e.g. "proc:bash", "gpu:futhark").
+    /// The manifest's target_effect (e.g. "proc:bash", "gpu:torch").
     pub effect: String,
     pub tier: Tier,
     /// Short human-readable summary of the arguments (see
     /// `summarize_arguments`).
     pub summary: String,
-    /// False when the tier forbids implicit standing grants (Gpu): the
-    /// UI must not offer "always" here — `/grant` is the only path.
+    /// False when the tier forbids standing grants: the UI must not
+    /// offer "always" here — `/grant` is the only path.
     pub allow_standing: bool,
     /// Answer channel; the UI sends exactly one.
     pub respond: oneshot::Sender<PermissionAnswer>,
@@ -95,6 +95,28 @@ pub fn summarize_arguments(effect: &crate::effects::Effect<'_>, arguments: &[u8]
                 .map(|b| format!("(backend={b})"))
                 .unwrap_or_default()
         ),
+        // Host effects don't prompt today, but keep the summary useful
+        // for receipts/logs: name the file being published.
+        Tier::Host => json
+            .get("path")
+            .and_then(|p| p.as_str())
+            .map(|p| format!("{} {p}", effect.name))
+            .unwrap_or_else(|| truncate(&args, 120)),
+        // The URL IS the decision: show it whole-ish (it is also where
+        // any exfiltrated data would ride).
+        Tier::Net => json
+            .get("url")
+            .and_then(|u| u.as_str())
+            .map(|u| {
+                let verb = if effect.name == "web_download" { "DOWNLOAD" } else { "GET" };
+                let dest = json
+                    .get("dest")
+                    .and_then(|d| d.as_str())
+                    .map(|d| format!(" -> downloads/{}", truncate(d, 80)))
+                    .unwrap_or_default();
+                format!("{verb} {}{dest}", truncate(u, 200))
+            })
+            .unwrap_or_else(|| truncate(&args, 120)),
         _ => truncate(&args, 120),
     }
 }
@@ -134,6 +156,16 @@ mod tests {
         let e = classify("proc:bash");
         let s = summarize_arguments(&e, b"not json at all");
         assert!(!s.is_empty());
+    }
+
+    #[test]
+    fn summarizes_fetch_urls() {
+        let e = classify("web_fetch");
+        let s = summarize_arguments(&e, br#"{"url": "https://github.com/a/b?x=1"}"#);
+        assert_eq!(s, "GET https://github.com/a/b?x=1");
+        let e = classify("web_download");
+        let s = summarize_arguments(&e, br#"{"url": "https://huggingface.co/x.gz", "dest": "cp/x.gz"}"#);
+        assert_eq!(s, "DOWNLOAD https://huggingface.co/x.gz -> downloads/cp/x.gz");
     }
 
     #[test]

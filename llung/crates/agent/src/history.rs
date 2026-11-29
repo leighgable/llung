@@ -12,9 +12,13 @@
 //     node — verbatim, with no model call. Short messages stay word for
 //     word forever; two short children merge for free if their join fits.
 //
-// Not yet implemented from the gist (the real follow-up work):
-//   * The background compactor with pump()/first() ordering and JOBS
-//     concurrency — we rebuild the tree synchronously per turn.
+// Incremental: splits are power-of-two aligned (see `compress_range`)
+// and `ModelSummarizer` memoizes requests, so a rebuild after new
+// messages only pays for the right spine. Both halves compress
+// concurrently (JOBS = `LLUNG_COMPRESSOR_JOBS`). The agent loop runs
+// the background compactor as its own task.
+//
+// Not yet implemented from the gist:
 //   * The TRIES retry loop with cut-at-limit feedback for oversized lines.
 //   * The view's cache breakpoints (MARKS) — only matters with a
 //     prompt-caching provider.
@@ -24,10 +28,15 @@ use std::pin::Pin;
 
 use llung_core::network::message::{ChatMessage, MessageKind};
 
+use crate::config::{AgentConfig, BackendKind};
 use crate::interface::Backend;
 
 /// Target size of one summary line (OptChat NODE).
 pub const NODE_BYTES: usize = 512;
+
+/// Default ceiling (BYTES) for the history view fed to the agent's
+/// model (OptChat VIEW).
+pub const DEFAULT_CONTEXT_BUDGET: usize = 32_000;
 
 /// OptChat message kinds, mapped onto our MessageKind: `user: text`.
 fn kind_tag(kind: &MessageKind) -> &'static str {
@@ -84,6 +93,12 @@ pub struct HistoryCompressor {
     backend: Box<dyn Summarizer>,
     /// Max BYTES to feed into the expensive model (OptChat VIEW).
     pub context_budget: usize,
+    /// Which model compresses (e.g. "SmolVLM"), for UI attribution;
+    /// see [`Self::display_name`].
+    label: Option<String>,
+    /// Rule-based on purpose ([`Self::rules_only`]): never upgraded to
+    /// the agent's own model.
+    pinned_rules: bool,
 }
 
 impl HistoryCompressor {
@@ -91,7 +106,76 @@ impl HistoryCompressor {
         Self {
             backend,
             context_budget,
+            label: None,
+            pinned_rules: false,
         }
+    }
+
+    /// Rule-based truncation ONLY, deliberately: unlike a bare
+    /// [`Self::new`] with [`HeadlineSummarizer`], the agent loop will not
+    /// upgrade it to the agent's own model. For expensive models with a
+    /// budget large enough that compression rarely triggers.
+    pub fn rules_only(context_budget: usize) -> Self {
+        let mut c = Self::new(Box::new(HeadlineSummarizer::new()), context_budget);
+        c.pinned_rules = true;
+        c
+    }
+
+    /// Set the view's byte budget (see [`crate::config::ModelProfile`]).
+    pub fn with_budget(mut self, context_budget: usize) -> Self {
+        self.context_budget = context_budget;
+        self
+    }
+
+    /// The whole history verbatim — every message in full, `[i]`
+    /// numbered like the tree view — when it fits the budget. No tree,
+    /// no summarizer calls: with a large budget (frontier models) most
+    /// turns never pay for compression. `None` when it doesn't fit.
+    pub fn verbatim_view(&self, messages: &[ChatMessage]) -> Option<String> {
+        if messages.is_empty() {
+            let empty = "(no history)";
+            return (empty.len() <= self.context_budget).then(|| empty.into());
+        }
+        let mut parts = Vec::with_capacity(messages.len());
+        let mut total = 0usize;
+        for (i, msg) in messages.iter().enumerate() {
+            let line = format!("[{i}] {}", render_message(msg));
+            total += line.len() + 1;
+            if total > self.context_budget + 1 {
+                return None;
+            }
+            parts.push(line);
+        }
+        Some(parts.join("\n"))
+    }
+
+    /// Name the model doing the compression (e.g. "SmolVLM") so the UI
+    /// can attribute compression work to it, not to the agent.
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Who is working while this compressor runs, for UI spinners:
+    /// `HistoryCompressor (SmolVLM)`, or bare `HistoryCompressor`.
+    pub fn display_name(&self) -> String {
+        match &self.label {
+            Some(label) => format!("HistoryCompressor ({label})"),
+            None => "HistoryCompressor".into(),
+        }
+    }
+
+    /// Model-backed compressor with the [`DEFAULT_CONTEXT_BUDGET`]
+    /// ceiling. Pick the model with [`uses_smolvlm`]: SmolVLM
+    /// (`OpenAiCompatible::smolvlm`) on the local llamacpp backend, the
+    /// agent's own backend otherwise. If the model is unreachable,
+    /// `ModelSummarizer` falls back to rule-based truncation —
+    /// compression never breaks a turn.
+    pub fn with_model(model: Box<dyn Backend>) -> Self {
+        Self::new(
+            Box::new(ModelSummarizer::new(model)),
+            DEFAULT_CONTEXT_BUDGET,
+        )
     }
 
     /// Whether a model does the compressing (see [`Summarizer::is_model_backed`]).
@@ -102,7 +186,7 @@ impl HistoryCompressor {
     /// Adopt a chat backend for compression when the embedder configured
     /// a rule-based summarizer only. No-op when already model-backed.
     pub fn upgrade_to_model(&mut self, backend: Box<dyn Backend>) {
-        if !self.is_model_backed() {
+        if !self.is_model_backed() && !self.pinned_rules {
             self.backend = Box::new(ModelSummarizer::new(backend));
         }
     }
@@ -127,10 +211,19 @@ impl HistoryCompressor {
                 return self.leaf_for(&messages[0], offset).await;
             }
 
-            // split in half, recurse
-            let mid = messages.len() / 2;
-            let left = self.compress_range(&messages[..mid], offset).await;
-            let right = self.compress_range(&messages[mid..], offset + mid).await;
+            // Split at the largest power of two below the length: the
+            // left side is always a complete, ALIGNED block, so appending
+            // messages never reshapes it — its leaves and merges repeat
+            // the exact same summarizer requests and hit the memo. Only
+            // the O(log n) right spine is new work per new message
+            // (a half split moved every boundary on every append).
+            let mid = aligned_split(messages.len());
+            // Both halves at once: model-backed summarizers overlap
+            // their requests (bounded by the summarizer's job limit).
+            let (left, right) = tokio::join!(
+                self.compress_range(&messages[..mid], offset),
+                self.compress_range(&messages[mid..], offset + mid),
+            );
 
             let (summary, verbatim) = self.merge_pair(&left, &right).await;
             let mut node = SummaryNode::leaf(
@@ -147,15 +240,12 @@ impl HistoryCompressor {
     /// Level-0 node for one message. Free node when it fits: verbatim,
     /// no model call, full text kept so zoom is free too.
     async fn leaf_for(&self, msg: &ChatMessage, offset: usize) -> SummaryNode {
-        let line = format!(
-            "{}: {}",
-            kind_tag(&msg.kind),
-            flatten_newlines(&msg.content)
-        );
+        let rendered = render_message(msg);
+        let line = flatten_newlines(&rendered);
 
         if line.len() <= NODE_BYTES {
             let mut node = SummaryNode::leaf(line, (offset, offset + 1), true);
-            node.full_text = Some(msg.content.clone());
+            node.full_text = Some(rendered);
             return node;
         }
 
@@ -168,21 +258,28 @@ impl HistoryCompressor {
     /// Level-0 summary for one message that doesn't fit verbatim.
     async fn summarize_one(&self, msg: &ChatMessage) -> String {
         match msg.kind {
-            MessageKind::ToolCall {
-                ref tool_name,
-                ref arguments,
-            } => format!(
-                "Called tool '{}' with args: {}",
-                tool_name,
-                arguments.chars().take(60).collect::<String>()
-            ),
-            MessageKind::ToolResponse { ref tool_name, .. } => {
-                format!("Tool '{}' returned result.", tool_name)
+            // Tool traffic: rule-based head + tail, never a model call.
+            // The head says what ran; the tail is where results and
+            // errors are (a status table, a traceback's last line).
+            MessageKind::ToolCall { .. } | MessageKind::ToolResponse { .. } => {
+                let line = flatten_newlines(&render_message(msg));
+                head(&head_tail(&line, NODE_BYTES), NODE_BYTES)
             }
             // NODE is a target the summarizer may miss (a backend that
             // rambles): enforce it so the flattened cut never
-            // re-expands a "merged" line.
-            _ => head(&self.backend.summarize(&msg.content).await, NODE_BYTES),
+            // re-expands a "merged" line. The speaker prefix survives
+            // summarization: the model must know who said what.
+            _ => {
+                let rendered = render_message(msg);
+                let summary = self.backend.summarize(&rendered).await;
+                let label = speaker_label(msg);
+                let summary = if summary.starts_with(&label) {
+                    summary
+                } else {
+                    format!("{label}: {summary}")
+                };
+                head(&summary, NODE_BYTES)
+            }
         }
     }
 
@@ -383,6 +480,22 @@ impl HistoryCompressor {
     }
 }
 
+/// Size of the left half when splitting `len` (>= 2) messages: the
+/// largest power of two strictly below `len`. Complete subtrees stay
+/// complete as the history grows (see `compress_range`).
+pub(crate) fn aligned_split(len: usize) -> usize {
+    debug_assert!(len >= 2);
+    let p = len.next_power_of_two();
+    if p == len { len / 2 } else { p / 2 }
+}
+
+/// True when an agent's history compression should run on SmolVLM
+/// (llama-server router mode) instead of its own model: the local
+/// llamacpp backend without a `model_url` override.
+pub fn uses_smolvlm(config: &AgentConfig) -> bool {
+    config.backend == BackendKind::LlamaCpp && config.model_url.is_none()
+}
+
 /// Zoom every node fully inside `[start, end)` — the agent-side of
 /// OptChat's `zoom(id, n)` tool, range-addressed instead of id+n.
 pub fn zoom_range(node: &mut SummaryNode, messages: &[ChatMessage], start: usize, end: usize) {
@@ -407,11 +520,54 @@ fn zoom_node(node: &mut SummaryNode, messages: &[ChatMessage]) {
         .get(start..end)
         .unwrap_or(&[])
         .iter()
-        .map(|m| format!("[{}]: {}", m.sender_name, m.content))
+        .map(render_message)
         .collect();
     node.full_text = Some(full.join("\n"));
     node.zoomed = true;
     node.size_bytes = node.full_text.as_ref().map(|t| t.len()).unwrap_or(0);
+}
+
+/// Who a history line is from: `luigi`, `sensei`, or `note`.
+fn speaker_label(msg: &ChatMessage) -> String {
+    match msg.kind {
+        MessageKind::System | MessageKind::Notes => "note".into(),
+        _ if msg.sender_name.is_empty() => kind_tag(&msg.kind).into(),
+        _ => msg.sender_name.clone(),
+    }
+}
+
+/// One message as the agent sees it in its history view: always
+/// attributed, tool traffic in a neutral `name(args)` form.
+///
+/// Neutral on purpose: history lines act as few-shot examples. A tool
+/// call shown in some concrete call syntax teaches that syntax, and an
+/// agent reply that was published as text because its tool markup
+/// didn't parse would teach the model to repeat the broken markup —
+/// observed live (sensenova copied its own malformed `<tool name=…>`
+/// three turns in a row). Such replies are replaced by a placeholder.
+pub fn render_message(msg: &ChatMessage) -> String {
+    let who = speaker_label(msg);
+    match &msg.kind {
+        MessageKind::ToolCall { tool_name, arguments } => {
+            format!("{who} ran tool {tool_name}({arguments})")
+        }
+        MessageKind::ToolResponse { tool_name, error, .. } => {
+            let status = if *error { "FAILED" } else { "returned" };
+            format!("tool {tool_name} {status}: {}", msg.content.trim_end())
+        }
+        MessageKind::Agent if crate::tools::looks_like_tool_markup(&msg.content) => {
+            format!("{who}: (a malformed tool call — it was not executed)")
+        }
+        MessageKind::Media(att) => {
+            let caption = msg.content.trim();
+            if caption.is_empty() {
+                format!("{who} sent image {}", att.filename)
+            } else {
+                format!("{who} sent image {}: {caption}", att.filename)
+            }
+        }
+        _ => format!("{who}: {}", msg.content),
+    }
 }
 
 fn flatten_newlines(text: &str) -> String {
@@ -443,14 +599,36 @@ pub trait Summarizer: Send + Sync {
     }
 }
 
-/// Model-backed Summarizer: asks the agent's chat backend (e.g. SmolVLM
-/// on llama-server) to compress history with a dedicated system prompt.
+/// Model-backed Summarizer: asks the agent's chat backend (e.g.
+/// SenseNova on llama-server) to compress history with a dedicated
+/// system prompt.
 /// Suspicious output (empty, rambling, prompt-echo) and backend errors
 /// fall back to rule-based truncation via `head`.
 pub struct ModelSummarizer {
     backend: Box<dyn Backend>,
     /// Target byte size for one summary line.
     budget: usize,
+    /// Successful answers by request hash. The tree is rebuilt for every
+    /// new message, so the same long message (or the same pair of
+    /// lines) is asked about again and again; with a paid compressor
+    /// model each repeat costs money and latency. Fallbacks are not
+    /// memoized, so a model that was down gets asked again later.
+    memo: std::sync::Mutex<std::collections::HashMap<u64, String>>,
+    /// Concurrent requests in flight (the tree compresses both halves
+    /// at once; this keeps a paid endpoint below its rate limits).
+    jobs: tokio::sync::Semaphore,
+}
+
+/// Memo entries kept before the memo is cleared (bounded memory).
+const MEMO_CAPACITY: usize = 16_384;
+
+/// Summarizer requests in flight at once (`LLUNG_COMPRESSOR_JOBS`).
+fn compressor_jobs() -> usize {
+    std::env::var("LLUNG_COMPRESSOR_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(4)
 }
 
 impl ModelSummarizer {
@@ -458,18 +636,44 @@ impl ModelSummarizer {
         Self {
             backend,
             budget: NODE_BYTES,
+            memo: std::sync::Mutex::new(std::collections::HashMap::new()),
+            jobs: tokio::sync::Semaphore::new(compressor_jobs()),
         }
     }
 
     /// One compression request; None means "fall back to rules".
     async fn ask(&self, system: String, user: String) -> Option<String> {
+        use std::hash::{Hash, Hasher};
+        let key = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            system.hash(&mut h);
+            user.hash(&mut h);
+            h.finish()
+        };
+        if let Some(hit) = self.memo.lock().ok().and_then(|m| m.get(&key).cloned()) {
+            return Some(hit);
+        }
         let prompt = vec![ChatMessage::system(system), ChatMessage::user(user)];
-        let out = self.backend.chat(&prompt).await.ok()?;
+        let out = {
+            let _permit = self.jobs.acquire().await.ok()?;
+            // A request that finished while we queued for a permit.
+            if let Some(hit) = self.memo.lock().ok().and_then(|m| m.get(&key).cloned()) {
+                return Some(hit);
+            }
+            self.backend.chat(&prompt).await.ok()?
+        };
         let out = out.trim().replace('\n', " ");
         if out.is_empty() || out.len() > self.budget * 2 {
             return None; // empty or rambling/echoing — let the caller fall back
         }
-        Some(head(&out, self.budget))
+        let out = head(&out, self.budget);
+        if let Ok(mut memo) = self.memo.lock() {
+            if memo.len() >= MEMO_CAPACITY {
+                memo.clear();
+            }
+            memo.insert(key, out.clone());
+        }
+        Some(out)
     }
 }
 
@@ -559,6 +763,27 @@ impl Summarizer for HeadlineSummarizer {
     }
 }
 
+/// `text` cut to about `budget` bytes keeping BOTH ends: ~40% head,
+/// ~60% tail, joined by ` … `. Char-boundary safe.
+pub(crate) fn head_tail(text: &str, budget: usize) -> String {
+    if text.len() <= budget {
+        return text.to_string();
+    }
+    const JOIN: &str = " … ";
+    let room = budget.saturating_sub(JOIN.len());
+    let head_bytes = room * 2 / 5;
+    let tail_bytes = room - head_bytes;
+    let mut head_end = head_bytes.min(text.len());
+    while !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = text.len().saturating_sub(tail_bytes);
+    while !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    format!("{}{JOIN}{}", &text[..head_end], &text[tail_start..])
+}
+
 /// First `budget` UTF-8 bytes of `text` (cut on a char boundary), with a
 /// marker when anything was dropped.
 fn head(text: &str, budget: usize) -> String {
@@ -621,6 +846,7 @@ mod tests {
             parent_id: None,
             kind,
             content: content.into(),
+            attachment: None,
             timestamp: 0,
         }
     }
@@ -644,8 +870,37 @@ mod tests {
             "free nodes must not call the model"
         );
         assert!(tree.verbatim, "two short children join for free");
-        assert!(tree.summary.contains("user: hello there"));
-        assert!(tree.summary.contains("talk: hi! how can I help?"));
+        assert!(tree.summary.contains("peer: hello there"));
+        assert!(tree.summary.contains("peer: hi! how can I help?"));
+    }
+
+    /// History lines are attributed, tool traffic is rendered neutrally,
+    /// and agent replies that were published tool markup (unparsed
+    /// calls) never reappear as examples for the model to copy.
+    #[test]
+    fn rendering_attributes_and_neutralizes_tool_markup() {
+        let mut call = chat_msg(
+            MessageKind::ToolCall { tool_name: "glob".into(), arguments: r#"{"pattern":"*.csv"}"#.into() },
+            r#"{"pattern":"*.csv"}"#,
+        );
+        call.sender_name = "sensei".into();
+        assert_eq!(render_message(&call), r#"sensei ran tool glob({"pattern":"*.csv"})"#);
+        let resp = chat_msg(
+            MessageKind::ToolResponse { tool_name: "glob".into(), result_summary: String::new(), error: true },
+            "no such dir\n",
+        );
+        assert_eq!(render_message(&resp), "tool glob FAILED: no such dir");
+        let mut bad = chat_msg(
+            MessageKind::Agent,
+            "<tool_call>\n<tool name=\"bash\" arguments='{}'>\n</tool_call>",
+        );
+        bad.sender_name = "sensei".into();
+        let r = render_message(&bad);
+        assert!(r.starts_with("sensei: (a malformed tool call"), "{r}");
+        assert!(!r.contains("<tool"), "{r}");
+        let mut note = chat_msg(MessageKind::System, "luigi joined");
+        note.sender_name = "luigi".into();
+        assert_eq!(render_message(&note), "note: luigi joined");
     }
 
     #[tokio::test]
@@ -756,4 +1011,140 @@ mod tests {
         let flat = c.flatten(&tree);
         assert!(flat.contains(&long), "zoomed nodes show full text");
     }
+
+    #[test]
+    fn verbatim_view_when_it_fits_and_none_when_not() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let long = "y".repeat(NODE_BYTES * 3);
+        let msgs = vec![chat_msg(MessageKind::Human, &long), chat_msg(MessageKind::Human, "short")];
+        let roomy = HistoryCompressor::new(Box::new(FakeBackend::new(calls.clone())), 10_000);
+        let view = roomy.verbatim_view(&msgs).expect("fits");
+        assert!(view.starts_with("[0] ") && view.contains(&long), "full text, indexed");
+        assert!(view.contains("\n[1] "));
+        let tight = HistoryCompressor::new(Box::new(FakeBackend::new(calls.clone())), 1_000);
+        assert!(tight.verbatim_view(&msgs).is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "never a model call");
+    }
+
+    #[tokio::test]
+    async fn long_tool_output_keeps_head_and_tail() {
+        let c = HistoryCompressor::new(Box::new(HeadlineSummarizer::new()), 64_000);
+        let output = format!("epoch 1 loss 2.31\n{}\nFINAL val_acc=0.97", "noise ".repeat(300));
+        let mut m = chat_msg(MessageKind::ToolResponse {
+            tool_name: "gpu:torch".into(),
+            result_summary: String::new(),
+            error: false,
+        }, &output);
+        m.sender_name = String::new();
+        let line = c.summarize_one(&m).await;
+        assert!(line.len() <= NODE_BYTES, "{}", line.len());
+        assert!(line.contains("gpu:torch"), "what ran: {line}");
+        assert!(line.contains("epoch 1"), "head kept: {line}");
+        assert!(line.contains("FINAL val_acc=0.97"), "tail kept: {line}");
+    }
+
+    #[test]
+    fn rules_only_is_never_upgraded() {
+        struct Never;
+        impl Backend for Never {
+            fn chat(
+                &self,
+                _m: &[ChatMessage],
+            ) -> Pin<Box<dyn Future<Output = llung_core::network::message::AgentResult<String>> + Send + '_>> {
+                Box::pin(async { Ok(String::new()) })
+            }
+        }
+        let mut pinned = HistoryCompressor::rules_only(1_000);
+        pinned.upgrade_to_model(Box::new(Never));
+        assert!(!pinned.is_model_backed());
+        let mut plain = HistoryCompressor::new(Box::new(HeadlineSummarizer::new()), 1_000);
+        plain.upgrade_to_model(Box::new(Never));
+        assert!(plain.is_model_backed(), "an unpinned rule-based compressor still upgrades");
+    }
+
+    #[tokio::test]
+    async fn model_summaries_are_memoized() {
+        struct Counting(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl Backend for Counting {
+            fn chat(
+                &self,
+                _m: &[ChatMessage],
+            ) -> Pin<Box<dyn Future<Output = llung_core::network::message::AgentResult<String>> + Send + '_>> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok("a summary".to_string()) })
+            }
+        }
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s = ModelSummarizer::new(Box::new(Counting(calls.clone())));
+        assert_eq!(s.summarize("some long text").await, "a summary");
+        assert_eq!(s.summarize("some long text").await, "a summary");
+        assert_eq!(s.merge("l", "r").await, "a summary");
+        assert_eq!(s.merge("l", "r").await, "a summary");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "one call per distinct request");
+    }
+
+    #[test]
+    fn aligned_split_keeps_left_blocks_complete() {
+        assert_eq!(aligned_split(2), 1);
+        assert_eq!(aligned_split(5), 4);
+        assert_eq!(aligned_split(8), 4);
+        assert_eq!(aligned_split(9), 8);
+        assert_eq!(aligned_split(279), 256);
+    }
+
+    /// Counting chat backend: answers every summarizer request with a
+    /// short line derived from the request.
+    struct CountingChat {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Backend for CountingChat {
+        fn chat(
+            &self,
+            messages: &[ChatMessage],
+        ) -> Pin<Box<dyn Future<Output = llung_core::network::message::AgentResult<String>> + Send + '_>>
+        {
+            use std::hash::{Hash, Hasher};
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for m in messages {
+                m.content.hash(&mut h);
+            }
+            let out = format!("summary {:x}", h.finish());
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    /// The point of aligned splits + memo: after the tree is built once,
+    /// one more message costs O(log n) model calls, not O(n).
+    #[tokio::test]
+    async fn appending_a_message_only_recompresses_the_right_spine() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = HistoryCompressor::new(
+            Box::new(ModelSummarizer::new(Box::new(CountingChat { calls: calls.clone() }))),
+            DEFAULT_CONTEXT_BUDGET,
+        );
+        let long = |i: usize| {
+            let mut m = chat_msg(MessageKind::Human, &format!("{i} {}", "y".repeat(NODE_BYTES)));
+            m.id = format!("m{i}");
+            m
+        };
+        let mut msgs: Vec<ChatMessage> = (0..100).map(long).collect();
+        c.compress(&msgs).await;
+        let first = calls.swap(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(first >= 100, "every long message is summarized once: {first}");
+
+        msgs.push(long(100));
+        c.compress(&msgs).await;
+        let again = calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(again <= 10, "one new message must not rebuild the tree: {again} calls");
+    }
+
+    #[test]
+    fn head_tail_is_char_boundary_safe() {
+        let text = "é".repeat(400);
+        let cut = head_tail(&text, 101);
+        assert!(cut.len() <= 101 + 4, "{}", cut.len());
+        assert!(cut.contains(" … "));
+    }
 }
+
