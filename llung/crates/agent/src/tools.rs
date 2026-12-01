@@ -232,21 +232,57 @@ pub const GPU_TORCH_TOOL_SCHEMA: &str = r#"
 }
 "#;
 
+/// The CAD interpreter: a build123d python session (CPU sandbox) with the
+/// llung_cad helpers. Tier::Repl under its own effect name `cad`.
+pub const CAD_TOOL_SCHEMA: &str = r#"
+{
+    "name": "cad",
+    "description": "Model 3D parts in a stateful build123d (OpenCascade) python session, or modify existing STL meshes (manifold3d booleans). save(obj, 'name') writes STL (+STEP) and a 4-view PNG preview to the runs directory. Units: mm.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "input": {"type": "string", "description": "Python code. build123d (from build123d import *) and llung_cad (save, render, stats, mesh_load, mesh_check, mesh_repair, mesh_cut, mesh_union, mesh_intersect) are already imported."},
+            "session": {"type": "string", "description": "OPTIONAL session name (default: cad). Variables persist across calls within a session."},
+            "timeout_secs": {"type": "integer", "description": "OPTIONAL per-evaluation limit (default 120, max 600)."}
+        },
+        "required": ["input"]
+    }
+}
+"#;
+
 /// PDF -> Markdown through the sandboxed llung-pdf helper (native text
-/// extraction; PDFium + PP-OCRv6 for scanned pages). FsRead: no prompt.
+/// extraction only — no OCR). FsRead: no prompt.
 pub const PDF_READ_TOOL_SCHEMA: &str = r#"
 {
     "name": "pdf_read",
-    "description": "Read a PDF as Markdown: text, headings, lists and tables; scanned pages are OCR'd. Use this for .pdf files instead of grep or bash.",
+    "description": "Read a PDF's text layer as Markdown: text, headings, lists and tables. No OCR: pages without a text layer (scans) are named in the output — look at those with pdf_view. Use this for .pdf files instead of grep or bash.",
     "parameters": {
         "type": "object",
         "properties": {
             "path": {"type": "string", "description": "PDF path: workspace-relative, or absolute under a data or runs directory (e.g. a web_fetch download)."},
             "pages": {"type": "string", "description": "OPTIONAL 1-indexed pages, e.g. \"1-5\" or \"2,7-9\". Read long PDFs in ranges; the output says which pages come next."},
-            "ocr": {"type": "string", "description": "OPTIONAL auto (default: OCR only pages without usable text) | off | force."},
             "max_chars": {"type": "integer", "description": "OPTIONAL output cap in characters (default 12000, max 100000)."}
         },
         "required": ["path"]
+    }
+}
+"#;
+
+/// Page images for multimodal models: the sandboxed helper rasterizes
+/// pages (hayro) and the orchestrator attaches the PNG to the tool
+/// result. Host tier (needs the agent context), no prompt.
+pub const PDF_VIEW_TOOL_SCHEMA: &str = r#"
+{
+    "name": "pdf_view",
+    "description": "Look at PDF pages as an image (figures, plots, diagrams, complex tables, scanned pages without a text layer). Up to 4 pages per call, tiled two per row; the image is attached to the result for you to see and saved under the runs directory.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "PDF path: workspace-relative, or absolute under a data or runs directory."},
+            "pages": {"type": "string", "description": "1-indexed pages, at most 4, e.g. \"5\" or \"18-19\". One page gives the sharpest image."},
+            "dpi": {"type": "number", "description": "OPTIONAL resolution (default 110, max 220); lowered automatically so the image stays under the attachment size limit."}
+        },
+        "required": ["path", "pages"]
     }
 }
 "#;
@@ -463,6 +499,31 @@ pub fn tool_catalog() -> &'static [ToolSpec] {
                      max 900).",
         },
         ToolSpec {
+            name: "cad",
+            description: "3D CAD: build123d parts and STL mesh edits; saves STL/STEP + preview PNG",
+            schema: CAD_TOOL_SCHEMA,
+            usage: "cad: 3D modelling in a persistent python session (CPU sandbox; build123d and \
+                     llung_cad already imported; units mm; cad_help() prints the reference). args: \
+                     input (code), session (optional), timeout_secs (default 120, max 600). \
+                     LOOK at parts: `render(obj, 'name')` (views=('iso','front','right','top') by \
+                     default; also back/left/bottom) draws a shaded preview with mm axes and the \
+                     image is attached to the tool result — use it to understand a part before \
+                     cutting and to check the result after. New or parametric parts: build123d, \
+                     e.g. `with BuildPart() as box: Box(80, 50, 30, align=(Align.CENTER, \
+                     Align.CENTER, Align.MIN)); offset(amount=-2, \
+                     openings=box.faces().sort_by(Axis.Z)[-1])` then subtract cutters: `part = \
+                     box.part - Pos(0, -25, 15) * Rot(90, 0, 0) * Cylinder(6, 10)`. Existing STL \
+                     (triangles only — never import_stl for booleans): `m = mesh_load('path.stl')` \
+                     prints its size/bounds and whether it is a closed manifold; `stats(m)` as a \
+                     dict; place cutters from those bounds; `mesh_cut(m, cutter, ...)` (cutters may \
+                     be build123d solids); `mesh_repair(m)` if it is not closed. ALWAYS finish \
+                     with `save(obj, 'name')`: writes <runs>/cad/name.stl (+ .step for build123d \
+                     parts) and a preview (attached) and prints size, volume, watertight. Check \
+                     the numbers and the image; show_image the PNG to share it. Only these \
+                     helpers exist — don't guess others. Work the task through in this turn: \
+                     look → cut → save → check; don't stop to announce steps.",
+        },
+        ToolSpec {
             name: "show_image",
             description: "Publish a workspace image (matplotlib PNG plot) to the chat as an attachment",
             schema: SHOW_IMAGE_TOOL_SCHEMA,
@@ -493,12 +554,25 @@ pub fn tool_catalog() -> &'static [ToolSpec] {
         },
         ToolSpec {
             name: "pdf_read",
-            description: "Read a PDF as Markdown (OCR for scanned pages)",
+            description: "Read a PDF's text as Markdown (no OCR)",
             schema: PDF_READ_TOOL_SCHEMA,
-            usage: "pdf_read: read a PDF as Markdown (text, headings, tables; scanned pages \
-                     are OCR'd). args: path (required; workspace, data or runs directory), pages \
-                     (optional, e.g. \"1-5\" — read long PDFs in ranges), ocr (auto|off|force), \
-                     max_chars (default 12000). Use it for any .pdf instead of grep/bash.",
+            usage: "pdf_read: read a PDF's text layer as Markdown (text, headings, tables). \
+                     args: path (required; workspace, data or runs directory), pages (optional, \
+                     e.g. \"1-5\" — read long PDFs in ranges), max_chars (default 12000). Use it \
+                     for any .pdf instead of grep/bash. No OCR: pages it reports without text \
+                     (scans), and figures, go to pdf_view.",
+        },
+        ToolSpec {
+            name: "pdf_view",
+            description: "Look at PDF pages as an image (figures, scans, complex layouts)",
+            schema: PDF_VIEW_TOOL_SCHEMA,
+            usage: "pdf_view: look at PDF pages as an image attached to the result — for \
+                     figures, plots, diagrams, tables that read badly as text, and scanned \
+                     pages pdf_read reports without text. args: path (required), pages \
+                     (required, at most 4, e.g. \"5\" or \"18-19\"; one page is sharpest), dpi \
+                     (optional, default 110). Read the text with pdf_read first; view only the \
+                     pages you need. The PNG is saved in the runs directory (show_image it to \
+                     share it in the chat).",
         },
         ToolSpec {
             name: "web_fetch",
@@ -571,6 +645,13 @@ pub fn torch_available() -> bool {
     *AVAILABLE.get_or_init(|| crate::sandbox::closure::which("torch-python").is_some())
 }
 
+/// The cad interpreter (flake: cad-interp, in llung-research/llung-cad)
+/// is on PATH. Probed once, like torch.
+pub fn cad_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| crate::sandbox::closure::which("cad-python").is_some())
+}
+
 /// The catalog minus tools this install cannot run: what the model is
 /// told about and what `/tools` lists.
 pub fn available_tools() -> impl Iterator<Item = &'static ToolSpec> {
@@ -585,8 +666,12 @@ pub fn unavailable_reason(name: &str) -> Option<&'static str> {
             "gpu:torch is unavailable: this llung build has no research harness \
              (torch-python not on PATH; run llung-research or the research devShell)",
         ),
-        "pdf_read" if crate::sandbox::pdf::helper().is_none() => Some(
-            "pdf_read is unavailable: the llung-pdf helper is not installed \
+        "cad" if !cad_available() => Some(
+            "cad is unavailable: this llung build has no CAD interpreter \
+             (cad-python not on PATH; run llung-cad / llung-research or the research devShell)",
+        ),
+        "pdf_read" | "pdf_view" if crate::sandbox::pdf::helper().is_none() => Some(
+            "pdf_read/pdf_view are unavailable: the llung-pdf helper is not installed \
              (flake package llung-pdf; or LLUNG_PDF_BIN for a dev build)",
         ),
         _ => None,
@@ -1506,10 +1591,25 @@ mod tests {
         // Still parsed either way, so a stray call gets the clear error.
         assert!(is_known_tool("gpu:torch"));
         // Everything except the gated tools is always available.
-        const GATED: &[&str] = &["gpu:torch", "pdf_read"];
+        const GATED: &[&str] = &["gpu:torch", "pdf_read", "pdf_view", "cad"];
         for spec in tool_catalog().iter().filter(|t| !GATED.contains(&t.name)) {
             assert!(tool_available(spec.name), "{} unexpectedly unavailable", spec.name);
         }
+    }
+
+    #[test]
+    fn cad_follows_cad_python_on_path() {
+        assert_eq!(tool_available("cad"), cad_available());
+        assert_eq!(
+            cad_available(),
+            crate::sandbox::closure::which("cad-python").is_some()
+        );
+        let reason = unavailable_reason("cad");
+        assert_eq!(reason.is_some(), !cad_available());
+        if let Some(r) = reason {
+            assert!(r.contains("cad-python"), "{r}");
+        }
+        assert!(is_known_tool("cad"));
     }
 
     #[test]
@@ -1518,6 +1618,8 @@ mod tests {
             tool_available("pdf_read"),
             crate::sandbox::pdf::helper().is_some()
         );
+        assert_eq!(tool_available("pdf_view"), tool_available("pdf_read"));
+        assert!(is_known_tool("pdf_view"));
         assert!(is_known_tool("pdf_read") && is_known_tool("web_fetch"));
         assert!(tool_available("web_fetch"), "network access is gated by grants, not install");
         assert!(is_known_tool("web_download") && tool_available("web_download"));

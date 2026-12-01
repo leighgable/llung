@@ -1,0 +1,19 @@
+[project]
+name = "llung-cad"
+version = "0.1.0"
+description = "Interpreter environment for llung's cad tool: build123d (B-rep CAD) + manifold3d/trimesh (mesh booleans) + the llung_cad helpers"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "build123d>=0.13,<0.14",
+    "manifold3d>=3.2",
+    "trimesh>=4.8",
+    "matplotlib>=3.10",
+    "numpy>=2",
+]
+
+[build-system]
+requires = ["uv_build>=0.8,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "llung_cad"

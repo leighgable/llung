@@ -159,12 +159,14 @@ impl ModelProfile {
     /// budget to cap what a long topic costs per turn on a paid model.
     pub fn for_backend(kind: BackendKind) -> Self {
         let mut profile = match kind {
-            BackendKind::Anthropic => Self::frontier(),
-            // Kimi keeps the small-model shape it was tuned with.
-            BackendKind::LlamaCpp
-            | BackendKind::Lemonade
-            | BackendKind::Kimi
-            | BackendKind::KimiCoding => Self::small_model(),
+            // kimi-for-coding: 256k context, multimodal. The small-model
+            // shape (latest result + one-line step summaries, 4k results,
+            // 32 KB history, 8 steps) made it re-run tools it couldn't
+            // see the output of and stop mid-task (cad session, Nov 30).
+            BackendKind::Anthropic | BackendKind::KimiCoding => Self::frontier(),
+            // The platform Kimi models keep the small-model shape they
+            // were tuned with.
+            BackendKind::LlamaCpp | BackendKind::Lemonade | BackendKind::Kimi => Self::small_model(),
         };
         let env = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         if let Some(bytes) = env("LLUNG_CONTEXT_BUDGET").filter(|b| *b > 0) {
@@ -244,6 +246,12 @@ mod tests {
             return; // overrides set in this environment
         }
         assert_eq!(ModelProfile::for_backend(BackendKind::Anthropic), ModelProfile::frontier());
+        assert_eq!(ModelProfile::for_backend(BackendKind::KimiCoding), ModelProfile::frontier());
+        assert!(
+            ModelProfile::for_backend(BackendKind::KimiCoding).see_own_images,
+            "kimi-for-coding is multimodal: it sees its own plots/renders"
+        );
+        assert_eq!(ModelProfile::for_backend(BackendKind::Kimi), ModelProfile::small_model());
         assert_eq!(ModelProfile::for_backend(BackendKind::LlamaCpp), ModelProfile::small_model());
         let f = ModelProfile::frontier();
         assert!(f.context_budget > ModelProfile::small_model().context_budget);

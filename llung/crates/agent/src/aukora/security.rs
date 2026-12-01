@@ -72,7 +72,7 @@ pub async fn secure_execute_agent_tool_in(
         }
         crate::effects::Tier::FsRead if effect.name == "pdf_read" => {
             // Read-only, but a real process: the llung-pdf helper runs
-            // inside bubblewrap (PDFium/ONNX Runtime never in-process).
+            // inside bubblewrap (the parser never runs in-process).
             let output = crate::sandbox::pdf::run(&arguments_json, places)
                 .await
                 .map_err(|e| format!("pdf_read failed: {e}"))?;
@@ -132,9 +132,16 @@ pub async fn secure_execute_agent_tool_in(
         crate::effects::Tier::Repl => {
             // Stateful sandboxed interpreter session (python,
             // chibi-scheme, futhark c backend).
-            let output = crate::sandbox::repl::run(&manifest.agent_id, &arguments_json, places)
-                .await
-                .map_err(|e| format!("Repl failed: {e}"))?;
+            // `cad` (and `repl:cad`) is its own tool on the same tier.
+            let output = if effect.name == "cad" {
+                crate::sandbox::repl::run_cad(&manifest.agent_id, &arguments_json, places)
+                    .await
+                    .map_err(|e| format!("Cad failed: {e}"))?
+            } else {
+                crate::sandbox::repl::run(&manifest.agent_id, &arguments_json, places)
+                    .await
+                    .map_err(|e| format!("Repl failed: {e}"))?
+            };
             receipt.output_commitment = compute_sha256_bytes(output.as_bytes());
             state.advance_history_root(&receipt);
             return Ok((receipt, output));

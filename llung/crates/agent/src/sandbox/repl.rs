@@ -40,6 +40,19 @@ const MAX_TIMEOUT_SECS: u64 = 120;
 /// JIT-compiles and autotunes for minutes (e.g. `cli.py check` on a
 /// model using the prefix kernels). Training itself is detached.
 const MAX_TORCH_TIMEOUT_SECS: u64 = 900;
+/// cad: OpenCascade booleans, fillets and fine tessellation of big parts
+/// are slow; the first call also pays the OCP import (~2 s) and
+/// matplotlib's font cache.
+const MAX_CAD_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_CAD_TIMEOUT_SECS: u64 = 120;
+/// Run before the first input of every cad session (`python -i -c`):
+/// a headless matplotlib with a persistent cache in the runs dir, then
+/// build123d and the llung_cad helpers in the namespace.
+const CAD_PRELUDE: &str = "import os; \
+os.environ.setdefault('MPLBACKEND', 'Agg'); \
+os.environ.setdefault('MPLCONFIGDIR', os.path.join(os.environ.get('LLUNG_RUNS_DIR', '/tmp'), '.cache', 'matplotlib')); \
+from build123d import *; from llung_cad import *; \
+from llung_cad import _name_hint as __llung_hint";
 /// Futhark idle-read: stdout silence that ends a turn.
 const IDLE_QUIET: Duration = Duration::from_millis(500);
 /// Futhark idle-read: if nothing arrived at all, call the turn done.
@@ -74,6 +87,10 @@ pub enum Interp {
     /// closure bound. Always spawned in the GPU-enabled sandbox and
     /// reachable only through the `gpu:torch` effect.
     Torch,
+    /// The CAD interpreter (`cad-python`: build123d, manifold3d,
+    /// trimesh, llung_cad). CPU sandbox; reachable only through the
+    /// `cad` tool.
+    Cad,
 }
 
 /// Pre-resolve every interpreter's toolchain closure (the same
@@ -82,7 +99,7 @@ pub enum Interp {
 /// only, so it needs no grant — not even for the `gpu:torch` closure.
 /// Missing interpreters and non-Nix hosts are skipped silently.
 pub(crate) fn warm_closures() {
-    for interp in [Interp::Python, Interp::Chibi, Interp::Futhark, Interp::Torch] {
+    for interp in [Interp::Python, Interp::Chibi, Interp::Futhark, Interp::Torch, Interp::Cad] {
         for dep in interp.deps() {
             if let Some(path) = closure::which(dep) {
                 let _ = closure::store_closure(&path);
@@ -98,8 +115,9 @@ impl Interp {
             "chibi" | "chibi-scheme" => Ok(Interp::Chibi),
             "futhark" => Ok(Interp::Futhark),
             "torch" | "pytorch" | "python-torch" => Ok(Interp::Torch),
+            "cad" | "build123d" => Ok(Interp::Cad),
             other => Err(format!(
-                "repl: unknown interpreter '{other}' (python | chibi-scheme | futhark | torch)"
+                "repl: unknown interpreter '{other}' (python | chibi-scheme | futhark | torch | cad)"
             )),
         }
     }
@@ -110,6 +128,7 @@ impl Interp {
             Interp::Chibi => "chibi",
             Interp::Futhark => "futhark",
             Interp::Torch => "torch",
+            Interp::Cad => "cad",
         }
     }
 
@@ -126,6 +145,7 @@ impl Interp {
             Interp::Chibi => &["chibi-scheme"],
             Interp::Futhark => &["futhark", "cc"],
             Interp::Torch => &["torch-python", "gcc"],
+            Interp::Cad => &["cad-python"],
         }
     }
 
@@ -195,8 +215,64 @@ impl Interp {
                 cfg.max_timeout_secs = MAX_TORCH_TIMEOUT_SECS;
                 Ok(cfg)
             }
+            Interp::Cad => {
+                // Python again (same sentinel protocol), the cad closure,
+                // no GPU. Models go to <runs>/cad: required, like torch.
+                let _ = backend;
+                let mut cfg = base(
+                    SentinelStyle::Print,
+                    PromptStyle::None,
+                    "cad-python",
+                    vec![
+                        "-i".into(),
+                        "-q".into(),
+                        "-B".into(),
+                        "-c".into(),
+                        CAD_PRELUDE.into(),
+                    ],
+                    false,
+                );
+                cfg.require_runs = true;
+                cfg.max_timeout_secs = MAX_CAD_TIMEOUT_SECS;
+                Ok(cfg)
+            }
         }
     }
+}
+
+/// Runs one python input as a whole module. Piped line by line into
+/// `python -i`, code breaks the interactive grammar: a dedented line
+/// right after an indented block (no blank line in between) is a
+/// SyntaxError — the field log has `print("Run finished!")` failing
+/// exactly so after an `if` block. Like a notebook cell, the last
+/// expression's value is echoed (`sys.displayhook`, as the REPL would).
+/// The traceback starts at the user's code, not at this runner.
+const PY_RUNNER: &str = "def __llung_run(__src):
+    import ast as __ast, sys as __sys, traceback as __tb
+    __g = __sys.modules['__main__'].__dict__
+    try:
+        __tree = __ast.parse(__src, '<input>', 'exec')
+        __last = None
+        if __tree.body and isinstance(__tree.body[-1], __ast.Expr):
+            __last = __ast.Expression(__tree.body.pop().value)
+        exec(compile(__tree, '<input>', 'exec'), __g)
+        if __last is not None:
+            __sys.displayhook(eval(compile(__last, '<input>', 'eval'), __g))
+    except SystemExit:
+        raise
+    except BaseException as __e:
+        __tb.print_exception(type(__e), __e, __e.__traceback__.tb_next)
+        __hint = __g.get('__llung_hint')
+        if isinstance(__e, NameError) and callable(__hint):
+            try:
+                print(__hint(__e))
+            except Exception:
+                pass
+";
+
+/// `s` as a python string literal (JSON escapes are valid python).
+fn py_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "''".into())
 }
 
 /// How the sentinel expression is injected after each input.
@@ -417,6 +493,8 @@ pub struct ReplSession {
     /// stopped or timed out): the interpreter may still be running it
     /// and its sentinel would answer the next input — restart instead.
     in_flight: bool,
+    /// The python input runner ([`PY_RUNNER`]) is defined in this session.
+    runner_defined: bool,
     /// `Places::generation` the mounts were built from. A session from
     /// an older generation is restarted (mounts can't change live).
     generation: u64,
@@ -571,6 +649,7 @@ impl ReplSession {
             prompt: config.prompt,
             dead: false,
             in_flight: false,
+            runner_defined: false,
             generation: places.generation,
         })
     }
@@ -584,8 +663,18 @@ impl ReplSession {
     async fn evaluate(&mut self, input: &str, timeout: Duration) -> Result<String, String> {
         let mut payload = String::new();
         if !input.trim().is_empty() {
-            payload.push_str(input);
-            payload.push('\n');
+            if self.style == SentinelStyle::Print {
+                // Python: the whole input as ONE module (see PY_RUNNER),
+                // never line by line into the interactive prompt.
+                if !self.runner_defined {
+                    payload.push_str(&format!("exec({})\n", py_str(PY_RUNNER)));
+                    self.runner_defined = true;
+                }
+                payload.push_str(&format!("__llung_run({})\n", py_str(input)));
+            } else {
+                payload.push_str(input);
+                payload.push('\n');
+            }
         }
         match self.style {
             SentinelStyle::Print => payload.push_str(&format!("print({:?})\n", self.token)),
@@ -836,6 +925,7 @@ fn config_default_session(config: &SessionConfig) -> String {
         "chibi-scheme" => "chibi".into(),
         "futhark" => "futhark".into(),
         "torch-python" => "torch".into(),
+        "cad-python" => "cad".into(),
         other => other.into(),
     }
 }
@@ -849,6 +939,11 @@ pub async fn run(
     places: &crate::places::Places,
 ) -> Result<String, String> {
     let (interp, backend, args) = parse_args(arguments_json)?;
+    if interp == Interp::Cad {
+        return Err(
+            "repl: interp 'cad' is its own tool — call the cad tool with just 'input'".into(),
+        );
+    }
     if interp == Interp::Torch {
         return Err(
             "repl: interp 'torch' runs in the GPU sandbox and requires the gpu:torch effect — \
@@ -872,6 +967,33 @@ pub async fn run(
         .await
         .evaluate_in(agent, &config, &args, places)
         .await
+}
+
+/// The `cad` tool (Tier::Repl, effect `cad`): a build123d session in the
+/// CPU sandbox. Only `input` is required; the interpreter is implied and
+/// the default timeout is longer than the plain repl's.
+pub async fn run_cad(
+    agent: &str,
+    arguments_json: &str,
+    places: &crate::places::Places,
+) -> Result<String, String> {
+    let (interp, _backend, mut args) = parse_cad_args(arguments_json)?;
+    if interp != Interp::Cad {
+        return Err("cad: the cad tool only runs the cad interpreter (omit 'interp')".into());
+    }
+    args.timeout_secs.get_or_insert(DEFAULT_CAD_TIMEOUT_SECS);
+    let config = SessionConfig::for_interp(Interp::Cad, Backend::C)?;
+    manager()
+        .lock()
+        .await
+        .evaluate_in(agent, &config, &args, places)
+        .await
+}
+
+/// `cad` args: `input` (+ optional session / timeout_secs); `interp`
+/// is filled in.
+fn parse_cad_args(arguments_json: &str) -> Result<(Interp, Backend, ReplArgs), String> {
+    parse_gpu_args(arguments_json, "cad").map_err(|e| e.replacen("gpu:cad:", "cad:", 1))
 }
 
 /// Tier::Gpu executor (`gpu:futhark`, `gpu:torch`): futhark repl with
@@ -1098,6 +1220,46 @@ done
         manager().lock().await.kill_session("test-python:python").await;
     }
 
+    /// Inputs run as whole modules: a dedented line straight after a
+    /// block (a SyntaxError when piped into `python -i`, seen in the
+    /// field), the last expression echoed, unicode and quotes intact,
+    /// and a traceback that points at the user's code.
+    #[tokio::test]
+    async fn python_inputs_run_as_whole_modules_when_available() {
+        if skip_without_bwrap() || closure::which("python3").is_none() {
+            eprintln!("python3 not on PATH; skipping");
+            return;
+        }
+        let config = SessionConfig::for_interp(Interp::Python, Backend::C).unwrap();
+        let mut args = ReplArgs {
+            interp: "python".into(),
+            input: "done = True\nif done:\n    msg = 'ok \\\"γ\\\"'\nprint(\"after the block:\", msg)\nlen(msg)".into(),
+            session: Some("module".into()),
+            timeout_secs: Some(15),
+            backend: None,
+        };
+        let out = manager()
+            .lock()
+            .await
+            .evaluate("test-pymod", &config, &args)
+            .await
+            .expect("block then dedent");
+        assert!(out.contains("after the block: ok \"γ\""), "{out:?}");
+        assert!(out.trim_end().ends_with('6'), "last expression echoed: {out:?}");
+        assert!(!out.contains("SyntaxError"), "{out:?}");
+        args.input = "def f():\n    return 1 / 0\n\nf()".into();
+        let out = manager()
+            .lock()
+            .await
+            .evaluate("test-pymod", &config, &args)
+            .await
+            .expect("traceback is output, not a tool error");
+        assert!(out.contains("ZeroDivisionError"), "{out:?}");
+        assert!(out.contains("<input>"), "points at the user's code: {out:?}");
+        assert!(!out.contains("__llung_run"), "the runner frame is hidden: {out:?}");
+        manager().lock().await.kill_session("test-pymod:module").await;
+    }
+
     #[tokio::test]
     async fn chibi_scheme_state_persists_when_available() {
         if skip_without_bwrap() || closure::which("chibi-scheme").is_none() {
@@ -1284,6 +1446,116 @@ done
             .expect("prefix kernels in the sandbox");
         assert!(out.contains("prefix_err True True"), "{out:?}");
         manager().lock().await.kill_session("test-prefix:prefix").await;
+    }
+
+    #[test]
+    fn cad_config_is_cpu_python_with_the_prelude() {
+        let cfg = SessionConfig::for_interp(Interp::Cad, Backend::C).unwrap();
+        assert!(!cfg.gpu, "CAD needs no GPU");
+        assert_eq!(cfg.program, "cad-python");
+        assert_eq!(cfg.sentinel, SentinelStyle::Print, "it IS python");
+        assert!(cfg.require_runs, "models are written under <runs>/cad");
+        assert_eq!(cfg.deps, &["cad-python"]);
+        let c = cfg.args.iter().position(|a| a == "-c").expect("-c prelude");
+        assert!(cfg.args.contains(&"-i".to_string()), "stays interactive after the prelude");
+        assert!(cfg.args[c + 1].contains("from build123d import *"));
+        assert!(cfg.args[c + 1].contains("from llung_cad import *"));
+        assert_eq!(config_default_session(&cfg), "cad");
+        assert_eq!(Interp::parse("cad").unwrap(), Interp::Cad);
+        assert_eq!(Interp::parse("build123d").unwrap(), Interp::Cad);
+    }
+
+    #[tokio::test]
+    async fn cad_args_imply_the_interpreter_and_repl_refuses_it() {
+        let (interp, _, args) = parse_cad_args(r#"{"input":"print(1)","session":"box"}"#).unwrap();
+        assert_eq!(interp, Interp::Cad);
+        assert_eq!(args.session.as_deref(), Some("box"));
+        let err = parse_cad_args(r#"{"session":"x"}"#).unwrap_err();
+        assert!(err.starts_with("cad:"), "{err}");
+        let places = crate::places::Places::fixed("/tmp", "/tmp", vec![]);
+        let err = run("a", r#"{"interp":"cad","input":"1"}"#, &places).await.unwrap_err();
+        assert!(err.contains("cad tool"), "{err}");
+        // The cad tool runs nothing but the cad interpreter.
+        let err = run_cad("a", r#"{"interp":"python","input":"1"}"#, &places).await.unwrap_err();
+        assert!(err.contains("only runs the cad interpreter"), "{err}");
+    }
+
+    /// End to end in the sandbox: a parametric project box with an
+    /// opening (B-rep), then the same box loaded back as an STL and cut
+    /// as a mesh — files land in <runs>/cad and the numbers add up.
+    #[tokio::test]
+    async fn cad_session_models_saves_and_cuts_meshes_when_available() {
+        if skip_without_bwrap() || closure::which("cad-python").is_none() {
+            eprintln!("cad-python not on PATH; skipping");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("llung-cad-{}", std::process::id()));
+        let ws = base.join("ws");
+        let runs = base.join("runs");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&runs).unwrap();
+        let places = crate::places::Places::fixed(&ws, &runs, vec![]);
+        let call = |input: &str| {
+            serde_json::json!({"input": input, "session": "test", "timeout_secs": 300}).to_string()
+        };
+        let out = run_cad(
+            "test-cad",
+            &call(
+                "with BuildPart() as box:\n\
+                 \x20   Box(80, 50, 30, align=(Align.CENTER, Align.CENTER, Align.MIN))\n\
+                 \x20   offset(amount=-2, openings=box.faces().sort_by(Axis.Z)[-1])\n\
+                 st = save(box.part - Pos(0, -25, 15) * Rot(90, 0, 0) * Cylinder(6, 10), 'box')\n\
+                 print('VOL', round(st['volume_mm3']))",
+            ),
+            &places,
+        )
+        .await
+        .expect("parametric box");
+        assert!(out.contains("watertight"), "{out}");
+        // 80*50*30 - 76*46*28 shell, minus a 12 mm hole through a 2 mm wall.
+        assert!(out.contains("VOL 21886"), "{out}");
+        for ext in ["stl", "step", "png", "json"] {
+            assert!(runs.join("cad").join(format!("box.{ext}")).is_file(), "box.{ext} missing: {out}");
+        }
+        // Same session: the mesh path on the STL just written.
+        let out = run_cad(
+            "test-cad",
+            &call(
+                "m = mesh_load(OUT / 'box.stl')\n\
+                 cut = mesh_cut(m, Pos(40, 0, 15) * Box(10, 20, 8))\n\
+                 st = save(cut, 'box_slot')\n\
+                 print('CUT', round(st['volume_mm3']), st['watertight'])",
+            ),
+            &places,
+        )
+        .await
+        .expect("mesh cut");
+        assert!(out.contains("manifold: NoError"), "{out}");
+        // The full path, not just the file name (models mistype paths).
+        assert!(out.contains(&format!("loaded {}", runs.join("cad/box.stl").display())), "{out}");
+        // save() announces its preview for the harness to attach.
+        assert!(
+            out.contains(&format!("[llung:image {}]", runs.join("cad/box_slot.png").display())),
+            "{out}"
+        );
+        // A 20x8 slot through the 2 mm end wall: 320 mm³ less.
+        assert!(out.contains("CUT 21566 True"), "{out}");
+        assert!(runs.join("cad/box_slot.png").is_file());
+        assert!(
+            std::fs::metadata(runs.join("cad/box_slot.png")).unwrap().len() <= 480_000,
+            "previews fit a model attachment"
+        );
+        // A guessed helper gets a hint listing the real ones.
+        let out = run_cad("test-cad", &call("cad_render(m)"), &places).await.expect("name error is output");
+        assert!(out.contains("NameError"), "{out}");
+        assert!(out.contains("hint: 'cad_render' does not exist. Did you mean: render"), "{out}");
+        assert!(out.contains("mesh_cut") && out.contains("cad_help()"), "{out}");
+        // render() on its own announces its image too.
+        let out = run_cad("test-cad", &call("p = render(m, 'look', views=('iso',))"), &places).await.unwrap();
+        assert!(out.contains("[llung:image ") && out.contains("look.png]"), "{out}");
+        assert!(!runs.join("cad/box_slot.step").exists(), "meshes have no STEP");
+        manager().lock().await.kill_session("test-cad:test").await;
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

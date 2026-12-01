@@ -139,6 +139,76 @@
           )
       );
 
+      # The cad tool's interpreter: build123d (B-rep CAD on OpenCascade),
+      # manifold3d + trimesh (mesh booleans for existing STLs) and the
+      # llung_cad helpers. Its OWN uv project (./cad-tool, own uv.lock):
+      # build123d pins numpy/scipy/sympy ranges that must never constrain
+      # the trainer env, and OCP (OpenCascade bindings) exists only as
+      # PyPI wheels, so it can't join the nixpkgs-only python_tool.
+      #   cd cad-tool && uv lock    # after editing its pyproject.toml
+      cadWorkspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./cad-tool; };
+
+      cadPythonSets = forAllSystems (
+        system:
+        let
+          inherit (sharedFor system) pkgs;
+          python = pkgs.python314;
+          # manylinux wheels are autoPatchelf'ed; these are the system
+          # libraries they expect but don't bundle.
+          cadFixups = final: prev: {
+            cadquery-ocp-novtk = prev.cadquery-ocp-novtk.overrideAttrs (old: {
+              buildInputs = (old.buildInputs or [ ]) ++ cadNativeLibs pkgs;
+            });
+          };
+        in
+        (pkgs.callPackage pyproject-nix.build.packages {
+          inherit python;
+        }).overrideScope
+          (
+            lib.composeManyExtensions [
+              pyproject-build-systems.overlays.wheel
+              (cadWorkspace.mkPyprojectOverlay { sourcePreference = "wheel"; })
+              cadFixups
+            ]
+          )
+      );
+
+      # Libraries OpenCascade's wheel links against (OpenGL/X11 for its
+      # visualization toolkits — loaded at import even when unused).
+      cadNativeLibs =
+        pkgs: with pkgs; [
+          libGL
+          libGLU
+          libx11
+          libxext
+          libxrender
+          libxi
+          libxcursor
+          libxrandr
+          libxinerama
+          libxft
+          fontconfig
+          freetype
+          expat
+          zlib
+          stdenv.cc.cc.lib
+        ];
+
+      # `cad-python`: a distinct binary name, like torch-python — the
+      # repl resolves interpreters by name from PATH and `python3` must
+      # keep meaning the lean python_tool. (A symlink, not a wrapper
+      # script: the venv finds its pyvenv.cfg via argv[0].)
+      cadFor =
+        system:
+        let
+          inherit (sharedFor system) pkgs;
+          env = cadPythonSets.${system}.mkVirtualEnv "llung-cad-env" cadWorkspace.deps.default;
+        in
+        pkgs.runCommand "cad-interp" { passthru = { inherit env; }; } ''
+          mkdir -p $out/bin
+          ln -s ${env}/bin/python3 $out/bin/cad-python
+        '';
+
       # Shared per-system pieces: the devShell and the packaged app use
       # the SAME nixpkgs, Rust toolchain and repl python closure.
       sharedFor =
@@ -218,31 +288,10 @@
         ];
       };
 
-      # PP-OCRv6 Small, pinned to the exact files and SHA-256s that
-      # pdf-inspector's model manifest (vision/models.rs) verifies.
-      ocrModelsFor =
-        system:
-        let
-          inherit (sharedFor system) pkgs;
-          release = "https://github.com/GreatV/oar-ocr/releases/download/v0.7.0";
-          model = name: sha256: {
-            inherit name;
-            path = pkgs.fetchurl {
-              url = "${release}/${name}";
-              inherit sha256;
-            };
-          };
-        in
-        pkgs.linkFarm "pp-ocrv6-small" [
-          (model "pp-ocrv6_small_det.onnx" "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e")
-          (model "pp-ocrv6_small_rec.onnx" "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634")
-          (model "ppocrv6_dict.txt" "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d")
-        ];
-
-      # The pdf_read helper: PDF -> Markdown (pdf-inspector), with
-      # PDFium + ONNX Runtime + the OCR models wired in by the wrapper.
-      # The agent runs it inside bubblewrap; its whole store closure
-      # (libraries, models) is what the sandbox binds read-only.
+      # The pdf_read / pdf_view helper: PDF -> Markdown (pdf-inspector,
+      # native text only — no OCR) and page images (hayro). Pure Rust: a
+      # self-contained binary needing only libc, so the bubblewrap
+      # sandbox binds a tiny closure and nothing loads at run time.
       llungPdfFor =
         system:
         let
@@ -262,25 +311,14 @@
             "llung-pdf"
           ];
           doCheck = false;
-          nativeBuildInputs = [
-            pkgs.makeWrapper
-            pkgs.pkg-config
-            pkgs.removeReferencesTo
-          ];
-          # The OCR stack's tokenizer (onig_sys): nixpkgs' cargo hook
-          # links the system oniguruma instead of vendoring it.
-          buildInputs = [ pkgs.oniguruma ];
+          nativeBuildInputs = [ pkgs.removeReferencesTo ];
           # Panic locations embed std's source path, which drags the
           # whole toolchain (~1.6 GB, docs included) into the closure.
           postInstall = ''
             remove-references-to -t ${rustToolchain} $out/bin/llung-pdf
-            wrapProgram $out/bin/llung-pdf \
-              --set PDFIUM_LIB_PATH ${pkgs.pdfium-binaries}/lib/libpdfium.so \
-              --set ORT_DYLIB_PATH ${pkgs.onnxruntime}/lib/libonnxruntime.so \
-              --set LLUNG_OCR_MODELS ${ocrModelsFor system}
           '';
           meta = {
-            description = "PDF to Markdown (with OCR) for llung's pdf_read tool";
+            description = "PDF text and page images for llung's pdf_read / pdf_view tools";
             mainProgram = "llung-pdf";
           };
         };
@@ -350,10 +388,13 @@
       #     gpu:torch tool reports torch-python missing at call time.
       #   research = true  → + torch-python (ROCm torch, triton, prefix)
       #     on the sandbox PATH and the iGPU override in the env.
+      #   cad = true → + cad-python (build123d, ~1 GB); defaults to
+      #     `research`. Without it the cad tool reports itself unavailable.
       llungFor =
         system:
         {
           research ? false,
+          cad ? research,
         }:
         let
           inherit (sharedFor system) pkgs python_tool;
@@ -385,11 +426,12 @@
               chibi
               futhark
               gcc
-              # pdf_read's helper (PDFium + ONNX Runtime OCR, ~0.5 GB).
+              # pdf_read / pdf_view helper (pure Rust, ~20 MB).
               (llungPdfFor system)
             ]
             ++ lib.optionals stdenv.hostPlatform.isLinux [ bubblewrap ]
-            ++ lib.optionals research [ rs.torch-interp ];
+            ++ lib.optionals research [ rs.torch-interp ]
+            ++ lib.optionals cad [ (cadFor system) ];
           wrapArgs = [
             "--prefix PATH : ${lib.makeBinPath sandboxRuntime}"
           ]
@@ -400,18 +442,26 @@
           ];
         in
         pkgs.symlinkJoin {
-          name = "${if research then "llung-research" else "llung"}-${unwrapped.version}";
+          name = "${
+            if research then
+              "llung-research"
+            else if cad then
+              "llung-cad"
+            else
+              "llung"
+          }-${unwrapped.version}";
           paths = [ unwrapped ];
           nativeBuildInputs = [ pkgs.makeWrapper ];
           postBuild = ''
             wrapProgram $out/bin/tui ${lib.concatStringsSep " " wrapArgs}
             ln -s tui $out/bin/llung
           '';
-          passthru = { inherit unwrapped research; };
+          passthru = { inherit unwrapped research cad; };
           meta = unwrapped.meta // {
             description =
               "llung: p2p chat with local, sandboxed agents"
-              + lib.optionalString research " (+ torch research harness)";
+              + lib.optionalString research " (+ torch research harness)"
+              + lib.optionalString cad " (+ cad tool)";
             mainProgram = "llung";
             platforms = if research then [ "x86_64-linux" ] else lib.platforms.linux;
           };
@@ -440,7 +490,7 @@
           ];
           appPackages = [
             python_tool
-            # pdf_read helper (iterate on it with LLUNG_PDF_BIN=target/…)
+            # pdf_read / pdf_view helper (iterate on it with LLUNG_PDF_BIN=target/…)
             (llungPdfFor system)
             pkgs.uv
             pkgs.nodejs
@@ -494,6 +544,7 @@
               packages = appPackages ++ [
                 virtualenv
                 rs.torch-interp
+                (cadFor system)
                 llama-cpp-gpu
               ];
               env = {
@@ -538,6 +589,10 @@
         llung-unwrapped = llungUnwrappedFor system;
         # The trainer interpreter on its own (`nix shell .#torch-python`).
         torch-python = (researchFor system).torch-interp;
+        # `nix run .#llung-cad`: lean app + the cad tool (no torch).
+        llung-cad = llungFor system { cad = true; };
+        # The cad interpreter on its own (`nix shell .#cad-python`).
+        cad-python = cadFor system;
         # The pdf_read helper on its own (`nix run .#llung-pdf -- x.pdf`).
         llung-pdf = llungPdfFor system;
         # The python research env that used to be `default`.

@@ -100,9 +100,10 @@ pub struct AgentLoopContext {
     /// limits, transcript shape), from its backend. Public so tests and
     /// embedders can adjust it after construction.
     pub profile: crate::config::ModelProfile,
-    /// The image `show_image` published during the current tool step,
-    /// handed to the tool result so a vision model sees its own plot.
-    last_published_image: Option<Attachment>,
+    /// The image produced by the current tool step — a plot `show_image`
+    /// published, PDF pages `pdf_view` rendered — handed to the tool
+    /// result so a vision model sees it (profile `see_own_images`).
+    tool_image: Option<Attachment>,
     /// Background compactor cache: (chain tip message id, flattened
     /// compressed view). When a turn's chain tip matches, the view is
     /// reused instead of rebuilding the summary tree synchronously.
@@ -202,6 +203,103 @@ const ASK_RETRY_BASE: std::time::Duration = if cfg!(test) {
 // agent's `ModelProfile` (config.rs): 8 / 4 000 chars for small local
 // models, more for frontier models.
 
+/// Re-asks per turn when a reply only announces a next step.
+const MAX_NUDGES: u32 = 1;
+/// The re-ask after a reply that announced a step but called no tool.
+const NUDGE_NOTE: &str = "You described a next step but did not call a tool, so nothing \
+     ran and your turn would end here. If you intend to continue, reply now with exactly \
+     one tool call (in the format shown above). If you are finished, reply with your final \
+     answer for the chat.";
+
+/// A reply that promises work instead of doing it ("Let me look at both
+/// parts visually…", "First, let me map the walls…") — observed with
+/// kimi-for-coding, which then ends its turn. Short, not a question to
+/// the user, and its LAST sentence states an intent to act.
+fn announces_next_step(reply: &str) -> bool {
+    let text = reply.trim();
+    if text.is_empty() || text.chars().count() > 600 || text.contains('?') {
+        return false;
+    }
+    let last = text
+        .trim_end_matches(['.', ':', '…', ' '])
+        .rsplit(['.', '\n', '!'])
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_lowercase();
+    let last = last.trim_start_matches(['-', '*', '—', ' ']);
+    if last.contains("let me know") || last.starts_with("feel free") {
+        return false;
+    }
+    const OPENERS: &[&str] = &[
+        "let me ", "let's ", "i'll ", "i will ", "i'm going to ", "i am going to ",
+        "next, ", "next i", "now i'll", "now i will", "now, let", "now let", "first, ",
+        "first i", "first let", "then i'll", "time to ",
+    ];
+    OPENERS.iter().any(|o| last.starts_with(o)) || text.ends_with(':')
+}
+
+/// Images a code tool announced with `[llung:image <path>]` (llung_cad's
+/// render/save print it). The newest one the agent may read is attached
+/// to this step's result for a vision profile; marker lines are
+/// rewritten to say what happened.
+fn take_marked_image(ctx: &mut AgentLoopContext, tool: &str, output: String) -> String {
+    const MARK: &str = "[llung:image ";
+    let effect = crate::effects::classify(tool);
+    if !matches!(effect.tier, crate::effects::Tier::Repl | crate::effects::Tier::Gpu) {
+        return output;
+    }
+    let marked = |line: &str| -> Option<String> {
+        line.trim()
+            .strip_prefix(MARK)
+            .and_then(|r| r.strip_suffix(']'))
+            .map(str::to_string)
+    };
+    let Some(newest) = output.lines().filter_map(marked).last() else {
+        return output;
+    };
+    let vision = ctx.profile.see_own_images && ctx.profile.full_transcript;
+    let attached = vision && ctx.tool_image.is_none() && {
+        match attach_image_file(ctx, &newest) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(agent = %ctx.self_name, "preview not attached: {e}");
+                false
+            }
+        }
+    };
+    output
+        .lines()
+        .map(|line| match marked(line) {
+            Some(p) if attached && p == newest => {
+                format!("[preview image attached to this result — look at it: {p}]")
+            }
+            Some(p) => format!("[preview saved: {p} — show_image it to share it in the chat]"),
+            None => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Make an agent-readable image file this step's `tool_image`.
+fn attach_image_file(ctx: &mut AgentLoopContext, path: &str) -> Result<(), String> {
+    let file = ctx.places.readable(path)?;
+    let len = std::fs::metadata(&file).map_err(|e| e.to_string())?.len() as usize;
+    if len > llung_core::media::image::MAX_IMAGE_BYTES {
+        return Err(format!("{} is {len} bytes (attachment limit {})", file.display(), llung_core::media::image::MAX_IMAGE_BYTES));
+    }
+    let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+    let cid = generate_cid_from_bytes(&bytes).map_err(|e| e.to_string())?;
+    ctx.db.save_avatar_cache(&cid, &bytes).map_err(|e| e.to_string())?;
+    let attachment = Attachment::from_path(file.to_str().unwrap_or("preview.png"), cid)
+        .map_err(|e| e.to_string())?;
+    if attachment.kind != AttachmentKind::Image {
+        return Err(format!("{} is not an image", file.display()));
+    }
+    ctx.tool_image = Some(attachment);
+    Ok(())
+}
+
 /// The re-ask after a tool result in full-transcript mode: the result
 /// itself is the previous transcript message.
 const CONTINUE_NOTE: &str = "Continue working toward the request: reply with exactly one \
@@ -252,7 +350,7 @@ impl AgentLoopContext {
         crate::status::update(&status, |s| s.topic = topic.clone());
         Self {
             profile,
-            last_published_image: None,
+            tool_image: None,
             config,
             backend,
             compressor: std::sync::Arc::new(compressor),
@@ -1229,6 +1327,7 @@ async fn execute_secured_tool(
             "show_image" => show_image(ctx, &arguments).await?,
             "watch" => watch_tool(ctx, &arguments)?,
             "unwatch" => unwatch_tool(ctx, &arguments)?,
+            "pdf_view" => pdf_view_tool(ctx, &arguments).await?,
             other => {
                 return Err(format!("host:{other} has no orchestrator executor").into());
             }
@@ -1423,7 +1522,7 @@ async fn show_image(
     let filename = attachment.filename.clone();
     let size_kb = attachment.size_bytes / 1024;
     let caption = args.caption.unwrap_or_default();
-    ctx.last_published_image = Some(attachment.clone());
+    ctx.tool_image = Some(attachment.clone());
     publish_agent_media_on(ctx, None, attachment, caption).await?;
     Ok(format!("published image {filename} ({size_kb} KB) as cid {cid}"))
 }
@@ -1476,6 +1575,76 @@ async fn publish_to(
     let _ = ctx.db.save_message(&msg);
 
     Ok(msg)
+}
+
+#[derive(serde::Deserialize)]
+struct PdfViewArgs {
+    path: String,
+    pages: String,
+    #[serde(default)]
+    dpi: Option<f32>,
+}
+
+/// `pdf_view`: render up to four PDF pages (sandboxed helper) into one
+/// PNG, keep it in `<runs>/pdf/`, and attach it to this step's tool
+/// result for a vision model. Nothing is published to the chat.
+async fn pdf_view_tool(
+    ctx: &mut AgentLoopContext,
+    arguments: &[u8],
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let args: PdfViewArgs = serde_json::from_slice(arguments)
+        .map_err(|e| format!("pdf_view: arguments must be JSON with 'path' and 'pages': {e}"))?;
+    let places = ctx.places.clone();
+    // Fits a model attachment (MAX_IMAGE_BYTES), with headroom.
+    let budget = llung_core::media::image::MAX_IMAGE_BYTES * 95 / 100;
+    let r = crate::sandbox::pdf::render(&args.path, &args.pages, args.dpi, budget, &places).await?;
+    let runs = places.runs_ready().map_err(|e| format!("pdf_view: {e}"))?;
+    let stem: String = r
+        .file
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "pdf".into())
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    let pages_tag: String = args.pages.chars().filter(|c| !c.is_whitespace()).map(|c| if c == ',' { '_' } else { c }).collect();
+    let dir = runs.join("pdf");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("pdf_view: cannot create {}: {e}", dir.display()))?;
+    let out = dir.join(format!("{stem}-p{pages_tag}.png"));
+    std::fs::write(&out, &r.png).map_err(|e| format!("pdf_view: cannot write {}: {e}", out.display()))?;
+    let cid = generate_cid_from_bytes(&r.png).map_err(|e| format!("pdf_view: content id failed: {e}"))?;
+    ctx.db.save_avatar_cache(&cid, &r.png)?;
+    let attachment = Attachment::from_path(out.to_str().unwrap_or("page.png"), cid)
+        .map_err(|e| format!("pdf_view: {e}"))?;
+    let m = &r.meta;
+    let shown = m["pages"]
+        .as_array()
+        .map(|p| p.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", "))
+        .unwrap_or_else(|| args.pages.clone());
+    let tiled = if m["pages"].as_array().is_some_and(|p| p.len() > 1) {
+        " (tiled two per row, in page order)"
+    } else {
+        ""
+    };
+    let mut text = format!(
+        "rendered page(s) {shown} of {} ({} pages) at {} dpi: {}×{} px{tiled}. Saved: {}",
+        r.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        m["page_count"],
+        m["dpi"],
+        m["width"],
+        m["height"],
+        out.display(),
+    );
+    if ctx.profile.see_own_images && ctx.profile.full_transcript {
+        text.push_str(" — the image is attached to this result: look at it. (show_image the path to share it in the chat.)");
+        ctx.tool_image = Some(attachment);
+    } else {
+        text.push_str(
+            " — NOTE: your model profile receives no images, so you cannot see it; \
+             use pdf_read for the text, or show_image the path for the operator.",
+        );
+    }
+    Ok(text)
 }
 
 /// `watch` (see `crate::watch`): register a wake-up on the active topic.
@@ -1965,12 +2134,15 @@ async fn generate_reply(
     // Full-transcript profiles: this turn's calls and results, fed back
     // as assistant/user pairs (see `ModelProfile::full_transcript`).
     let mut transcript: Vec<ChatMessage> = Vec::new();
-    ctx.last_published_image = None;
+    ctx.tool_image = None;
     // Unparseable tool markup gets fed back (bounded) instead of being
     // published: in the chat it would become history the model then
     // imitates. A corrected call re-enters the tool loop.
     let protocol = ctx.tool_protocol.unwrap_or_default();
     let mut malformed_rounds = 0u32;
+    // "Let me look at…" with no tool call: re-asked once (see
+    // `announces_next_step`).
+    let mut nudges = 0u32;
     loop {
     'tool: while let Some(call) = crate::tools::parse_tool_call(&reply) {
         // The streamed preview was raw tool-call text: withdraw it.
@@ -2018,7 +2190,9 @@ async fn generate_reply(
                 Err(e) => Err((call.name.clone(), format!("data file resolution failed: {e}"))),
             };
             match result {
-                Ok(output) => break (output, false),
+                // Code tools announce preview images (llung_cad's
+                // render/save): attach the newest for a vision model.
+                Ok(output) => break (take_marked_image(ctx, &call.name, output), false),
                 Err((name, e)) => {
                     attempts += 1;
                     if attempts > MAX_TOOL_ROUNDS {
@@ -2112,7 +2286,7 @@ async fn generate_reply(
         // turn: the model continues with the next tool call or the
         // final answer. The loop re-judges the reply at 'tool.
         let limit = ctx.profile.tool_feedback_chars;
-        let published_image = ctx.last_published_image.take();
+        let published_image = ctx.tool_image.take();
         // Safe point: the tool ran and its result is published. Any
         // message addressed to us since the turn began is delivered
         // now, before the model picks its next step.
@@ -2189,7 +2363,44 @@ async fn generate_reply(
         .await?;
     }
 
-        if !crate::tools::looks_like_tool_markup(&reply) || malformed_rounds >= MAX_TOOL_ROUNDS {
+        if !crate::tools::looks_like_tool_markup(&reply) {
+            // The model announced a next step but called no tool: the
+            // turn would end on a promise. Ask once to act or conclude.
+            if steps > 0 && nudges < MAX_NUDGES && announces_next_step(&reply) {
+                nudges += 1;
+                tracing::info!(agent = %ctx.self_name, "reply announced a step without a tool call; nudging");
+                prompt = if ctx.profile.full_transcript {
+                    // Kept as an (assistant, user) pair: later steps see
+                    // the exchange, and the transcript stays alternating.
+                    transcript.push(ChatMessage::assistant(reply.trim()));
+                    transcript.push(ChatMessage::user(NUDGE_NOTE));
+                    fit_transcript(&mut transcript, ctx.profile.transcript_chars);
+                    turn_prompt_inner(
+                        ctx,
+                        &context,
+                        trigger_text,
+                        &transcript,
+                        None,
+                        trigger_attachment.as_ref(),
+                    )
+                } else {
+                    let feedback =
+                        format!("Your last reply was: \"{}\"\n{NUDGE_NOTE}", reply.trim());
+                    turn_prompt_feedback(
+                        ctx,
+                        &context,
+                        trigger_text,
+                        &transcript,
+                        &feedback,
+                        trigger_attachment.as_ref(),
+                    )
+                };
+                reply = ask(ctx, &prompt, &reply_id).await?;
+                continue;
+            }
+            break;
+        }
+        if malformed_rounds >= MAX_TOOL_ROUNDS {
             break;
         }
         malformed_rounds += 1;
@@ -4116,6 +4327,211 @@ mod tests {
         assert!(err.contains("nobody answered the permission prompt for 'bash'"), "{err}");
         let req = perm_rx.try_recv().expect("the prompt was shown");
         assert!(req.respond.is_closed(), "the UI can see the prompt expired");
+    }
+
+    /// pdf_view through the real (sandboxed, Nix-built) helper: the page
+    /// PNG lands in <runs>/pdf and rides the tool result as an image for
+    /// a vision profile. Skips unless the helper on PATH (or
+    /// LLUNG_PDF_BIN) is a store binary with `render` and bwrap exists.
+    #[tokio::test]
+    async fn pdf_view_attaches_the_rendered_page_for_vision_models() {
+        let helper = crate::sandbox::pdf::helper()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .filter(|p| p.starts_with("/nix/store"));
+        let renders = helper.as_ref().is_some_and(|p| {
+            std::process::Command::new(p)
+                .args(["render", "/nonexistent.pdf", "--pages", "1"])
+                .output()
+                .is_ok_and(|o| String::from_utf8_lossy(&o.stderr).contains("cannot read"))
+        });
+        if !renders || crate::sandbox::closure::which("bwrap").is_none() {
+            eprintln!("no sandboxable llung-pdf with `render`; skipping");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("llung-pdfview-{}", std::process::id()));
+        let (ws, runs) = (base.join("ws"), base.join("runs"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(ws.join("doc.pdf"), crate::sandbox::pdf::minimal_pdf("Look at me")).unwrap();
+        let (mut ctx, backend, _rx) = scripted_ctx(vec![
+            r#"TOOL {"name":"pdf_view","arguments":{"path":"doc.pdf","pages":"1"}}"#.into(),
+            "I see the page".into(),
+        ]);
+        ctx.profile = crate::config::ModelProfile::frontier();
+        ctx.places = std::sync::Arc::new(crate::places::Places::fixed(&ws, &runs, vec![]));
+        generate_reply(&mut ctx, "alice: @tester what does doc.pdf look like?", None, None)
+            .await
+            .unwrap();
+        let prompts = backend.prompts();
+        assert_eq!(prompts.len(), 2);
+        let result = &prompts[1][4];
+        assert!(result.content.contains("rendered page(s) 1 of doc.pdf"), "{}", result.content);
+        assert!(result.content.contains("attached to this result"), "{}", result.content);
+        let att = result.attachment.as_ref().expect("the page image rides the result");
+        assert_eq!(att.mime_type, "image/png");
+        assert!(ctx.db.get_avatar_cache(&att.cid).unwrap().is_some(), "backends resolve the cid");
+        assert!(runs.join("pdf/doc-p1.png").is_file());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The whole path with the real cad interpreter: a `cad` call (Repl
+    /// tier, standing grant) saves a part in the sandbox, and its preview
+    /// rides the tool result into the next prompt. Skips without
+    /// cad-python or bubblewrap.
+    #[tokio::test]
+    async fn cad_preview_reaches_the_model_when_available() {
+        if crate::sandbox::closure::which("cad-python").is_none()
+            || crate::sandbox::closure::which("bwrap").is_none()
+            || std::env::var("LLUNG_SANDBOX").as_deref() == Ok("off")
+        {
+            eprintln!("cad-python or bwrap missing; skipping");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("llung-cadview-{}", std::process::id()));
+        let runs = base.join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::create_dir_all(base.join("ws")).unwrap();
+        let (mut ctx, backend, _rx) = scripted_ctx(vec![
+            r#"TOOL {"name":"cad","arguments":{"input":"save(Box(10, 20, 30), 'cube')"}}"#.into(),
+            "A 10 × 20 × 30 mm box, saved.".into(),
+        ]);
+        ctx.profile = crate::config::ModelProfile::frontier();
+        ctx.places = std::sync::Arc::new(crate::places::Places::fixed(base.join("ws"), &runs, vec![]));
+        ctx.kernel.grant_standing(StandingGrant {
+            agent_id: ctx.self_being_id.clone(),
+            effect: "cad".into(),
+            authorized_by: ctx.supervisor.public_pin(),
+        });
+        generate_reply(&mut ctx, "alice: @tester make a box", None, None).await.unwrap();
+        let prompts = backend.prompts();
+        assert_eq!(prompts.len(), 2);
+        let result = &prompts[1][4];
+        assert!(result.content.contains("size 10 × 20 × 30 mm"), "{}", result.content);
+        assert!(result.content.contains("preview image attached to this result"), "{}", result.content);
+        let att = result.attachment.as_ref().expect("the cad preview rides the result");
+        assert_eq!(att.filename, "cube.png");
+        crate::sandbox::repl::manager().lock().await.kill_session(&format!("{}:cad", ctx.self_being_id)).await;
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn announcements_without_action_are_recognized() {
+        // The stalls seen in the field (kimi-for-coding).
+        for stall in [
+            "Let me load both meshes and get their full dimensions.",
+            "Let me look at both parts visually to understand where the header opening should go.",
+            "Noted — I'll verify results carefully (renders + watertight checks) since the cad tool \
+             is experimental. First, let me map the base's walls (which y-face is the closed \
+             exterior face, wall thickness) and profile the header's cross-section.",
+            "Let me inspect the base geometry more closely before cutting.",
+            "Next, I'll cut the opening:",
+            "I'm going to render the module first…",
+        ] {
+            assert!(announces_next_step(stall), "{stall}");
+        }
+        for answer in [
+            "Done: the opening is 6.6 × 11.2 mm, centred on the front wall. Preview above.",
+            "The module now has the header slot. Let me know if it should be wider.",
+            "Should the opening go on the left or the right wall?",
+            "I'll need the header's datasheet to size the opening — can you share it?",
+            "",
+            // Long, finished answers that happen to end with a plan.
+            &format!("{} Let me know.", "Result summary. ".repeat(60)),
+        ] {
+            assert!(!announces_next_step(answer), "{answer}");
+        }
+    }
+
+    /// A turn that ends on "Let me look…" gets ONE nudge; the model then
+    /// acts. A second announcement is published as-is (bounded).
+    #[tokio::test]
+    async fn announced_steps_are_nudged_once_into_action() {
+        let (mut ctx, backend, mut cmd_rx) = scripted_ctx(vec![
+            r#"TOOL {"name":"glob","arguments":{"pattern":"Cargo.toml"}}"#.into(),
+            "Let me look at the manifest more closely.".into(),
+            r#"TOOL {"name":"glob","arguments":{"pattern":"src/*.rs"}}"#.into(),
+            "Let me check one more thing.".into(),
+        ]);
+        ctx.profile = crate::config::ModelProfile::frontier();
+        generate_reply(&mut ctx, "alice: @tester look around", None, None)
+            .await
+            .unwrap();
+        let prompts = backend.prompts();
+        assert_eq!(prompts.len(), 4, "call, announce, (nudge) call, announce");
+        let nudged = &prompts[2];
+        let n = nudged.len();
+        assert_eq!(nudged[n - 2].content, "Let me look at the manifest more closely.");
+        assert_eq!(nudged[n - 2].agent_role(), "assistant");
+        assert_eq!(nudged[n - 1].content, NUDGE_NOTE);
+        // Alternation is kept for the rest of the turn.
+        let roles = roles(&prompts[3]);
+        assert!(roles.windows(2).skip(3).all(|w| w[0] != w[1] || w[0] == "user"), "{roles:?}");
+        let msgs = published(&mut cmd_rx);
+        assert_eq!(msgs.iter().filter(|m| matches!(m.kind, MessageKind::ToolCall { .. })).count(), 2);
+        assert_eq!(msgs.last().unwrap().content, "Let me check one more thing.", "one nudge only");
+    }
+
+    #[tokio::test]
+    async fn no_nudge_before_any_tool_ran_or_for_a_real_answer() {
+        let (mut ctx, backend, _rx) = scripted_ctx(vec!["Let me think about that.".into()]);
+        generate_reply(&mut ctx, "alice: @tester hi", None, None).await.unwrap();
+        assert_eq!(backend.prompts().len(), 1, "no tool ran: a chat reply, not a stall");
+        let (mut ctx, backend, _rx) = scripted_ctx(vec![
+            r#"TOOL {"name":"glob","arguments":{"pattern":"Cargo.toml"}}"#.into(),
+            "Found it: Cargo.toml at the root.".into(),
+        ]);
+        generate_reply(&mut ctx, "alice: @tester find it", None, None).await.unwrap();
+        assert_eq!(backend.prompts().len(), 2);
+    }
+
+    /// 1×1 red PNG (valid CRCs).
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xC9, 0xFE, 0x92, 0xEF, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    /// llung_cad's `[llung:image …]` markers: the newest readable image
+    /// is attached for a vision profile, and the lines say what happened.
+    #[tokio::test]
+    async fn code_tool_previews_are_attached_for_vision_models() {
+        let base = std::env::temp_dir().join(format!("llung-marked-{}", std::process::id()));
+        let runs = base.join("runs");
+        std::fs::create_dir_all(runs.join("cad")).unwrap();
+        std::fs::create_dir_all(base.join("ws")).unwrap();
+        let (a, b) = (runs.join("cad/a.png"), runs.join("cad/b.png"));
+        std::fs::write(&a, TINY_PNG).unwrap();
+        std::fs::write(&b, TINY_PNG).unwrap();
+        let output = format!(
+            "size 30 × 31 mm\n[llung:image {}]\nmore\n[llung:image {}]",
+            a.display(),
+            b.display()
+        );
+        let (mut ctx, _backend, _rx) = scripted_ctx(vec![]);
+        ctx.places = std::sync::Arc::new(crate::places::Places::fixed(base.join("ws"), &runs, vec![]));
+        ctx.profile = crate::config::ModelProfile::frontier();
+
+        let out = take_marked_image(&mut ctx, "cad", output.clone());
+        let att = ctx.tool_image.take().expect("attached");
+        assert_eq!(att.filename, "b.png", "the newest preview");
+        assert!(out.contains(&format!("[preview image attached to this result — look at it: {}]", b.display())), "{out}");
+        assert!(out.contains(&format!("[preview saved: {}", a.display())), "{out}");
+        assert!(!out.contains("[llung:image"), "{out}");
+
+        // Not a code tool: untouched. Small profile: nothing attached.
+        assert_eq!(take_marked_image(&mut ctx, "glob", output.clone()), output);
+        ctx.profile = crate::config::ModelProfile::small_model();
+        let out = take_marked_image(&mut ctx, "cad", output.clone());
+        assert!(ctx.tool_image.is_none());
+        assert!(out.contains(&format!("[preview saved: {}", b.display())), "{out}");
+        // Outside what the agent may read: never attached.
+        ctx.profile = crate::config::ModelProfile::frontier();
+        let out = take_marked_image(&mut ctx, "cad", "[llung:image /etc/passwd]".into());
+        assert!(ctx.tool_image.is_none());
+        assert!(out.contains("preview saved: /etc/passwd"), "{out}");
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// Small-model profile: steering is re-shown in every later feedback

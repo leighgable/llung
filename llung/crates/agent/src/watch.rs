@@ -310,7 +310,7 @@ fn code_of(tool: &str, arguments: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
     let field = match tool {
         "bash" | "proc:bash" => "cmd",
-        "repl" | "gpu:torch" | "gpu:futhark" => "input",
+        "repl" | "gpu:torch" | "gpu:futhark" | "cad" => "input",
         t if t.starts_with("repl:") || t.starts_with("gpu:") => "input",
         _ => return None,
     };

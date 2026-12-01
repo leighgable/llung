@@ -9,12 +9,14 @@
 //   tier        prefix     examples                executor     prompt?
 //   ──────────  ─────────  ──────────────────────  ───────────  ──────
 //   Wasm        (bare)     landscape, plot_device  wasm worker  no
-//   Host        host:      show_image, watch       orchestrator no
+//   Host        host:      show_image, watch,      orchestrator no
+//                          pdf_view (sandboxed render)
 //   FsRead      fs:        glob, grep              host::       no
 //                          pdf_read                bwrap        no (read-only, no network)
 //   Edit        edit:      edit                    host::       no
 //   ProcBash    proc:      bash (Phase 3)          bwrap        YES
 //   Repl        repl:      python, chibi, futhark  REPL mgr     YES
+//                          cad (build123d)         REPL mgr     YES
 //   Gpu         gpu:       futhark, torch          bwrap+GPU    YES
 //   Net         net:       web_fetch, web_download host HTTP    YES
 //
@@ -105,17 +107,22 @@ const BARE_TIERS: &[(&str, Tier)] = &[
     // Wake-ups: the harness's own scheduler (agent context), no I/O
     // beyond stat-ing agent-readable paths.
     ("watch", Tier::Host),
+    // Page images: the sandboxed helper renders, the orchestrator
+    // attaches the PNG to the tool result (agent context needed).
+    ("pdf_view", Tier::Host),
     ("unwatch", Tier::Host),
     ("glob", Tier::FsRead),
     ("grep", Tier::FsRead),
-    // Read-only and network-less, but a real process: PDFium + ONNX
-    // Runtime run inside bubblewrap (sandbox/pdf.rs), never in-process.
+    // Read-only and network-less, but a real process: the llung-pdf
+    // helper runs inside bubblewrap (sandbox/pdf.rs), never in-process.
     ("pdf_read", Tier::FsRead),
     ("web_fetch", Tier::Net),
     ("web_download", Tier::Net),
     ("edit", Tier::Edit),
     ("bash", Tier::ProcBash),
     ("repl", Tier::Repl),
+    // build123d session (Repl policy: prompts once, `/grant cad perpetual`).
+    ("cad", Tier::Repl),
 ];
 
 /// Classify a `target_effect` string into its tier and bare name.
@@ -172,12 +179,16 @@ mod tests {
         assert_eq!(classify("bash").tier, Tier::ProcBash);
         assert_eq!(classify("proc:bash").tier, Tier::ProcBash);
         assert_eq!(classify("pdf_read").tier, Tier::FsRead);
+        assert_eq!(classify("pdf_view").tier, Tier::Host);
         assert_eq!(classify("web_fetch").tier, Tier::Net);
         assert_eq!(classify("net:web_fetch").name, "web_fetch");
         assert_eq!(classify("web_download").tier, Tier::Net);
         assert!(Tier::Net.requires_prompt(), "network access always asks");
         assert!(Tier::Net.standing_allowed());
         assert!(!Tier::FsRead.requires_prompt(), "reading a PDF does not");
+        assert_eq!(classify("cad").tier, Tier::Repl);
+        assert_eq!(classify("cad").name, "cad");
+        assert_eq!(classify("repl:cad").name, "cad");
     }
 
     #[test]
