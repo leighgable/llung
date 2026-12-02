@@ -9,3 +9,4 @@ llung.log
 data/
 __pycache__/
 .venv/
+experiments/docs/*

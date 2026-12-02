@@ -27,8 +27,10 @@ never use them with codetok data.
 import codetok
 import torch
 import torch.nn.functional as F
+from typing import Optional
 
 from transformer import Cfg, LatentLM
+from next_latent_mux import NextLatCfg
 
 
 class PretrainLM(LatentLM):
@@ -43,6 +45,9 @@ class PretrainLM(LatentLM):
     ):
         if vocab_size < codetok.VOCAB_SIZE:
             raise ValueError(f"vocab_size {vocab_size} < codetok's {codetok.VOCAB_SIZE}")
+        # Convert nextlat dict from YAML to NextLatCfg dataclass
+        if "nextlat" in cfg and isinstance(cfg["nextlat"], dict):
+            cfg["nextlat"] = NextLatCfg(**cfg["nextlat"])
         super().__init__(
             Cfg(vocab_size=vocab_size, **cfg), warm_start=warm_start, bot_id=bot_id, eot_id=eot_id, pad_id=pad_id
         )
@@ -84,12 +89,32 @@ class MuxLM(PretrainLM):
     teacher reason" number -- ref_answer_acc can be pure copying.
     """
 
-    def __init__(self, eval_loops: list[int] | None = None, objective: str = "mux", **kwargs):
+    def __init__(self, eval_loops: list[int] | None = None, objective: str = "mux",
+                 distill_teacher: Optional[str] = None, distill_alpha: float = 0.5,
+                 distill_tau: float = 1.0, **kwargs):
         super().__init__(**kwargs)
         if objective not in ("mux", "discrete"):
             raise ValueError(f"unknown objective '{objective}' (mux | discrete)")
         self.eval_loops = [int(k) for k in (eval_loops or [])]
         self.objective = objective
+        self.distill_alpha = distill_alpha
+        self.distill_tau = distill_tau
+        self._teacher: Optional[LatentLM] = None
+        self._teacher_path = distill_teacher
+
+    def _ensure_teacher(self, device):
+        """Lazy-load teacher model from checkpoint (frozen, eval mode)."""
+        if self._teacher is not None or self._teacher_path is None:
+            return
+        import copy
+        ckpt = torch.load(self._teacher_path, map_location=device, weights_only=False)
+        # Create teacher with same config
+        self._teacher = copy.deepcopy(self)
+        self._teacher.load_state_dict(ckpt["model"] if "model" in ckpt else ckpt)
+        self._teacher.eval()
+        for p in self._teacher.parameters():
+            p.requires_grad_(False)
+        print(f"Loaded distillation teacher from {self._teacher_path}")
 
     def _trace_acc(self, ref_logits, x) -> float:
         trace = x["trace"]
@@ -120,6 +145,28 @@ class MuxLM(PretrainLM):
             x["q"], x.get("spans"), x.get("span_mask"), x["trace"], x["answer"], n_latents=K, bptt=bptt
         )
         parts["loops"] = K
+
+        # Self-distillation: KL divergence on mux_logits between student and teacher
+        if self._teacher_path is not None and self.training:
+            self._ensure_teacher(x["q"].device)
+            if self._teacher is not None:
+                # Student forward with mux_logits
+                _, _, _, student_mux_logits = self.forward_continuous(
+                    x["q"], x["answer"], n_latents=K, bptt=bptt,
+                    return_mux_logits=True, mux_tau=self.distill_tau
+                )
+                # Teacher forward (frozen, same K)
+                with torch.no_grad():
+                    _, _, _, teacher_mux_logits = self._teacher.forward_continuous(
+                        x["q"], x["answer"], n_latents=K,
+                        return_mux_logits=True, mux_tau=self.distill_tau
+                    )
+                # KL(teacher || student) on each latent slot, averaged
+                t_probs = F.softmax(teacher_mux_logits, dim=-1)
+                s_log_probs = F.log_softmax(student_mux_logits, dim=-1)
+                kl_loss = F.kl_div(s_log_probs, t_probs, reduction="batchmean")
+                loss = (1 - self.distill_alpha) * loss + self.distill_alpha * kl_loss
+                parts["distill_kl"] = kl_loss.item()
         if not self.training:
             with torch.no_grad():
                 parts["trace_acc"] = self._trace_acc(self.forward_discrete(x["q"], x["trace"], x["answer"])[0], x)

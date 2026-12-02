@@ -60,6 +60,7 @@ import torch.nn.functional as F
 
 from feedback import make_feedback  # SWAP: latent feedback designs
 from residual import Residual, make_residual  # SWAP: residual stream designs
+from next_latent_mux import NextLatCfg, make_nextlat_head  # NextLat auxiliary head
 
 
 @dataclass
@@ -126,6 +127,13 @@ class Cfg:
     # checkpointed, so every run (stage) starts its own schedule.
     gamma_warmup: int = 0
     gamma_ramp: int = 0
+    # Phase 2: anti-collapse fixes
+    mux_normalize: bool = False    # normalize latents before mux decoding
+    mux_temperature: float = 0.2   # temperature for normalized mux logits (sweep: 0.1, 0.2, 0.5)
+    step_emb_scale: float = 0.02   # init scale for learned step embeddings p_t
+    vicreg_weight: float = 0.0     # weight for next-latent vicreg regularizer (0.05-0.1)
+    # NextLat auxiliary head for loop dynamics supervision + early halting
+    nextlat: NextLatCfg = field(default_factory=NextLatCfg)
 
 
 class RelBias(nn.Module):
@@ -373,6 +381,16 @@ class LatentLM(nn.Module):
         # "unit_std"; the weight moved to feedback.proj.weight).
         self.feedback = make_feedback(cfg.feedback, cfg.d_model, **(cfg.feedback_opts or {}))
         self.train_calls = 0  # GLOBAL: drives the gamma schedule (see Cfg)
+        # Phase 2: learned step embeddings p_t to break cosine-similarity fixed-point
+        self.step_emb = nn.Parameter(torch.randn(cfg.loop_max, cfg.d_model) * cfg.step_emb_scale)
+        # Phase 2: next-latent predictor for vicreg regularizer
+        self.latent_predictor = nn.Sequential(
+            nn.Linear(cfg.d_model, cfg.d_model),
+            nn.GELU(),
+            nn.Linear(cfg.d_model, cfg.d_model),
+        )
+        # NextLat auxiliary head for loop dynamics supervision + early halting
+        self.nextlat_head = make_nextlat_head(cfg.d_model, cfg.nextlat)
 
     def prefix_length(self, q_ids: torch.Tensor) -> int:
         """The always-visible prefix: ``cfg.prefix_length`` or the question."""
@@ -433,15 +451,38 @@ class LatentLM(nn.Module):
         raise ValueError(f"unknown global_loss '{kind}' (mse | relative | cosine)")
 
     def mux_logits(self, latents: torch.Tensor) -> torch.Tensor:
-        """f(x) = softmax(W x / tau) using the tied unembedding (Eq. 3)."""
+        """f(x) = softmax(W x / tau) using the tied unembedding (Eq. 3).
+        Phase 2: optionally normalize latents before projection to prevent saturation."""
+        if self.cfg.mux_normalize:
+            # Normalize to unit norm, then scale by temperature
+            latents_norm = F.normalize(latents, p=2, dim=-1)
+            return F.log_softmax(self.lm_head(latents_norm) / self.cfg.mux_temperature, dim=-1)
         return F.log_softmax(self.lm_head(latents) / self.cfg.tau, dim=-1)
+
+    def vicreg_latent_loss(self, latents: torch.Tensor, gamma_std: float = 1.0) -> torch.Tensor:
+        """Phase 2: VICReg-style anti-collapse regularizer on latent dynamics.
+        Uses next-latent prediction + variance regularization across steps and batch.
+        Based on stopgrad_vicreg_latent_loss from NEXT_LATENT_AS_REGULARIZER.md."""
+        z_norm = F.layer_norm(latents, (latents.size(-1),))
+        # Next-latent prediction loss
+        pred = self.latent_predictor(z_norm[:, :-1, :])
+        target = z_norm[:, 1:, :].detach()
+        pred_loss = F.mse_loss(pred, target)
+        # Variance regularization across steps (prevent collapse to fixed point)
+        step_std = torch.sqrt(z_norm.var(dim=1, unbiased=False) + 1e-4)
+        step_var_loss = F.relu(gamma_std - step_std).mean()
+        # Variance regularization across batch (prevent mode collapse)
+        batch_std = torch.sqrt(z_norm.reshape(-1, latents.size(-1)).var(dim=0, unbiased=False) + 1e-4)
+        batch_var_loss = F.relu(gamma_std - batch_std).mean()
+        return pred_loss + step_var_loss + batch_var_loss
 
     def _eot(self, q_ids: torch.Tensor) -> torch.Tensor:
         return self.tok_emb(torch.full((q_ids.shape[0], 1), self.eot_id, dtype=torch.long, device=q_ids.device))
 
     # teacher forcing
     def forward_continuous(self, q_ids: torch.Tensor, answer_ids: torch.Tensor, use_cache: bool = True,
-                           n_latents: int | None = None, bptt: int | None = None, return_sources: bool = False):
+                           n_latents: int | None = None, bptt: int | None = None, return_sources: bool = False,
+                           return_mux_logits: bool = False, mux_tau: float = 1.0):
         """Run the latent loop. q_ids: [B, Lq] should END with <bot>.
         answer_ids: [B, La] discrete answer tokens.
         Returns latents [B, K, D], answer_logits [B, La, V], h_answer [B, D].
@@ -455,6 +496,11 @@ class LatentLM(nn.Module):
 
         LOCAL: ``return_sources=True`` also returns the hidden states that
         built each latent ([B, K, D], what ``to_latent`` was applied to).
+
+        DISTILL: ``return_mux_logits=True`` returns weight-tied projection of
+        latents through tok_emb.weight (mux_logits: [B, K, V] / mux_tau) for
+        teacher-student distillation. The projection is computed as:
+        ``mux_logits = F.linear(latents, tok_emb.weight) / mux_tau``
 
         use_cache=True (default) runs each latent step on the new position only,
         reusing keys/values from a ``DynamicCache``. It keeps the full history,
@@ -482,6 +528,10 @@ class LatentLM(nn.Module):
                 with torch.set_grad_enabled(grad_on and k >= first_grad):  # LOOP: truncation
                     sources.append(h[:, -1])
                     x = self.to_latent(h[:, -1])               # new latent token
+                    # Phase 2: normalize then inject step embedding to break fixed-point
+                    if self.cfg.step_emb_scale > 0:
+                        x = F.normalize(x, p=2, dim=-1) * x.norm(dim=-1, keepdim=True).mean()
+                        x = x + self.step_emb[k]
                     latents.append(x)
                     if k < K - 1:
                         h = self.trunk(x.unsqueeze(1), P, cache)   # feed back (1 new position)
@@ -489,18 +539,31 @@ class LatentLM(nn.Module):
             h = self.trunk(torch.cat([x.unsqueeze(1), tail], dim=1), P, cache)
         else:
             embeds = q_emb
-            for _ in range(K):                             # the loop: same trunk,
+            for k in range(K):                             # the loop: same trunk,
                 h = self.trunk(embeds, P)                  # recurrently applied
                 sources.append(h[:, -1])
                 x = self.to_latent(h[:, -1])               # new latent token
+                # Phase 2: normalize then inject step embedding to break fixed-point
+                if self.cfg.step_emb_scale > 0:
+                    x = F.normalize(x, p=2, dim=-1) * x.norm(dim=-1, keepdim=True).mean()
+                    x = x + self.step_emb[k]
                 latents.append(x)
                 embeds = torch.cat([embeds, x.unsqueeze(1)], dim=1)   # feed back
             h = self.trunk(torch.cat([embeds, tail], dim=1), P)
         h_ans = h[:, -answer_ids.shape[1]:]            # positions predicting answer
         answer_logits = self.lm_head(h_ans)
+        stacked_latents = torch.stack(latents, dim=1)
+        # Return based on flags (keep backward compatibility)
+        if return_sources and return_mux_logits:
+            # Weight-tied projection for distillation: latents [B, K, D] -> logits [B, K, V]
+            mux_logits = F.linear(stacked_latents, self.tok_emb.weight) / mux_tau
+            return stacked_latents, answer_logits, h_ans[:, 0], torch.stack(sources, dim=1), mux_logits
         if return_sources:
-            return torch.stack(latents, dim=1), answer_logits, h_ans[:, 0], torch.stack(sources, dim=1)
-        return torch.stack(latents, dim=1), answer_logits, h_ans[:, 0]
+            return stacked_latents, answer_logits, h_ans[:, 0], torch.stack(sources, dim=1)
+        if return_mux_logits:
+            mux_logits = F.linear(stacked_latents, self.tok_emb.weight) / mux_tau
+            return stacked_latents, answer_logits, h_ans[:, 0], mux_logits
+        return stacked_latents, answer_logits, h_ans[:, 0]
 
     def forward_discrete(self, q_ids: torch.Tensor, trace_ids: torch.Tensor,
                          answer_ids: torch.Tensor):
@@ -573,10 +636,32 @@ class LatentLM(nn.Module):
                 ref_ok = ref_logits[:, -La].argmax(-1) == answer_ids[:, 0]
                 ref_extra["ref_answer_acc"] = ref_ok.float().mean().item()
             loss = loss + gamma * l_global + self.cfg.ref_answer_weight * l_ref
+        # Phase 2: VICReg anti-collapse regularizer
+        l_vicreg = torch.tensor(0.0, device=q_ids.device)
+        if self.cfg.vicreg_weight > 0 and latents.shape[1] > 1:
+            l_vicreg = self.vicreg_latent_loss(latents)
+            loss = loss + self.cfg.vicreg_weight * l_vicreg
+        # NextLat auxiliary loss (if enabled)
+        l_nextlat = torch.tensor(0.0, device=q_ids.device)
+        nextlat_metrics = {}
+        if self.nextlat_head is not None and self.training:
+            # sources: [B, K, D] - hidden states that produced each latent
+            # latents: [B, K, D] - the latent embeddings fed back
+            # Use mean latent as the "action" signal (mux superposition)
+            mean_latent = latents.mean(dim=1)  # [B, D]
+            l_nextlat, nextlat_metrics = self.nextlat_head(
+                h_loops=sources,
+                latent_embeds=mean_latent,
+                lm_head=self.lm_head,
+                return_metrics=True,
+            )
+            loss = loss + self.cfg.nextlat.weight * l_nextlat
         with torch.no_grad():  # LOOP: first-answer-token accuracy (monitoring)
             first_ok = ans_logits[:, 0].argmax(-1) == answer_ids[:, 0]
         return loss, {"answer": l_answer.item(), "local": l_local.item(),
-                      "global": l_global.item(), "ref": l_ref.item(),
+                      "global": l_global.item(), "ref": l_ref.item(), "vicreg": l_vicreg.item(),
+                      "nextlat": l_nextlat.item() if self.nextlat_head else 0.0,
+                      **nextlat_metrics,
                       "answer_acc": first_ok.float().mean().item(), "gamma": gamma, **ref_extra, **extra}
 
     # ---- inference --------------------------------------------------------- #
@@ -602,8 +687,18 @@ class LatentLM(nn.Module):
 
                 cache = DynamicCache()
         h = self.trunk(self.tok_emb(q_ids), P, cache)
-        for _ in range(int(n_latents if n_latents is not None else self.cfg.n_latents)):
-            h = self.trunk(self.to_latent(h[:, -1]).unsqueeze(1), P, cache)
+        K = int(n_latents if n_latents is not None else self.cfg.n_latents)
+        z_r = None  # NextLat cortical state for early halting
+        for k in range(K):
+            x = self.to_latent(h[:, -1])
+            # NextLat early halting: check if latent dynamics have converged
+            if self.nextlat_head is not None and k > 0:
+                z_r, rel_vel, should_halt = self.nextlat_head.check_halt(
+                    h[:, -1], x, z_r, halt_threshold=self.cfg.nextlat.halt_threshold
+                )
+                if should_halt:
+                    break  # Early exit - reasoning has converged
+            h = self.trunk(x.unsqueeze(1), P, cache)
         h = self.trunk(self._eot(q_ids), P, cache)
         out = []
         for _ in range(max_new_tokens):
