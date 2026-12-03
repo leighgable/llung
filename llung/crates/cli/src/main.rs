@@ -218,6 +218,7 @@ fn drain(out: Output, core: &mut ClientCore) {
 async fn handle_frontend_action(
     out: Output,
     core: &mut ClientCore,
+    pending_key: &mut Option<String>,
     action: FrontendAction,
 ) -> bool {
     match action {
@@ -229,15 +230,15 @@ async fn handle_frontend_action(
             }
         }
         FrontendAction::KeyEntry { provider } => {
-            // No masked input in a line client: warn, then read one line.
+            // No masked input in a line client: the NEXT stdin line is
+            // the key. Same interception pattern as a permission prompt,
+            // so the async stdin reader stays the only reader of stdin
+            // (a blocking read here could race its buffer).
             out.line(format!(
-                "Enter the {provider} API key (it will ECHO on this terminal — \
+                "Enter the {provider} API key on the next line (it ECHOES here — \
                  prefer `llung-cli key set {provider}` piped on stdin):"
             ));
-            let mut key = String::new();
-            if std::io::stdin().read_line(&mut key).unwrap_or(0) > 0 {
-                core.store_key(provider, key.trim().to_string()).await;
-            }
+            *pending_key = Some(provider);
         }
         FrontendAction::ToggleSidebar { .. } | FrontendAction::Theme { .. } => {
             out.line("not available in the CLI (TUI only)");
@@ -368,9 +369,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let being = match db.load_being()? {
         Some(b) => b,
         None if opts.headless => {
-            return Err(
-                "no account registered — run `llung-cli` (or the TUI) once interactively first".into(),
-            )
+            // Plain eprintln + exit: a `String` turned into Box<dyn Error>
+            // would print Debug-quoted (`Error: "no account…"`).
+            eprintln!("no account registered — run `llung-cli` (or the TUI) once interactively first");
+            std::process::exit(1);
         }
         None => {
             out.line("No account yet — register one:");
@@ -437,6 +439,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .expect("fresh core has the receiver");
     let mut image_result_rx = Some(image_result_rx);
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+    /// `/key set <provider>`: the next input line is the secret.
+    let mut pending_key: Option<String> = None;
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
     let mut running = true;
 
@@ -449,6 +453,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } => {
                 match line {
                     Ok(Some(line)) => {
+                        // Masked key entry owns the next line (the TUI
+                        // intercepts keys for this instead).
+                        if let Some(provider) = pending_key.take() {
+                            core.store_key(provider, line.trim().to_string()).await;
+                            drain(out, &mut core);
+                            continue;
+                        }
                         // A pending permission prompt owns the next line,
                         // exactly like the TUI's key interception.
                         if let Some(req) = core.pending_perm.as_ref() {
@@ -476,7 +487,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         match core.handle_input(&line, &db).await {
                             Ok(Some(action)) => {
-                                if handle_frontend_action(out, &mut core, action).await {
+                                let quit = handle_frontend_action(
+                                    out,
+                                    &mut core,
+                                    &mut pending_key,
+                                    action,
+                                )
+                                .await;
+                                if quit {
                                     running = false;
                                 }
                             }
@@ -487,6 +505,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(None) => {
                         // EOF (piped input): keep hosting, stop reading.
                         out.line("stdin closed — staying connected (/quit or Ctrl+C to leave)");
+                        pending_key = None;
                         opts.headless = true;
                     }
                     Err(e) => {

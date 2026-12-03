@@ -78,6 +78,12 @@ showed them as one line of `\n` escapes).
   and prompts go to stderr. Logs → stderr (`RUST_LOG`, default `warn`).
 - stdin EOF (piped input) switches to headless behaviour instead of
   spinning: keeps hosting, stops reading.
+- `/key set <provider>` in the CLI: no masked input exists here, so the
+  NEXT stdin line is the secret (same interception pattern as a
+  permission prompt) and the prompt warns that it echoes. It must not
+  read stdin directly — a blocking `std::io::stdin` read would race the
+  async `BufReader` buffer and could swallow or hang the line.
+  `llung-cli key set <provider>` (piped) stays the recommended path.
 - Dropped the old direct `LlungApp`/`PublishMessage` code and the
   `libp2p` + `dirs` deps; added `llung-client`, `agent`, `serde_json`,
   `tracing`, `tracing-subscriber`.
@@ -125,7 +131,15 @@ showed them as one line of `\n` escapes).
    Branch navigation is TUI view state (B1 §8.2); messages are stored
    either way, so nothing is lost.
 5. **Binary name** `cli` → `llung-cli` (see above) — flagged because it
-   is user-visible; revert by deleting the `[[bin]]` stanza.
+   is user-visible; revert by deleting the `[[bin]]` stanza. Note the
+   stale `target/debug/cli` from before the rename is NOT rebuilt: use
+   `target/debug/llung-cli` (a stale binary silently runs old code).
+7. **Test hygiene:** smoke-testing `/key set kimi` writes to the REAL
+   login keyring (`store_api_key` replaces the item) and clobbered the
+   developer's stored kimi key; it was deleted afterwards
+   (`llung-cli key delete kimi` → `kimi: not set`) and must be re-added
+   by hand. Future CLI smoke tests must not touch real providers — use
+   a throwaway provider name or `LLUNG_DATA_DIR` + env overrides.
 6. Clippy `manual_strip`-style warnings inside moved code
    (`commandimpls.rs`, `input.rs::parse_attach_args`) are the original
    code's, left verbatim per the B1 no-cleanup rule.
