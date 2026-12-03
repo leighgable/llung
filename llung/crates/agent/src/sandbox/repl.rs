@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, Notify};
 
-use crate::sandbox::bwrap::Sandbox;
+use crate::sandbox::Sandbox;
 use crate::sandbox::closure;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;

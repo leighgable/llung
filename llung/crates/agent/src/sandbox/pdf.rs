@@ -20,7 +20,7 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::sandbox::bwrap::Sandbox;
+use crate::sandbox::Sandbox;
 
 const DEFAULT_MAX_CHARS: usize = 12_000;
 const MAX_MAX_CHARS: usize = 100_000;

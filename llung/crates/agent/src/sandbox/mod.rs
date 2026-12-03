@@ -1,24 +1,48 @@
 // crates/agent/src/sandbox/mod.rs
 //
-// bubblewrap-backed execution for effect tiers that need real
-// processes: `proc:bash` (this phase) and later `repl:*` / `gpu:*`.
+// Sandboxed execution for the effect tiers that need real processes:
+// `proc:bash`, `repl:*`, `gpu:*`, plus the pdf helper.
 //
-// Design (from SANDBOXES.md):
-// - `closure` enumerates the minimal Nix store closure for the runtime
-//   deps and ro-binds exactly those paths (hermetic, nothing else from
-//   the host store is visible). Non-Nix hosts (plain `cargo build`)
-//   degrade to binding /usr /bin /lib /etc read-only with a warning.
-// - `bwrap` builds the sandbox argv (`--unshare-all --die-with-parent
-//   --new-session`, minimal /dev, /dev/shm tmpfs, /proc, tmpfs /tmp)
-//   and runs it with a wall-clock timeout plus an optional memory limit
-//   (systemd scope when available, setrlimit fallback).
-// - `bash` is the `proc:bash` tool the model calls.
+// Layout (plan A1 — one policy, per-OS backends):
+//
+//   spec.rs       the POLICY: what a child may touch (ro/rw paths,
+//                 workspace, env, tmp, gpu, memory, no network) and what
+//                 it runs. Platform-neutral; this is what callers build.
+//   process.rs    shared execution: output cap, wall-clock timeout,
+//                 piped spawn, size parsing.
+//   closure.rs    runtime resolution (Nix closure / bundle / fallback).
+//   bwrap.rs      Linux: policy -> bubblewrap argv (+ systemd scope).
+//   seatbelt.rs   macOS: policy -> SBPL profile + sandbox-exec (A2).
+//   bash.rs, repl.rs, pdf.rs   the callers — they build a policy and
+//                 never name a backend.
+//
+// A new OS is a new backend module, never a new caller: `Sandbox` is
+// re-exported below, and each backend adds `run` / `spawn_piped` to it
+// under its own `cfg`.
 
-pub mod bwrap;
-pub mod closure;
 pub mod bash;
+pub mod closure;
 pub mod pdf;
+pub mod process;
 pub mod repl;
+pub mod spec;
+
+#[cfg(target_os = "linux")]
+pub mod bwrap;
+#[cfg(target_os = "macos")]
+pub mod seatbelt;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!(
+    "llung's sandbox has no backend for this OS. Add one under crates/agent/src/sandbox/ \
+     (plan A1: build the policy in spec.rs, render and execute it in a per-OS backend module, \
+     and never let a tool run unsandboxed by default)."
+);
+
+/// The policy every caller builds; the backend for the host OS supplies
+/// `run` / `spawn_piped`.
+pub use spec::Sandbox;
+pub use process::{SandboxOutput, MAX_OUTPUT_BYTES};
 
 /// Resolve the sandbox runtime ahead of the first tool call. The first
 /// resolution is the slow part of a cold sandboxed call (~2 s on a Nix
@@ -35,7 +59,7 @@ pub fn warm_up() {
     let start = std::time::Instant::now();
     // Exactly what every sandboxed call builds first: the runtime
     // closure plus the optional companions (uv, git).
-    let _ = bwrap::Sandbox::baseline("true", Vec::new());
+    let _ = Sandbox::baseline("true", Vec::new());
     repl::warm_closures();
     tracing::debug!(elapsed = ?start.elapsed(), "sandbox warm-up done");
 }

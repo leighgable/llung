@@ -38,7 +38,8 @@ interpreter's store path for the sandbox closure (same mechanism
 ro-binds the closure).
 
 Acceptance: inside a `Sandbox` with `enable_gpu()` (see
-`crates/agent/src/sandbox/bwrap.rs::enable_gpu`), run
+`crates/agent/src/sandbox/spec.rs::enable_gpu` — policy since A1; the Linux
+driver/dev-node rendering lives in `bwrap.rs`), run
 `python3 -c "import torch; print(torch.zeros(8,8) @ torch.ones(8,8))"` and a
 100-step matmul loop on the iGPU (Vulkan device). Verify
 `/run/opengl-driver` + `--dev-bind /dev/dri` are sufficient; add

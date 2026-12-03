@@ -1,326 +1,36 @@
 // crates/agent/src/sandbox/bwrap.rs
 //
-// Deterministic bubblewrap argv construction + async execution.
+// The Linux backend (plan A1): render a `spec::Sandbox` policy into
+// deterministic bubblewrap argv, and run it — optionally inside a
+// transient user systemd scope for the memory cap.
 //
 // Mount order is fixed so `argv()` output is golden-testable:
-//   flags → ro/rw binds → GPU dev-binds → /dev → /dev/shm → /proc →
-//   tmpfs list → env → chdir → `--` → program args
+//   flags → tmpfs/binds (parent-before-child) → GPU dev-binds → /dev →
+//   /dev/shm → /proc → env → chdir → `--` → program args
 //
 // GPU profile (SANDBOXES.md): /run/opengl-driver ro, /etc/OpenCL (or
 // OCL_ICD_VENDORS), GPU char devices via --dev-bind, /dev/shm tmpfs.
+// The read-only driver/sysfs binds come from the policy
+// (`spec::Sandbox::enable_gpu`); the device nodes and /dev/shm are
+// bwrap concepts rendered here.
 //
-// baseline() additionally binds OPTIONAL_RUNTIME_DEPS (uv, git)
-// best-effort: present on the host PATH -> ro-bound with their
-// closure; absent -> skipped. They must never trigger the degraded
-// Fallback profile the way a missing RUNTIME_DEPS entry would.
+// Shared execution machinery (timeout, output cap, piped spawn, size
+// parsing) lives in `process.rs`.
 
 use crate::sandbox::closure;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
+use crate::sandbox::process::{self, SandboxOutput};
+use crate::sandbox::spec::{BindKind, Sandbox};
+use std::path::Path;
+use std::time::Duration;
 
-/// Combined stdout/stderr cap for one sandboxed run.
-pub const MAX_OUTPUT_BYTES: usize = 512 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MountKind {
-    Ro,
-    Rw,
-    Dev,
-}
-
-impl MountKind {
-    fn flag(self) -> &'static str {
-        match self {
-            MountKind::Ro => "--ro-bind",
-            MountKind::Rw => "--bind",
-            MountKind::Dev => "--dev-bind",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct Mount {
-    src: PathBuf,
-    dest: PathBuf,
-    kind: MountKind,
-}
-
-/// The result of one sandboxed run (already output-capped).
-#[derive(Debug)]
-pub struct SandboxOutput {
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-    pub exit_code: Option<i32>,
-    pub timed_out: bool,
-    pub duration: Duration,
-    /// Degraded-mode warning (non-Nix host), echoed into the tool output.
-    pub degraded: Option<String>,
-}
-
-/// A bubblewrap sandbox: bind mounts, tmpfs, env, chdir, resource
-/// limits. Build with [`Sandbox::baseline`], tweak, then `run`.
-pub struct Sandbox {
-    program: String,
-    program_args: Vec<String>,
-    mounts: Vec<Mount>,
-    tmpfs: Vec<PathBuf>,
-    env: Vec<(String, String)>,
-    chdir: Option<PathBuf>,
-    create_dev: bool,
-    create_proc: bool,
-    gpu: bool,
-    /// systemd-style memory limit ("512M"); enforced via a systemd
-    /// scope when systemd is available, setrlimit otherwise.
-    memory_max: Option<String>,
-    degraded: Option<String>,
-}
+/// The spawn-error hint for this backend (see `process::spawn_and_wait`).
+const SPAWN_HINT: &str = "is bubblewrap installed? `nix develop` provides it";
 
 impl Sandbox {
-    /// Bare sandbox with nothing mounted. For argv golden tests; real
-    /// callers start from [`Sandbox::baseline`].
-    pub fn new(program: impl Into<String>, program_args: Vec<String>) -> Self {
-        Self {
-            program: program.into(),
-            program_args,
-            mounts: Vec::new(),
-            tmpfs: Vec::new(),
-            env: Vec::new(),
-            chdir: None,
-            create_dev: false,
-            create_proc: false,
-            gpu: false,
-            memory_max: None,
-            degraded: None,
-        }
-    }
-
-    /// Standard sandbox: minimal /dev (with /dev/shm tmpfs), /proc,
-    /// tmpfs /tmp, and the runtime toolchain — either the Nix store
-    /// closure (hermetic) or wide read-only host binds (degraded, with
-    /// a warning carried into the output).
-    pub fn baseline(program: impl Into<String>, program_args: Vec<String>) -> Self {
-        let mut sb = Self::new(program, program_args);
-        sb.create_dev = true;
-        sb.create_proc = true;
-        sb.tmpfs.push(PathBuf::from("/tmp"));
-        sb.env.push(("HOME".into(), "/tmp".into()));
-        sb.env.push(("TMPDIR".into(), "/tmp".into()));
-        sb.env.push(("LANG".into(), "C".into()));
-        match closure::resolve_runtime() {
-            closure::Runtime::Nix { store_paths, bin_dirs } => {
-                for path in store_paths {
-                    sb.mounts.push(Mount {
-                        src: path.clone(),
-                        dest: path,
-                        kind: MountKind::Ro,
-                    });
-                }
-                let path_env = bin_dirs
-                    .iter()
-                    .map(|d| d.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join(":");
-                sb.env.push(("PATH".into(), path_env));
-            }
-            closure::Runtime::Fallback => {
-                sb.degraded = Some(
-                    "non-Nix host: sandbox binds host /usr /bin /lib /etc read-only instead of a minimal store closure"
-                        .into(),
-                );
-                for dir in closure::fallback_host_binds() {
-                    sb.mounts.push(Mount {
-                        src: dir.clone(),
-                        dest: dir,
-                        kind: MountKind::Ro,
-                    });
-                }
-                sb.env.push(("PATH".into(), "/usr/bin:/bin".into()));
-            }
-        }
-        // Nice-to-have companions (uv, git — see closure.rs): bound
-        // when present on the host PATH, skipped silently when not;
-        // never a reason to degrade the runtime.
-        for dep in closure::OPTIONAL_RUNTIME_DEPS {
-            sb.bind_binary_optional(dep);
-        }
-        sb
-    }
-
-    pub fn bind_ro(&mut self, src: impl Into<PathBuf>, dest: impl Into<PathBuf>) -> &mut Self {
-        self.mounts.push(Mount { src: src.into(), dest: dest.into(), kind: MountKind::Ro });
-        self
-    }
-
-    /// Read-write bind (e.g. `experiments/` inside the otherwise ro
-    /// workspace mount — a later bind of a subpath shadows the earlier
-    /// ro parent, same as the tmpfs-over-bind note in `argv()`).
-    pub fn bind_rw(&mut self, src: impl Into<PathBuf>, dest: impl Into<PathBuf>) -> &mut Self {
-        self.mounts.push(Mount { src: src.into(), dest: dest.into(), kind: MountKind::Rw });
-        self
-    }
-
-    /// Mount the workspace. `writable = false` (the default for the
-    /// bash tool) makes it read-only: destructive commands fail instead
-    /// of being rolled back later.
-    pub fn workspace(&mut self, path: impl Into<PathBuf>, writable: bool) -> &mut Self {
-        let path = path.into();
-        self.mounts.push(Mount {
-            src: path.clone(),
-            dest: path.clone(),
-            kind: if writable { MountKind::Rw } else { MountKind::Ro },
-        });
-        self.env.push(("LLUNG_WORKSPACE".into(), path.to_string_lossy().into_owned()));
-        self.chdir = Some(path);
-        self
-    }
-
-    pub fn setenv(&mut self, key: impl Into<String>, value: impl Into<String>) -> &mut Self {
-        self.env.push((key.into(), value.into()));
-        self
-    }
-
-    pub fn memory_max(&mut self, limit: impl Into<String>) -> &mut Self {
-        self.memory_max = Some(limit.into());
-        self
-    }
-
-    /// Bind a binary from the host PATH by name: its full Nix store
-    /// closure is mounted read-only and its directory appended to the
-    /// sandbox PATH (the closure resolution lives in `closure.rs`).
-    pub fn bind_binary(&mut self, name: &str) -> Result<(), String> {
-        let path = closure::which(name)
-            .ok_or_else(|| format!("'{name}' not found on PATH (is it in the flake devShell?)"))?;
-        self.bind_binary_at(&path)
-    }
-
-    /// [`Self::bind_binary`] for an explicit path (a Nix store binary
-    /// named by an env override rather than found on PATH).
-    pub fn bind_binary_at(&mut self, path: &Path) -> Result<(), String> {
-        let path = path.to_path_buf();
-        for store_path in closure::store_closure(&path)? {
-            self.mounts.push(Mount {
-                src: store_path.clone(),
-                dest: store_path,
-                kind: MountKind::Ro,
-            });
-        }
-        if let Some(dir) = path.parent() {
-            self.add_path_dir(dir);
-        }
-        Ok(())
-    }
-
-    /// Best-effort variant of [`bind_binary`]: a missing binary (or a
-    /// non-store one on a degraded host) is SKIPPED silently, so these
-    /// are strictly nice-to-haves — see `closure::OPTIONAL_RUNTIME_DEPS`.
-    pub fn bind_binary_optional(&mut self, name: &str) {
-        let Some(path) = closure::which(name) else {
-            return;
-        };
-        // Symlinked profile entries (/run/current-system/sw/bin/git,
-        // ~/.nix-profile/bin/...) are not store paths themselves —
-        // canonicalize to the real target before asking for its
-        // closure. The resolved parent's bin dir goes on the PATH.
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
-        let Ok(paths) = closure::store_closure(&path) else {
-            return;
-        };
-        for p in paths {
-            self.mounts.push(Mount {
-                src: p.clone(),
-                dest: p,
-                kind: MountKind::Ro,
-            });
-        }
-        if let Some(dir) = path.parent() {
-            self.add_path_dir(dir);
-        }
-    }
-
-    /// Append a directory to the sandbox PATH env (deduped). Assumes
-    /// `baseline()` ran (PATH env entry exists).
-    pub fn add_path_dir(&mut self, dir: &Path) {
-        let dir = dir.to_string_lossy().into_owned();
-        if let Some(entry) = self.env.iter_mut().find(|(k, _)| k == "PATH") {
-            if !entry.1.split(':').any(|d| d == dir) {
-                entry.1.push(':');
-                entry.1.push_str(&dir);
-            }
-        }
-    }
-
-    /// Spawn a long-running sandboxed child with piped stdio (for the
-    /// REPL manager): stdout piped, stderr piped (callers usually
-    /// redirect it into stdout via the sh wrapper), stdin piped.
-    /// Unlike `run()` there is no timeout — the caller owns the child.
-    pub async fn spawn_piped(&self) -> Result<tokio::process::Child, String> {
-        let mut argv = self.argv();
-        if argv[0] == "bwrap" {
-            if let Some(path) = closure::which("bwrap") {
-                argv[0] = path.to_string_lossy().into_owned();
-            }
-        }
-        let mut cmd = tokio::process::Command::new(&argv[0]);
-        cmd.args(&argv[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        cmd.spawn().map_err(|e| {
-            format!(
-                "sandbox spawn failed (is bubblewrap installed? `nix develop` provides it): {e}"
-            )
-        })
-    }
-
-    /// GPU profile for Phase 4's `gpu:*` effects: OpenCL/GL driver
-    /// dirs, GPU char devices (dev-bind so ioctls work), /dev/shm.
-    pub fn enable_gpu(&mut self) -> &mut Self {
-        self.gpu = true;
-        if Path::new("/run/opengl-driver").exists() {
-            self.mounts.push(Mount {
-                src: PathBuf::from("/run/opengl-driver"),
-                dest: PathBuf::from("/run/opengl-driver"),
-                kind: MountKind::Ro,
-            });
-        }
-        if Path::new("/etc/OpenCL").exists() {
-            self.mounts.push(Mount {
-                src: PathBuf::from("/etc/OpenCL"),
-                dest: PathBuf::from("/etc/OpenCL"),
-                kind: MountKind::Ro,
-            });
-        } else {
-            // NixOS keeps ICD files under the driver dir.
-            self.env.push((
-                "OCL_ICD_VENDORS".into(),
-                "/run/opengl-driver/etc/OpenCL/vendors".into(),
-            ));
-        }
-        // ROCm/HIP userspace (ROCr + libdrm amdgpu) enumerates devices
-        // through sysfs: the kfd topology, PCI device attributes, and
-        // the /sys/class/dri symlink mapping the render node to its PCI
-        // address (amdgpu_get_auth walks it). Without these, GPU
-        // discovery silently yields zero devices. Read-only: sysfs is
-        // kernel-generated and the driver never writes it.
-        for sys in ["/sys/devices", "/sys/bus/pci", "/sys/class", "/sys/dev"] {
-            let path = PathBuf::from(sys);
-            if path.exists() {
-                self.mounts.push(Mount {
-                    src: path.clone(),
-                    dest: path,
-                    kind: MountKind::Ro,
-                });
-            }
-        }
-        self
-    }
-
     /// The full argv (`bwrap … -- program args`). Deterministic order.
-    /// NOTE: all tmpfs mounts come AFTER the binds — a bind under a
-    /// tmpfs path (e.g. a file in /tmp) is shadowed by the fresh
-    /// tmpfs. Bind such files elsewhere (e.g. /opt).
+    /// NOTE: all tmpfs mounts come AFTER the binds in the layer list —
+    /// a bind under a tmpfs path (e.g. a file in /tmp) is shadowed by
+    /// the fresh tmpfs. Bind such files elsewhere (e.g. /opt).
     pub fn argv(&self) -> Vec<String> {
         let mut v = vec![
             "bwrap".to_string(),
@@ -336,25 +46,25 @@ impl Sandbox {
         // (it used to come last and hide them), and an rw subdir bind
         // still follows its ro parent.
         enum Layer<'a> {
-            Bind(&'a Mount),
-            Tmpfs(&'a PathBuf),
+            Bind(&'a crate::sandbox::spec::Bind),
+            Tmpfs(&'a std::path::PathBuf),
         }
-        let mut layers: Vec<Layer> = self
-            .tmpfs
-            .iter()
-            .map(Layer::Tmpfs)
-            .chain(self.mounts.iter().map(Layer::Bind))
-            .collect();
+        let tmp = std::path::PathBuf::from("/tmp");
+        let mut layers: Vec<Layer> = Vec::new();
+        if self.tmp {
+            layers.push(Layer::Tmpfs(&tmp));
+        }
+        layers.extend(self.binds.iter().map(Layer::Bind));
         layers.sort_by_key(|layer| match layer {
-            Layer::Bind(m) => m.dest.components().count(),
+            Layer::Bind(b) => b.dest.components().count(),
             Layer::Tmpfs(t) => t.components().count(),
         });
         for layer in layers {
             match layer {
-                Layer::Bind(m) => {
-                    v.push(m.kind.flag().into());
-                    v.push(m.src.to_string_lossy().into_owned());
-                    v.push(m.dest.to_string_lossy().into_owned());
+                Layer::Bind(b) => {
+                    v.push(bind_flag(b.kind).into());
+                    v.push(b.src.to_string_lossy().into_owned());
+                    v.push(b.dest.to_string_lossy().into_owned());
                 }
                 Layer::Tmpfs(t) => {
                     v.push("--tmpfs".into());
@@ -452,7 +162,8 @@ impl Sandbox {
         if self.use_systemd_scope() {
             let scope_argv = self.scope_argv(&argv);
             let attempt =
-                Self::spawn_and_wait(scope_argv, None, timeout, self.degraded.clone()).await;
+                process::spawn_and_wait(scope_argv, None, timeout, self.degraded.clone(), SPAWN_HINT)
+                    .await;
             match &attempt {
                 // No scope (denied / no manager) or no systemd-run at
                 // all: the command never ran → the rlimit path.
@@ -462,14 +173,27 @@ impl Sandbox {
             }
         }
         let limit = match &self.memory_max {
-            Some(mem) => Some(parse_size(mem)?),
+            Some(mem) => Some(process::parse_size(mem)?),
             None => None,
         };
-        Self::spawn_and_wait(argv, limit, timeout, self.degraded.clone()).await
+        process::spawn_and_wait(argv, limit, timeout, self.degraded.clone(), SPAWN_HINT).await
+    }
+
+    /// Spawn a long-running sandboxed child with piped stdio (for the
+    /// REPL manager). Unlike `run()` there is no timeout — the caller
+    /// owns the child.
+    pub async fn spawn_piped(&self) -> Result<tokio::process::Child, String> {
+        let mut argv = self.argv();
+        if argv[0] == "bwrap" {
+            if let Some(path) = closure::which("bwrap") {
+                argv[0] = path.to_string_lossy().into_owned();
+            }
+        }
+        process::spawn_piped(&argv, SPAWN_HINT)
     }
 
     /// systemd-run's own failure to create the scope (authorization
-    /// denied, user manager unreachable). Matched at the START of
+    /// denied, no user manager unreachable). Matched at the START of
     /// stderr only: in that case systemd-run printed its error and the
     /// command never ran. A command that ran and merely printed
     /// "Access denied" must NOT match — the fallback would run it twice.
@@ -480,98 +204,20 @@ impl Sandbox {
             || s.starts_with("Failed to connect to")
             || s.starts_with("Failed to create bus connection")
     }
-
-    async fn spawn_and_wait(
-        argv: Vec<String>,
-        rlimit_as: Option<u64>,
-        timeout: Duration,
-        degraded: Option<String>,
-    ) -> Result<SandboxOutput, String> {
-        let mut cmd = tokio::process::Command::new(&argv[0]);
-        cmd.args(&argv[1..]);
-        if let Some(bytes) = rlimit_as {
-            // Fallback: RLIMIT_AS in the child pre-exec.
-            // SAFETY: pre_exec runs in the forked child before exec;
-            // setrlimit touches only this process's limits and is
-            // async-signal-safe.
-            unsafe {
-                cmd.pre_exec(move || {
-                    let rl = libc::rlimit { rlim_cur: bytes, rlim_max: bytes };
-                    if libc::setrlimit(libc::RLIMIT_AS, &rl) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let start = Instant::now();
-        let mut child = cmd.spawn().map_err(|e| {
-            format!(
-                "sandbox spawn failed (is bubblewrap installed? `nix develop` provides it): {e}"
-            )
-        })?;
-        let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
-        let mut stderr_pipe = child.stderr.take().expect("stderr is piped");
-
-        // Read both pipes concurrently (a child blocked on a full pipe
-        // while we drain the other would deadlock), capped at
-        // MAX_OUTPUT_BYTES + 1 so we can note truncation.
-        let result = tokio::time::timeout(timeout, async {
-            let (mut so, mut se) = (Vec::new(), Vec::new());
-            let read = tokio::join!(
-                async {
-                    stdout_pipe
-                        .take(MAX_OUTPUT_BYTES as u64 + 1)
-                        .read_to_end(&mut so)
-                        .await
-                        .ok();
-                    so
-                },
-                async {
-                    stderr_pipe
-                        .take(MAX_OUTPUT_BYTES as u64 + 1)
-                        .read_to_end(&mut se)
-                        .await
-                        .ok();
-                    se
-                },
-            );
-            let status = child.wait().await;
-            (read.0, read.1, status)
-        })
-        .await;
-
-        match result {
-            Ok((stdout, stderr, status)) => Ok(SandboxOutput {
-                stdout,
-                stderr,
-                exit_code: status.ok().and_then(|s| s.code()),
-                timed_out: false,
-                duration: start.elapsed(),
-                degraded,
-            }),
-            Err(_) => {
-                let _ = child.kill().await;
-                Ok(SandboxOutput {
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                    exit_code: None,
-                    timed_out: true,
-                    duration: start.elapsed(),
-                    degraded,
-                })
-            }
-        }
-    }
 }
 
 /// True when a systemd-scope attempt was denied by polkit, meaning the
 /// caller should fall back to the rlimit path.
 fn scope_denied(out: &SandboxOutput) -> bool {
     Sandbox::scope_denied(&out.stderr)
+}
+
+/// The bwrap flag for one bind kind.
+fn bind_flag(kind: BindKind) -> &'static str {
+    match kind {
+        BindKind::Ro => "--ro-bind",
+        BindKind::Rw => "--bind",
+    }
 }
 
 /// GPU character devices present on this host (dri render nodes, kfd,
@@ -607,27 +253,10 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     }
 }
 
-/// Parse a systemd-style size ("512M", "1G", "256K") into bytes.
-pub fn parse_size(s: &str) -> Result<u64, String> {
-    let (num, suffix) = s
-        .find(|c: char| !c.is_ascii_digit())
-        .map(|i| s.split_at(i))
-        .unwrap_or((s, ""));
-    let value: u64 = num.parse().map_err(|_| format!("bad size '{s}'"))?;
-    let mult = match suffix.to_ascii_uppercase().as_str() {
-        "" | "B" => 1,
-        "K" => 1 << 10,
-        "M" => 1 << 20,
-        "G" => 1 << 30,
-        other => return Err(format!("bad size suffix '{other}' in '{s}'")),
-    };
-    Ok(value * mult)
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::spec::{Bind, BindKind};
 
     #[test]
     fn scope_uses_user_manager_and_never_prompts() {
@@ -653,7 +282,7 @@ mod tests {
               operation requires interactive authentication.\n"
         ));
         assert!(Sandbox::scope_denied(
-            b"Failed to connect to user scope bus via local transport: No such file or directory\n"
+            b"Failed to connect to user scope bus via D-Bus transport: No such file or directory\n"
         ));
         // ...but a command that RAN and printed an error must not, or
         // the fallback would run it a second time.
@@ -663,21 +292,23 @@ mod tests {
         ));
     }
 
+    /// THE acceptance test of the A1 split: the policy/backend split
+    /// must not move one byte of the rendered argv.
     #[test]
     fn argv_is_deterministic_and_golden() {
         let mut sb = Sandbox::new("sh", vec!["-c".into(), "echo hi".into()]);
         sb.create_dev = true;
         sb.create_proc = true;
-        sb.tmpfs.push("/tmp".into());
-        sb.mounts.push(Mount {
+        sb.tmp = true;
+        sb.binds.push(Bind {
             src: "/nix/store/abc-sh".into(),
             dest: "/nix/store/abc-sh".into(),
-            kind: MountKind::Ro,
+            kind: BindKind::Ro,
         });
-        sb.mounts.push(Mount {
+        sb.binds.push(Bind {
             src: "/ws".into(),
             dest: "/ws".into(),
-            kind: MountKind::Ro,
+            kind: BindKind::Ro,
         });
         sb.env.push(("PATH".into(), "/nix/store/abc-sh/bin".into()));
         sb.chdir = Some("/ws".into());
@@ -707,13 +338,33 @@ mod tests {
         // A workspace or LLUNG_RO_BINDS dir under /tmp must be mounted
         // AFTER the /tmp tmpfs, and an rw subdir after its ro parent.
         let mut sb = Sandbox::new("sh", vec![]);
-        sb.tmpfs.push("/tmp".into());
+        sb.tmp = true;
         sb.workspace("/tmp/ws", false);
         sb.bind_rw("/tmp/ws/experiments", "/tmp/ws/experiments");
         let argv = sb.argv();
         let at = |needle: &str| argv.iter().position(|a| a == needle).unwrap();
         assert!(at("/tmp") < at("/tmp/ws"), "{argv:?}");
         assert!(at("/tmp/ws") < at("/tmp/ws/experiments"), "{argv:?}");
+    }
+
+    /// The policy order is load-bearing: a later bind shadows an
+    /// earlier one at the SAME path, so an rw runs dir declared after a
+    /// read-only workspace must stay writable (bash.rs and repl.rs both
+    /// rely on it).
+    #[test]
+    fn rw_bind_after_ro_workspace_of_the_same_path_stays_writable() {
+        let mut sb = Sandbox::new("sh", vec![]);
+        sb.workspace("/ws", false);
+        sb.bind_rw("/ws", "/ws");
+        let argv = sb.argv();
+        // Exact matches only: "--ro-bind" != "--bind".
+        let ro = argv.iter().position(|a| a == "--ro-bind").expect("ro bind");
+        let rw = argv.iter().rposition(|a| a == "--bind").expect("rw bind");
+        assert!(
+            ro < rw,
+            "the rw bind must come LAST so it shadows the ro workspace: {argv:?}"
+        );
+        assert_eq!(&argv[rw + 1..rw + 3], ["/ws", "/ws"]);
     }
 
     #[test]
@@ -762,7 +413,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn run_resolves_bwrap_to_absolute_path() {
         // Golden argv keeps the bare "bwrap" name; run() resolves it so
         // systemd-run (no caller PATH) can exec it. Assert the resolver
@@ -771,16 +421,6 @@ mod tests {
             assert!(path.is_absolute());
             assert!(path.starts_with("/"));
         }
-    }
-
-    #[test]
-    fn parse_size_units() {
-        assert_eq!(parse_size("512").unwrap(), 512);
-        assert_eq!(parse_size("512M").unwrap(), 512 << 20);
-        assert_eq!(parse_size("1G").unwrap(), 1 << 30);
-        assert_eq!(parse_size("256K").unwrap(), 256 << 10);
-        assert!(parse_size("12Z").is_err());
-        assert!(parse_size("M").is_err());
     }
 
     #[test]
@@ -833,14 +473,14 @@ mod tests {
     }
 
     /// `bind_binary_optional` is strictly best-effort: a missing name
-    /// adds no mounts and reports no error (unlike `bind_binary`).
+    /// adds no binds and reports no error (unlike `bind_binary`).
     #[test]
     fn bind_binary_optional_is_silent_about_missing_names() {
         let mut sb = Sandbox::new("sh", vec![]);
         sb.env.push(("PATH".into(), "/nonexistent".into()));
-        let before = sb.mounts.len();
+        let before = sb.binds.len();
         sb.bind_binary_optional("definitely-not-a-real-binary-xyz");
-        assert_eq!(sb.mounts.len(), before, "nothing bound, nothing broken");
+        assert_eq!(sb.binds.len(), before, "nothing bound, nothing broken");
     }
 
     /// Optional companions (uv, git) actually run inside the sandbox —

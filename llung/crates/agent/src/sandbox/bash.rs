@@ -9,7 +9,7 @@ use serde::Deserialize;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
-use crate::sandbox::bwrap::{MAX_OUTPUT_BYTES, Sandbox};
+use crate::sandbox::{MAX_OUTPUT_BYTES, Sandbox};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const MAX_TIMEOUT_SECS: u64 = 300;
