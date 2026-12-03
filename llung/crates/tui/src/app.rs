@@ -4,10 +4,9 @@ use crate::registration_panel::RegistrationPanel;
 use crate::{chat_panel::ChatPanel, taffy_ui::TaffyUi};
 use llung_client::{ClientCore, ClientEvent, ViewDisposition};
 use llung_client::commands::{
-    SPAWN_USAGE, format_tool_listing, help_text, parse_grant_command,
+    format_tool_listing, help_text, parse_grant_command,
     parse_key_command, parse_places_command, GrantCommand, KeyCommand,
 };
-use llung_client::spawn::stored_spawn;
 use core::option::Option::None;
 use crossterm::{
     ExecutableCommand,
@@ -1677,25 +1676,9 @@ impl App {
                 match sub {
                     "spawn" => {
                         let name = parts.next().unwrap_or("").to_string();
-                        if name.is_empty() {
-                            self.system(SPAWN_USAGE);
-                            return Ok(());
-                        }
-                        let mut terms: Vec<String> = parts.map(String::from).collect();
-                        let stored = stored_spawn(db, &name);
-                        // Bare `/agent spawn <name>` for an agent spawned
-                        // before: same backend/model/thinking as last time.
-                        if terms.is_empty() {
-                            if let Some(spec) = &stored {
-                                terms = spec.terms.clone();
-                            }
-                        }
-                        let mut topics = vec![self.core.current_topic.clone()];
-                        for t in stored.map(|s| s.topics).unwrap_or_default() {
-                            if !topics.contains(&t) {
-                                topics.push(t);
-                            }
-                        }
+                        let terms: Vec<String> = parts.map(String::from).collect();
+                        // Stored-spec merge (bare respawn, topics) and the
+                        // empty-name usage notice live in the core (B1 slice 4).
                         self.core.spawn_from_command(db, name, terms).await?;
                     }
                     _ => {
