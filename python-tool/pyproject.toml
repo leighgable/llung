@@ -6,6 +6,8 @@ requires-python = ">=3.14"
 dependencies = [
     "numpy",
     "matplotlib",
+    "scikit-learn",
+    "scipy",
     "plotly",
     "pandas"
 ]
