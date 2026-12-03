@@ -52,6 +52,11 @@ impl LlungBehaviour {
             }) => Some(NetworkEvent::MessageReceived {
                 topic: message.topic.to_string(),
                 sender: propagation_source,
+                // The signing author (ValidationMode::Strict rejects
+                // unsigned messages, so this is Some in practice).
+                // Plan C1: agent-turn authorization keys off this, never
+                // off `sender` or the payload's self-reported fields.
+                author: message.source,
                 data: message.data,
             }),
 

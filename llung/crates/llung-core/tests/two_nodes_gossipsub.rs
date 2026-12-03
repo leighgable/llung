@@ -109,10 +109,16 @@ async fn two_local_nodes_exchange_topic_messages() {
                 _ = &mut wait => break,
                 maybe = rx_b.recv() => {
                     match maybe {
-                        Some(NetworkEvent::MessageReceived { data, sender, .. }) => {
+                        Some(NetworkEvent::MessageReceived { data, sender, author, .. }) => {
                             let text = String::from_utf8_lossy(&data).into_owned();
                             if text.contains("attempt") {
                                 assert_eq!(sender, peer_a);
+                                // Plan C1's trust anchor: the gossipsub
+                                // SIGNING author must be the publisher
+                                // (ValidationMode::Strict), and it is a
+                                // separate field from the propagation
+                                // source, which a relay may replace.
+                                assert_eq!(author, Some(peer_a));
                                 received = true;
                                 break;
                             }
@@ -146,9 +152,10 @@ async fn two_local_nodes_exchange_topic_messages() {
             tokio::select! {
                 _ = &mut wait => break,
                 maybe = rx_a.recv() => match maybe {
-                    Some(NetworkEvent::MessageReceived { data, sender, .. }) => {
+                    Some(NetworkEvent::MessageReceived { data, sender, author, .. }) => {
                         if data == b"reply from bob" {
                             assert_eq!(sender, peer_b);
+                            assert_eq!(author, Some(peer_b));
                             got_reply = true;
                             break;
                         }

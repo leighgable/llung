@@ -158,6 +158,9 @@ impl ClientCore {
             model: model.clone().unwrap_or_else(|| backend_kind.default_model()),
             backend: backend_kind,
             thinking,
+            // Plan C1: who may drive this agent. Persisted per agent; the
+            // first spawn seeds the owner (see `authorized_for`).
+            authorized: authorized_for(db, &agent_id.being.being_id)?,
             ..Default::default()
         };
         // Multimodal input: resolve attachment cids
@@ -510,4 +513,164 @@ impl ClientCore {
         self.spawn_agent(db, name, terms, topics).await?;
         Ok(())
     }
+
+    /// `/agent allow <agent> [<being-id>|me]` — with a being: let it
+    /// drive the agent; without: list the current allowlist (plan C1).
+    pub async fn agent_allow(&mut self, args: &str) {
+        let mut parts = args.split_whitespace();
+        let Some(agent) = parts.next() else {
+            self.notice(AGENT_ALLOW_USAGE);
+            return;
+        };
+        let being_arg = parts.next();
+        if parts.next().is_some() {
+            self.notice(AGENT_ALLOW_USAGE);
+            return;
+        }
+        let Some(tx) = self.agent_command_tx(agent) else {
+            return;
+        };
+        let name = agent.trim_start_matches('@');
+        let Some(being_arg) = being_arg else {
+            // No being given: list the allowlist (round trip into the
+            // agent loop, same pattern as `/grant list`).
+            let (respond, rx) = tokio::sync::oneshot::channel();
+            if tx.send(agent::AgentCommand::ListAuthorized { respond }).await.is_err() {
+                self.notice(format!("{name}: agent loop unreachable"));
+                return;
+            }
+            match tokio::time::timeout(std::time::Duration::from_secs(2), rx).await {
+                Ok(Ok(list)) if list.is_empty() => self.notice(format!(
+                    "{name}: nobody may drive it (the allowlist is empty — it answers no @mention)"
+                )),
+                Ok(Ok(list)) => self.notice(format!("{name}: may be driven by {}", list.join(", "))),
+                Ok(Err(_)) => self.notice(format!("{name}: allowlist dropped")),
+                Err(_) => self.notice(format!("{name}: allowlist timed out")),
+            }
+            return;
+        };
+        let being = match self.resolve_being_arg(being_arg) {
+            Ok(b) => b,
+            Err(e) => {
+                self.notice(e);
+                return;
+            }
+        };
+        if tx
+            .send(agent::AgentCommand::Authorize {
+                being_id: being.clone(),
+            })
+            .await
+            .is_err()
+        {
+            self.notice(format!("{name}: agent loop unreachable"));
+            return;
+        }
+        self.notice(format!("{name}: `{being}` may now drive it"));
+    }
+
+    /// `/agent deny <agent> <being-id>|me` — remove a being from the
+    /// allowlist. The revocation is persisted as a tombstone, so a
+    /// respawn does not re-seed it.
+    pub async fn agent_deny(&mut self, args: &str) {
+        let mut parts = args.split_whitespace();
+        let (Some(agent), Some(being_arg)) = (parts.next(), parts.next()) else {
+            self.notice(AGENT_DENY_USAGE);
+            return;
+        };
+        if parts.next().is_some() {
+            self.notice(AGENT_DENY_USAGE);
+            return;
+        }
+        let Some(tx) = self.agent_command_tx(agent) else {
+            return;
+        };
+        let name = agent.trim_start_matches('@');
+        let being = match self.resolve_being_arg(being_arg) {
+            Ok(b) => b,
+            Err(e) => {
+                self.notice(e);
+                return;
+            }
+        };
+        if tx
+            .send(agent::AgentCommand::Deauthorize {
+                being_id: being.clone(),
+            })
+            .await
+            .is_err()
+        {
+            self.notice(format!("{name}: agent loop unreachable"));
+            return;
+        }
+        self.notice(format!(
+            "{name}: `{being}` may no longer drive it (an empty allowlist means it answers nobody)"
+        ));
+    }
+
+    /// `<being>` for `/agent allow|deny`: `me`/`owner` means this
+    /// account's being, anything else must be a base58 being id.
+    /// Display NAMES are deliberately not accepted: a name reaches us via
+    /// presence or a message payload, both self-reported (plan C1 rule:
+    /// never authorize from self-reported data). Remote ids come from
+    /// device pairing (C2).
+    fn resolve_being_arg(&self, arg: &str) -> Result<String, String> {
+        let arg = arg.trim().trim_start_matches('@');
+        if arg.eq_ignore_ascii_case("me") || arg.eq_ignore_ascii_case("owner") {
+            return if self.self_being_id.is_empty() {
+                Err("no account is registered on this device".to_string())
+            } else {
+                Ok(self.self_being_id.clone())
+            };
+        }
+        arg.parse::<libp2p::PeerId>()
+            .map(|p| p.to_base58())
+            .map_err(|_| {
+                format!(
+                    "'{arg}' is not a being id — give a base58 id, or `me` for this account. \
+                     Display names are not accepted (they are self-reported)."
+                )
+            })
+    }
+
+    /// A running local agent's command channel, or a notice and `None`.
+    fn agent_command_tx(&mut self, agent: &str) -> Option<mpsc::Sender<agent::AgentCommand>> {
+        let name = agent.trim_start_matches('@');
+        match self.agent_grant_txs.get(name) {
+            Some(tx) => Some(tx.clone()),
+            None => {
+                self.notice(format!("no local agent named '{name}'"));
+                None
+            }
+        }
+    }
+}
+
+/// `/agent allow|deny` usage lines (plan C1).
+const AGENT_ALLOW_USAGE: &str =
+    "Usage: /agent allow <agent> [<being-id>|me] — without a being, lists who may drive it";
+const AGENT_DENY_USAGE: &str = "Usage: /agent deny <agent> <being-id>|me";
+
+/// Plan C1: the beings allowed to drive an agent.
+///
+/// Persisted per agent in the account DB. The FIRST spawn seeds the
+/// account's human being (the owner) and records it, so later
+/// `/agent deny` decisions survive a respawn (the tombstone row is what
+/// `authorized_is_configured` sees). An empty list means the agent
+/// answers nobody — fail closed, never fail open.
+fn authorized_for(
+    db: &Database,
+    agent_being_id: &str,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    if db.authorized_is_configured(agent_being_id)? {
+        return Ok(db.authorized_load(agent_being_id)?);
+    }
+    // The owner: the account's human being (locally spawned agents are
+    // rows in `beings` too, so this filters on kind). No owner → no
+    // allowlist → the agent answers nobody until `/agent allow`.
+    let Some(owner) = db.owner_being_id()? else {
+        return Ok(Vec::new());
+    };
+    db.authorized_set(agent_being_id, &owner, true)?;
+    Ok(vec![owner])
 }

@@ -103,6 +103,11 @@ impl ClientCore {
         match ev {
             NetworkEvent::MessageReceived {
                 sender,
+                // The signing author. The chat reducers key peers by the
+                // propagation source (presence, mesh dialing, DMs), so it
+                // is not used here; agent-turn authorization (plan C1)
+                // happens in the orchestrator, which reads `author`.
+                author: _,
                 data,
                 topic,
             } => {

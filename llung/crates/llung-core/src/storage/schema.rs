@@ -157,6 +157,20 @@ pub const CREATE_AGENT_SPAWNS_TABLE: &str = "
     );
 ";
 
+// Which beings may drive an agent (plan C1: sender authorization).
+// A revoked row is KEPT with allowed = 0 rather than deleted: its
+// presence is what distinguishes "never configured" (the spawner seeds
+// the owner) from "explicitly emptied" (the agent answers nobody).
+pub const CREATE_AGENT_AUTHORIZED_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS agent_authorized (
+        agent_id TEXT NOT NULL,
+        being_id TEXT NOT NULL,
+        allowed INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (agent_id, being_id)
+    );
+";
+
 pub const CREATE_MESSAGE_ATTACHMENTS_TABLE: &str = "
     CREATE TABLE IF NOT EXISTS message_attachments (
         message_id TEXT NOT NULL,
@@ -201,6 +215,7 @@ pub fn run_migrations(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch(CREATE_AGENT_WATCHES_TABLE)?;
     conn.execute_batch(CREATE_AGENT_INBOX_TABLE)?;
     conn.execute_batch(CREATE_AGENT_SPAWNS_TABLE)?;
+    conn.execute_batch(CREATE_AGENT_AUTHORIZED_TABLE)?;
 
     // Older databases have a `beings` table without the `kind` column.
     let mut stmt = conn.prepare("PRAGMA table_info(beings)")?;

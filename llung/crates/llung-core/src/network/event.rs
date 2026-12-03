@@ -22,7 +22,18 @@ pub struct ImageQuery {
 pub enum NetworkEvent {
     MessageReceived {
         topic: String,
+        /// The PROPAGATION source: the peer that handed us this message
+        /// (a relay, a mesh neighbour — not necessarily who wrote it).
+        /// Presence handling, mesh dialing and DM keying need it.
         sender: PeerId,
+        /// The gossipsub signing identity (`message.source`, present
+        /// because the swarm runs `ValidationMode::Strict`). This — and
+        /// only this — identifies the author: `sender` can be any peer
+        /// that relayed the message, and a payload's own `sender_id` /
+        /// `sender_name` fields are self-reported. Authorization
+        /// decisions (plan C1) must use `author`; `None` means the
+        /// message carries no verifiable signature.
+        author: Option<PeerId>,
         data: Vec<u8>,
     },
     DirectMessageReceived {

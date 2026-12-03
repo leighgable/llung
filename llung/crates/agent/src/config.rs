@@ -189,6 +189,18 @@ pub struct AgentConfig {
     /// Reasoning effort for thinking-model backends; None sends no
     /// thinking parameter (plain model behavior).
     pub thinking: Option<ThinkingLevel>,
+    /// Being ids allowed to drive this agent (plan C1). An @mention from
+    /// anybody else is stored as chat but never triggers or steers a
+    /// turn. Verified senders only: the gossipsub signing author mapped
+    /// to a being through the local `machines` table (device
+    /// certificates, C2, extend this to the owner's remote devices) —
+    /// never a message's self-reported `sender_id`/`sender_name`.
+    ///
+    /// EMPTY MEANS NOBODY: the list is seeded with the account's human
+    /// being at spawn (`llung-client`), and `/agent deny` can empty it
+    /// again. Failing closed is the point — an agent with sandboxed bash
+    /// and a GPU must not answer whoever learns the topic name.
+    pub authorized: Vec<String>,
 }
 
 impl Default for AgentConfig {
@@ -202,6 +214,10 @@ impl Default for AgentConfig {
             backend: BackendKind::LlamaCpp,
             max_history: 20,
             thinking: None,
+            // Fail closed until the spawner seeds the owner (see the
+            // field doc): a default of "everyone" is exactly the hole
+            // plan C1 closes.
+            authorized: Vec::new(),
         }
     }
 }

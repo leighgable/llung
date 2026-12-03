@@ -114,15 +114,19 @@ impl ClientCore {
             "/agent" => {
                 let mut parts = args.split_whitespace();
                 let sub = parts.next().unwrap_or("");
+                let rest: Vec<String> = parts.map(String::from).collect();
                 match sub {
                     "spawn" => {
-                        let name = parts.next().unwrap_or("").to_string();
-                        let terms: Vec<String> = parts.map(String::from).collect();
+                        let name = rest.first().cloned().unwrap_or_default();
+                        let terms: Vec<String> = rest.into_iter().skip(1).collect();
                         self.spawn_from_command(db, name, terms).await?;
                     }
+                    // Plan C1: who may drive an agent.
+                    "allow" => self.agent_allow(&rest.join(" ")).await,
+                    "deny" => self.agent_deny(&rest.join(" ")).await,
                     _ => {
                         self.notice(
-                            "Unknown /agent subcommand. Try: /agent spawn <name> [backend=llamacpp|lemonade]",
+                            "Unknown /agent subcommand. Try: /agent spawn <name> [backend=llamacpp|lemonade] · /agent allow <agent> [<being-id>|me] · /agent deny <agent> <being-id>|me",
                         );
                     }
                 }

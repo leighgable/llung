@@ -244,6 +244,7 @@ pub fn help_text() -> Vec<String> {
         "  /branch tip — return to the newest branch".into(),
         "  /tools [name] — list tools, or show one tool's description and arguments".into(),
         "  /agent spawn <name> again (no options) — resume an earlier agent: same identity, backend, topics, watches and unanswered messages".into(),
+        "  /agent allow <agent> [<being-id>|me] — who may drive an agent (no being: list them); /agent deny <agent> <being-id>|me".into(),
         "  /status — what each local agent is doing (phase, turn time, queue, watches)".into(),
         "  /stop [agent] — abort an agent's running turn (default: all); queued messages and watches stay".into(),
         "  /grant list — standing tool grants per local agent".into(),

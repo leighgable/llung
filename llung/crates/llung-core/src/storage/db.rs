@@ -206,6 +206,20 @@ impl Database {
         rows.next().transpose().map_err(|e| e.into())
     }
 
+    /// The account's own (human) being id — the owner. Plan C1 seeds an
+    /// agent's allowlist with it. Filters on `kind = 'human'` rather than
+    /// taking `load_being`'s first row, because every locally spawned
+    /// agent is also a row in `beings`.
+    pub fn owner_being_id(&self) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT being_id FROM beings WHERE kind = 'human' ORDER BY rowid LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+    }
+
     pub fn load_being(&self) -> Result<Option<Being>, Box<dyn Error>> {
         let result = self.conn.query_row(
             "SELECT being_id, human_name, kind, status, avatar_cid FROM beings LIMIT 1",
@@ -862,6 +876,53 @@ impl Database {
     pub fn agent_spawn_delete(&self, name: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM agent_spawns WHERE name = ?1", [name])?;
+        Ok(())
+    }
+
+    // ── agent authorization (plan C1: who may drive an agent) ──
+    //
+    // The machine → being mapping these ids are checked against is
+    // `get_being_by_peer_id` (this account's own devices and the agents
+    // this host spawned). Remote devices of the same account need device
+    // certificates (C2).
+
+    /// The beings allowed to drive `agent_id` (revoked rows excluded).
+    pub fn authorized_load(&self, agent_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT being_id FROM agent_authorized WHERE agent_id = ?1 AND allowed = 1 \
+             ORDER BY being_id",
+        )?;
+        let rows = stmt.query_map(params![agent_id], |row| row.get::<_, String>(0))?;
+        rows.collect()
+    }
+
+    /// True when an allow/deny decision was ever recorded for this
+    /// agent. False means "never configured": the spawner seeds the
+    /// owner. True with an empty [`Self::authorized_load`] means the
+    /// operator deliberately revoked everybody.
+    pub fn authorized_is_configured(&self, agent_id: &str) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM agent_authorized WHERE agent_id = ?1",
+            params![agent_id],
+            |row| row.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Allow (`allowed = true`) or revoke (`false`) one being. A
+    /// revocation stays as a tombstone row (see the schema note).
+    pub fn authorized_set(&self, agent_id: &str, being_id: &str, allowed: bool) -> Result<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.conn.execute(
+            "INSERT INTO agent_authorized (agent_id, being_id, allowed, updated_at) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(agent_id, being_id) DO UPDATE SET \
+               allowed = excluded.allowed, updated_at = excluded.updated_at",
+            params![agent_id, being_id, allowed as i64, now],
+        )?;
         Ok(())
     }
 
