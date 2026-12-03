@@ -1054,10 +1054,13 @@ dependencies = [
 name = "cli"
 version = "0.1.0"
 dependencies = [
- "dirs 5.0.1",
- "libp2p",
+ "agent",
+ "llung-client",
  "llung-core",
+ "serde_json",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

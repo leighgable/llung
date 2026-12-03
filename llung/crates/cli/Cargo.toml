@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+llung-client = { path = "../llung-client" }
 llung-core = { path = "../llung-core" }
-libp2p = { version = "0.56.0", features = ["macros", "tokio", "gossipsub", "mdns", "noise", "tcp", "yamux", "quic", "kad", "relay", "dcutr", "identify", "dns"] }
+agent = { path = "../agent" }
 tokio = { version = "1.53.1", features = ["full"] }
-dirs.workspace = true
+serde_json.workspace = true
+tracing = "0.1.44"
+tracing-subscriber = { workspace = true }

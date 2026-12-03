@@ -3,10 +3,7 @@ use crate::prefix_text::PrefixText;
 use crate::registration_panel::RegistrationPanel;
 use crate::{chat_panel::ChatPanel, taffy_ui::TaffyUi};
 use llung_client::{ClientCore, ClientEvent, ViewDisposition};
-use llung_client::commands::{
-    format_tool_listing, help_text, parse_grant_command,
-    parse_key_command, parse_places_command, GrantCommand, KeyCommand,
-};
+use llung_client::input::{FrontendAction, Sidebar};
 use core::option::Option::None;
 use crossterm::{
     ExecutableCommand,
@@ -1616,275 +1613,88 @@ impl App {
         }
     }
 
+    /// Dispatch one slash command. All the logic lives in the core
+    /// dispatcher (`llung_client::input::handle_command`); this arm only
+    /// performs the frontend-only actions it hands back (B2).
     async fn handle_command(
         &mut self,
         cmd: &str,
         db: &Database,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (name, args) = match cmd.find(' ') {
-            Some(i) => (&cmd[..i], cmd[i + 1..].trim()),
-            None => (cmd, ""),
-        };
-
-        match name {
-            "/quit" | "/q" => quit_cleanly(),
-            "/peers" => self.toggle_sidebar(SidebarMode::Peers),
-            "/chats" => self.toggle_sidebar(SidebarMode::Chats),
-            "/media" => self.toggle_sidebar(SidebarMode::Media),
-            "/theme" => self.handle_theme_command(args),
-            "/invite" => {
-                if let Err(e) = self.core.handle_invite_command(args, db).await {
-                    self.drain_client_events(db);
-                    self.chat_panel
-                        .push("system".to_string(), "system".to_string(), e, None, None);
-                } else {
-                    self.drain_client_events(db);
-                }
-            }
-            "/join" => {
-                let topic_id = args
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .trim_start_matches('#');
-                if topic_id.is_empty() {
-                    self.chat_panel.push(
-                        "system".to_string(),
-                        "system".to_string(),
-                        "usage: /join #<topic>".to_string(),
-                        None,
-                        None,
-                    );
-                } else {
-                    self.core.join_topic(topic_id);
-                    self.render_topic_view(db);
-                    self.chat_panel.push(
-                        "system".to_string(),
-                        "system".to_string(),
-                        format!("Switched to #{topic_id}"),
-                        None,
-                        None,
-                    );
-                }
-            }
-
-            "/branch" => self.handle_branch_command(args, db),
-
-            "/agent" => {
-                let mut parts = args.split_whitespace();
-                let sub = parts.next().unwrap_or("");
-                match sub {
-                    "spawn" => {
-                        let name = parts.next().unwrap_or("").to_string();
-                        let terms: Vec<String> = parts.map(String::from).collect();
-                        // Stored-spec merge (bare respawn, topics) and the
-                        // empty-name usage notice live in the core (B1 slice 4).
-                        self.core.spawn_from_command(db, name, terms).await?;
-                    }
-                    _ => {
-                        self.chat_panel.push(
-                            "system".into(), "system".into(),
-                            "Unknown /agent subcommand. Try: /agent spawn <name> [backend=llamacpp|lemonade]".into(),
-                            None, None,
-                        );
-                    }
-                }
-            }
-
-            "/attach" => {
-                let rest = args;
-                let (path_str, caption) = if rest.starts_with('"') {
-                    if let Some(end_quote) = rest[1..].find('"') {
-                        let path = &rest[1..=end_quote];
-                        let cap = rest[end_quote + 2..].trim();
-                        (
-                            path,
-                            if cap.is_empty() {
-                                None
-                            } else {
-                                Some(cap.to_string())
-                            },
-                        )
-                    } else {
-                        self.chat_panel.push(
-                            "system".into(),
-                            String::new(),
-                            "Usage: /attach <path> [caption]".into(),
-                            None,
-                            None,
-                        );
-                        return Ok(());
-                    }
-                } else {
-                    let mut parts = rest.splitn(2, ' ');
-                    let path = parts.next().unwrap_or("");
-                    let cap = parts.next().map(|s| s.to_string());
-                    (path, cap)
+        match self.core.handle_command(cmd, db).await? {
+            None => {}
+            Some(FrontendAction::Quit) => quit_cleanly(),
+            Some(FrontendAction::ToggleSidebar { mode }) => {
+                let mode = match mode {
+                    Sidebar::Peers => SidebarMode::Peers,
+                    Sidebar::Chats => SidebarMode::Chats,
+                    Sidebar::Media => SidebarMode::Media,
                 };
-
-                if path_str.is_empty() {
-                    self.chat_panel.push(
-                        "system".into(),
-                        String::new(),
-                        "Usage: /attach <path> [caption]".into(),
-                        None,
-                        None,
-                    );
-                    return Ok(());
-                }
-
-                let expanded = shellexpand::tilde(path_str);
-                let path = std::path::Path::new(expanded.as_ref());
-
-                if !path.exists() {
-                    self.chat_panel.push(
-                        "system".into(),
-                        String::new(),
-                        format!("File not found: {}", path.display()),
-                        None,
-                        None,
-                    );
-                    return Ok(());
-                }
-
-                if let Err(e) = self.core.send_attachment(path, caption, db).await {
-                    self.chat_panel.push(
-                        "system".into(),
-                        String::new(),
-                        format!("Failed to attach: {e}"),
-                        None,
-                        None,
-                    );
-                }
-                self.drain_client_events(db);
+                self.toggle_sidebar(mode);
             }
-            "/plot" => {
-                // /plot <path> [kind=scatter] [x=col] [y=col] [z=col] [bins=N]
-                // Run plot_device on a CSV file directly — the pending
-                // panel spins while the wasm tool runs.
-                let (call_id, arguments) = match self.core.prepare_plot(args) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        self.system(e);
-                        return Ok(());
-                    }
-                };
-                self.chat_panel.push_tool(
+            Some(FrontendAction::Theme { args }) => self.handle_theme_command(&args),
+            Some(FrontendAction::Branch { args }) => self.handle_branch_command(&args, db),
+            Some(FrontendAction::KeyEntry { provider }) => {
+                self.system(format!(
+                    "typing now goes to the '{provider}' key (hidden) — Enter stores, \
+                     Esc cancels"
+                ));
+                self.key_entry = Some(KeyEntryState {
+                    provider,
+                    buffer: String::new(),
+                });
+            }
+            Some(FrontendAction::RunPlot { call_id, arguments }) => {
+                self.run_plot_panel(call_id, arguments).await;
+            }
+        }
+        self.drain_client_events(db);
+        Ok(())
+    }
+
+    /// `/plot`: the pending panel spins while the wasm tool runs, then
+    /// the response replaces it in place (B1 slice 5 split).
+    async fn run_plot_panel(&mut self, call_id: String, arguments: String) {
+        self.chat_panel.push_tool(
+            self.core.peer_id.clone(),
+            self.core.my_name.clone(),
+            None,
+            ToolBlock::pending(call_id.clone(), "plot_device".into(), &arguments),
+        );
+        match ClientCore::run_plot(&arguments).await {
+            Ok(output) => {
+                let block = ToolBlock::response(
+                    Some(call_id.clone()),
+                    "plot_device".into(),
+                    &output,
+                    false,
+                );
+                self.chat_panel.push_tool_response(
                     self.core.peer_id.clone(),
                     self.core.my_name.clone(),
                     None,
-                    ToolBlock::pending(call_id.clone(), "plot_device".into(), &arguments),
+                    Some(&call_id),
+                    block,
                 );
-                match agent::tools::run_tool_locally("plot_device", &arguments).await {
-                    Ok(output) => {
-                        let block = ToolBlock::response(
-                            Some(call_id.clone()),
-                            "plot_device".into(),
-                            &output,
-                            false,
-                        );
-                        self.chat_panel.push_tool_response(
-                            self.core.peer_id.clone(),
-                            self.core.my_name.clone(),
-                            None,
-                            Some(&call_id),
-                            block,
-                        );
-                    }
-                    Err(e) => {
-                        let block = ToolBlock::response(
-                            Some(call_id.clone()),
-                            "plot_device".into(),
-                            &e,
-                            true,
-                        );
-                        self.chat_panel.push_tool_response(
-                            self.core.peer_id.clone(),
-                            self.core.my_name.clone(),
-                            None,
-                            Some(&call_id),
-                            block,
-                        );
-                    }
-                }
             }
-            "/stop" => self.core.stop_agents(args.trim()).await,
-            "/status" => { for line in self.core.agent_status_lines() { self.system(line); } },
-            "/tools" => {
-                for line in format_tool_listing(args.trim()) {
-                    self.chat_panel
-                        .push("system".into(), "system".into(), line, None, None);
-                }
-            }
-            "/grant" => {
-                match parse_grant_command(args) {
-                    Err(usage) => self.system(usage),
-                    Ok(GrantCommand::Pending) => {
-                        for line in self.core.grant_pending_lines() {
-                            self.system(line);
-                        }
-                    }
-                    Ok(GrantCommand::List) => self.core.grant_list().await,
-                    Ok(GrantCommand::Grant { effect, agent }) => {
-                        self.core.grant_change(effect, agent, true).await;
-                    }
-                    Ok(GrantCommand::Revoke { effect, agent }) => {
-                        self.core.grant_change(effect, agent, false).await;
-                    }
-                }
-            }
-            "/places" | "/workspace" | "/runs" | "/data" | "/rw" => {
-                match parse_places_command(name, args) {
-                    Err(usage) => self.system(usage),
-                    Ok(None) => {
-                        for line in self.core.places_show() {
-                            self.system(line);
-                        }
-                    }
-                    Ok(Some(change)) => self.core.places_change(change),
-                }
-            }
-            "/key" => {
-                match parse_key_command(args.trim()) {
-                    Err(usage) => self.system(usage),
-                    Ok(KeyCommand::List) => {
-                        for line in self.core.key_list_lines().await {
-                            self.system(line);
-                        }
-                    }
-                    Ok(KeyCommand::Set { provider }) => {
-                        self.system(format!(
-                            "typing now goes to the '{provider}' key (hidden) — Enter stores, \
-                             Esc cancels"
-                        ));
-                        self.key_entry = Some(KeyEntryState {
-                            provider,
-                            buffer: String::new(),
-                        });
-                    }
-                    Ok(KeyCommand::Delete { provider }) => {
-                        self.core.delete_key(provider).await;
-                    }
-                }
-            }
-            "/help" | "/h" | "/?" => {
-                for line in help_text() {
-                    self.chat_panel
-                        .push("system".into(), "system".into(), line, None, None);
-                }
-            }
-            _ => {
-                self.chat_panel.push(
-                    "system".into(),
-                    "system".into(),
-                    format!("Unknown command '{name}' — try /help"),
+            Err(e) => {
+                let block = ToolBlock::response(
+                    Some(call_id.clone()),
+                    "plot_device".into(),
+                    &e,
+                    true,
+                );
+                self.chat_panel.push_tool_response(
+                    self.core.peer_id.clone(),
+                    self.core.my_name.clone(),
                     None,
-                    None,
+                    Some(&call_id),
+                    block,
                 );
             }
         }
-        Ok(())
     }
+
 
 
 

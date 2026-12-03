@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 pub mod agents;
 pub mod commandimpls;
 pub mod completion;
+pub mod input;
 pub mod commands;
 pub mod network;
 pub mod paths;
@@ -28,7 +29,7 @@ pub mod spawn;
 pub mod util;
 
 /// What a frontend should do with a stored message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum ViewDisposition {
     /// Extends (or is on) the focused branch: render it.
     Render,
@@ -40,7 +41,7 @@ pub enum ViewDisposition {
 
 /// Core → frontend signals, drained after every core call. Order is
 /// the order the old code performed its side effects.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub enum ClientEvent {
     /// A chat-panel system line (was `App::system` / `report_error`).
     Notice(String),
