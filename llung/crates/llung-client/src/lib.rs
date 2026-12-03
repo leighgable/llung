@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::sync::mpsc;
 
 pub mod commands;
+pub mod network;
 pub mod paths;
 pub mod spawn;
 pub mod util;
@@ -178,6 +179,11 @@ impl ClientCore {
     /// Queue a system message for the frontend (was `App::system`).
     pub fn notice(&mut self, text: impl Into<String>) {
         self.outbox.push(ClientEvent::Notice(text.into()));
+    }
+
+    /// Queue an event for the frontend.
+    pub fn emit(&mut self, ev: ClientEvent) {
+        self.outbox.push(ev);
     }
 
     /// Take the pending events; the frontend renders them in order.

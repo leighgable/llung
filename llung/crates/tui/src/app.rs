@@ -339,7 +339,7 @@ impl App {
                         None => std::future::pending().await,
                     }
                 } => {
-                    self.handle_image_result(db, cid, result);
+                    self.core.handle_image_result(db, cid, result);
                 }
                 _ = tick.tick() => {
                     // Animate braille spinners on running tool panels.
@@ -797,17 +797,6 @@ impl App {
         }
     }
 
-    /// Cache a relay-fetched image locally; `load_missing_avatars`
-    /// re-attaches thumbnails to the right peers by cid, and the panel
-    /// redraw picks up message attachments from the same cache.
-    fn on_image_fetched(&mut self, db: &Database, cid: &str, data: &[u8]) {
-        if db.save_avatar_cache(cid, data).is_err() {
-            return;
-        }
-        self.load_missing_avatars(db);
-        self.chat_panel.invalidate();
-    }
-
     async fn handle_chat_key(
         &mut self,
         key: crossterm::event::KeyEvent,
@@ -1070,7 +1059,7 @@ impl App {
                 }
 
                 if let Ok(presence) = serde_json::from_slice::<PresenceMessage>(&data) {
-                    self.handle_presence(sender, presence);
+                    self.core.handle_presence(sender, presence);
                     return;
                 }
 
@@ -1114,7 +1103,7 @@ impl App {
                 // — usually our own avatar/attachment arriving on a
                 // second device of this account.
                 tracing::debug!(%from, %cid, bytes = data.len(), "image pushed; caching");
-                self.on_image_fetched(db, &cid, &data);
+                self.core.on_image_fetched(db, &cid, &data);
             }
             _ => {}
         }
@@ -1628,62 +1617,6 @@ impl App {
             }
             MessageKind::Notes => {
                 // Agent-internal; not shown.
-            }
-        }
-    }
-
-    fn handle_presence(&mut self, sender: PeerId, presence: PresenceMessage) {
-        // Key by being_id if your PresenceMessage has it, otherwise by peer_id
-        let key = if presence.being_id.is_empty() {
-            sender.to_base58()
-        } else {
-            presence.being_id.clone()
-        };
-        self.core.known_peers.insert(
-            key.clone(),
-            PeerRecord {
-                name: presence.human_name.clone(),
-                avatar_cid: presence.avatar_cid,
-                enc_public_key: presence.enc_public_key,
-            },
-        );
-        // Presence may arrive after the peer's messages did.
-        self.chat_panel.update_peer_name(&key, &presence.human_name);
-
-        // Another device of OUR account: dial its advertised addresses
-        // so the history-exchange protocol can sync the account across
-        // devices (over direct, hole-punched, or relay-circuit paths).
-        // Own devices always get dialed, mesh rules don't apply.
-        let their_machine = presence.machine_id.to_base58();
-        let is_own_device = !self.core.self_being_id.is_empty()
-            && presence.being_id == self.core.self_being_id
-            && their_machine != self.core.peer_id;
-        if is_own_device {
-            for addr in &presence.listen_addrs {
-                if self.core.dialed_self_addrs.insert(addr.clone()) {
-                    tracing::info!(%addr, "dialing own device");
-                    self.core.dial_addr(addr);
-                }
-            }
-            return;
-        }
-
-        // Grow the p2p mesh: as the group scales, members should sync
-        // history (and images) peer-to-peer instead of leaning on the
-        // relay. Deterministic direction keeps exactly ONE side dialing
-        // (halving connections on a full mesh); the cap bounds outbound
-        // connections on big groups.
-        if should_dial_for_mesh(
-            &self.core.peer_id,
-            &their_machine,
-            self.core.mesh_dialed.len(),
-            self.core.mesh_dialed.contains(&their_machine),
-            MESH_TARGET,
-        ) {
-            self.core.mesh_dialed.insert(their_machine.clone());
-            for addr in &presence.listen_addrs {
-                tracing::info!(%addr, machine = %their_machine, "mesh dialing peer");
-                self.core.dial_addr(addr);
             }
         }
     }
@@ -2774,21 +2707,6 @@ impl App {
             }
         }
         Ok(())
-    }
-
-    /// Drain one relay-fetched image result: cache it, drop the inflight
-    /// marker, redraw.
-    fn handle_image_result(
-        &mut self,
-        db: &Database,
-        cid: String,
-        result: Option<(String, Vec<u8>)>,
-    ) {
-        self.core.pending_image_fetches.remove(&cid);
-        match result {
-            Some((_mime, data)) => self.on_image_fetched(db, &cid, &data),
-            None => tracing::debug!(%cid, "image not on any relay (yet)"),
-        }
     }
 
     /// `/stop [agent]`: abort the running turn of one agent, or of every
