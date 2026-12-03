@@ -47,7 +47,7 @@ use llung_core::{
         NetworkCommand, NetworkEvent,
         message::{Attachment, AttachmentKind, ChatMessage, MessageKind},
     },
-    storage::db::Database,
+    storage::{dag::ChatDag, db::Database},
 };
 use ratatui::{
     Terminal,
@@ -206,6 +206,18 @@ pub struct App {
     /// while the buffer is byte-identical, so a second Esc reaches the
     /// app's quit handler instead of reopening the picker.
     completion_dismissed_for: String,
+    /// In-memory chat DAG, built once then kept fresh with `dag_insert`
+    /// as messages arrive. Replaces the old `db.load_dag()` that rescanned
+    /// the entire messages table on every keystroke/message — the source
+    /// of the research-scale lag.
+    dag: Option<ChatDag>,
+    /// Linearized ids of the focused branch (the full context chain) —
+    /// cheap string handles. The panel only materializes a trailing
+    /// window of these; scroll-up pages older ones in.
+    view_ids: Vec<String>,
+    /// Index into `view_ids` of the first message currently rendered: the
+    /// top of the loaded window. `0` means the whole branch is loaded.
+    view_start: usize,
 }
 
 impl App {
@@ -265,7 +277,44 @@ impl App {
             status_line: String::new(),
             completion: None,
             completion_dismissed_for: String::new(),
+            dag: None,
+            view_ids: Vec::new(),
+            view_start: 0,
         }
+    }
+
+    /// Messages materialized in the panel on a fresh branch render — the
+    /// ring-buffer window. Older messages page in on scroll-up.
+    const VIEW_WINDOW: usize = 200;
+    /// Messages added per scroll-up page.
+    const VIEW_PAGE: usize = 200;
+    /// Hard cap on live-appended blocks before the window is retrimmed,
+    /// so a long research session never rewraps thousands of messages.
+    const MAX_PANEL: usize = 400;
+
+    /// Lazily build and cache the global chat DAG. After the first load
+    /// it is kept current by `dag_insert`, so hot paths never rescan.
+    fn ensure_dag(&mut self, db: &Database) {
+        if self.dag.is_none() {
+            self.dag = Some(db.load_dag().unwrap_or_default());
+        }
+    }
+
+    /// Fold a newly saved/received message into the cached DAG. Idempotent
+    /// (re-delivered ids are ignored, matching the DB's INSERT OR IGNORE).
+    /// A no-op until the DAG is first built — the message is already in
+    /// the DB, so the next `ensure_dag` picks it up.
+    fn dag_insert(&mut self, msg: &ChatMessage) {
+        if let Some(dag) = self.dag.as_mut() {
+            if !dag.nodes.contains_key(&msg.id) {
+                dag.insert(msg.clone());
+            }
+        }
+    }
+
+    /// True when the cached DAG already holds this message id.
+    fn dag_has(&self, id: &str) -> bool {
+        self.dag.as_ref().is_some_and(|d| d.nodes.contains_key(id))
     }
 
     /// Re-derive the completion picker from the input buffer. Selection
@@ -316,18 +365,21 @@ impl App {
     /// shape or budget.
     fn update_status_line(&mut self, db: &Database) {
         const CONTEXT_BUDGET: usize = agent::history::DEFAULT_CONTEXT_BUDGET;
-        let ctx = db.load_dag().ok().and_then(|dag| {
-            let topic = self.current_topic.clone();
-            let focus = self
-                .branch_cursors
+        self.ensure_dag(db);
+        let topic = self.current_topic.clone();
+        let ctx = {
+            let dag = self.dag.as_ref().expect("ensured");
+            self.branch_cursors
                 .get(&topic)
                 .cloned()
-                .or_else(|| dag.tip_of(&topic))?;
-            let view = dag.context_chain(&focus);
-            let messages: Vec<llung_core::network::message::ChatMessage> =
-                view.iter().map(|m| (*m).clone()).collect();
-            Some((view.len(), compressed_view_bytes(&messages, CONTEXT_BUDGET)))
-        });
+                .or_else(|| dag.tip_of(&topic))
+                .map(|focus| {
+                    let view = dag.context_chain(&focus);
+                    let messages: Vec<llung_core::network::message::ChatMessage> =
+                        view.iter().map(|m| (*m).clone()).collect();
+                    (view.len(), compressed_view_bytes(&messages, CONTEXT_BUDGET))
+                })
+        };
         // Agents are appended live at draw time (`agents_status`).
         let mut left = format!("#{}", self.current_topic);
         left.push_str(&match ctx {
@@ -590,34 +642,86 @@ impl App {
     /// topic switches, and after every `/branch` move. When the focus
     /// is not the topic's tip, an indicator line marks the fork point.
     fn render_topic_view(&mut self, db: &Database) {
-        let Ok(dag) = db.load_dag() else {
+        self.ensure_dag(db);
+        let topic = self.current_topic.clone();
+        // Resolve focus and the full linear id list of its branch (cheap
+        // string handles), dropping the DAG borrow before any mutation.
+        let resolved = {
+            let dag = self.dag.as_ref().expect("ensured");
+            self.branch_cursors
+                .get(&topic)
+                .cloned()
+                .or_else(|| dag.tip_of(&topic))
+                .map(|focus| {
+                    // The view is the same context chain agents read: the
+                    // branch, with parallel agent/tool chatter folded in;
+                    // explicit forks (human children off chain) stay out.
+                    let ids: Vec<String> =
+                        dag.context_chain(&focus).iter().map(|m| m.id.clone()).collect();
+                    (focus, ids)
+                })
+        };
+        let Some((focus, ids)) = resolved else {
+            self.chat_panel.clear();
+            self.view_ids.clear();
+            self.view_start = 0;
+            self.update_status_line(db);
             return;
         };
+        self.branch_cursors.insert(topic, focus);
+        self.view_ids = ids;
+        // Ring buffer: only the trailing window is materialized; older
+        // messages page in on scroll-up (see `load_older`).
+        self.view_start = self.view_ids.len().saturating_sub(Self::VIEW_WINDOW);
+        self.render_window(db, None);
+        self.chat_panel.jump_to_bottom();
+    }
+
+    /// Materialize `view_ids[view_start..]` into the panel from the cached
+    /// DAG. `pin_at` (a `view_ids` index) keeps that message at the top of
+    /// the viewport after an older page loads; `None` leaves the scroll
+    /// position to the caller.
+    fn render_window(&mut self, db: &Database, pin_at: Option<usize>) {
+        self.ensure_dag(db);
         let topic = self.current_topic.clone();
-        let Some(focus) = self
-            .branch_cursors
-            .get(&topic)
-            .cloned()
-            .or_else(|| dag.tip_of(&topic))
-        else {
+        let Some(focus) = self.branch_cursors.get(&topic).cloned() else {
             self.chat_panel.clear();
             return;
         };
-        // Resolve (and remember) the effective focus.
-        self.branch_cursors.insert(topic.clone(), focus.clone());
-        // The view is the same context chain agents read: the branch,
-        // with parallel agent/tool chatter folded in; explicit forks
-        // (human children off the chain) stay out.
-        let view = dag.context_chain(&focus);
-        let off_tip = dag.tip_of(&topic).as_deref() != Some(focus.as_str());
-        let options = dag.branch_options(&focus);
-        let focus_pos = view.iter().position(|m| m.id == focus);
+        let start = self.view_start;
+        // Snapshot the window into owned messages so the DAG borrow ends
+        // before render_message_line (which needs &mut self).
+        let (window, off_tip, options_len, focus_pos) = {
+            let dag = self.dag.as_ref().expect("dag loaded");
+            let off_tip = dag.tip_of(&topic).as_deref() != Some(focus.as_str());
+            let options_len = dag.branch_options(&focus).len();
+            let focus_pos = self.view_ids.iter().position(|id| *id == focus);
+            let window: Vec<ChatMessage> = self.view_ids[start..]
+                .iter()
+                .filter_map(|id| dag.nodes.get(id).map(|n| n.message.clone()))
+                .collect();
+            (window, off_tip, options_len, focus_pos)
+        };
 
         self.chat_panel.clear();
-        for (i, msg) in view.iter().enumerate() {
+        if start > 0 {
+            self.chat_panel.push(
+                "system".into(),
+                "system".into(),
+                format!("↑ {start} earlier messages — scroll up to load"),
+                None,
+                None,
+            );
+        }
+        let mut pin_panel_index: Option<usize> = None;
+        for (offset, msg) in window.iter().enumerate() {
+            let i = start + offset;
+            if pin_at == Some(i) {
+                pin_panel_index = Some(self.chat_panel.message_count());
+            }
             if off_tip && focus_pos == Some(i) {
-                let sib = if options.len() > 1 {
-                    format!(" · {} sibling branches", options.len() - 1)
+                let sib = if options_len > 1 {
+                    format!(" · {} sibling branches", options_len - 1)
                 } else {
                     String::new()
                 };
@@ -634,8 +738,37 @@ impl App {
             }
             self.render_message_line(msg, db);
         }
-        self.chat_panel.jump_to_bottom();
+        if let Some(idx) = pin_panel_index {
+            self.chat_panel.pin_to(idx);
+        }
         self.update_status_line(db);
+    }
+
+    /// Scroll-up reached the top with older history above: page in the
+    /// previous `VIEW_PAGE` messages, pinning the viewport so it does not
+    /// jump to the bottom.
+    fn load_older(&mut self, db: &Database) {
+        if self.view_start == 0 {
+            return;
+        }
+        let pin_at = self.view_start;
+        self.view_start = self.view_start.saturating_sub(Self::VIEW_PAGE);
+        self.render_window(db, Some(pin_at));
+    }
+
+    /// After live appends, if the panel grew past `MAX_PANEL`, retrim to
+    /// the trailing window so rewrap never churns thousands of messages.
+    /// Skipped mid-stream (clearing would drop an in-progress reply).
+    fn retrim_window_if_needed(&mut self, db: &Database) {
+        if self.chat_panel.message_count() <= Self::MAX_PANEL {
+            return;
+        }
+        if self.chat_panel.has_spinning_streams() || self.chat_panel.has_running_tools() {
+            return;
+        }
+        self.view_start = self.view_ids.len().saturating_sub(Self::VIEW_WINDOW);
+        self.render_window(db, None);
+        self.chat_panel.jump_to_bottom();
     }
 
     /// `/branch` — navigate and fork the chat tree. The tree itself is
@@ -1020,7 +1153,11 @@ impl App {
             // they fall back to scrolling the chat, as before.
             KeyCode::Up => {
                 if !self.input.recall_older() {
-                    self.chat_panel.scroll_up(1);
+                    if self.chat_panel.at_top() && self.view_start > 0 {
+                        self.load_older(db);
+                    } else {
+                        self.chat_panel.scroll_up(1);
+                    }
                 }
             }
             KeyCode::Down => {
@@ -1053,13 +1190,14 @@ impl App {
                         // The new message extends the focused node: the
                         // topic tip normally, or the `/branch` focus —
                         // which is how a message forks the chat.
+                        self.ensure_dag(db);
                         let parent_id = self
                             .branch_cursors
                             .get(&self.current_topic)
                             .cloned()
                             .or_else(|| {
-                                db.load_dag()
-                                    .ok()
+                                self.dag
+                                    .as_ref()
                                     .and_then(|dag| dag.tip_of(&self.current_topic))
                             });
                         let msg = ChatMessage {
@@ -1080,6 +1218,8 @@ impl App {
                         if let Err(e) = db.save_message(&msg) {
                             self.report_error("Failed to save message", e);
                         }
+                        self.dag_insert(&msg);
+                        self.view_ids.push(msg.id.clone());
                         let my_avatar = self
                             .known_peers
                             .get(&self.peer_id)
@@ -1092,6 +1232,7 @@ impl App {
                             my_avatar,
                             None,
                         );
+                        self.retrim_window_if_needed(db);
 
                         let cmd = NetworkCommand::PublishMessage {
                             topic: IdentTopic::new(&self.current_topic),
@@ -1108,7 +1249,13 @@ impl App {
                 }
             }
             // Chat scroll (Up/Down recall input history first — see above).
-            KeyCode::PageUp => self.chat_panel.scroll_up(10),
+            KeyCode::PageUp => {
+                if self.chat_panel.at_top() && self.view_start > 0 {
+                    self.load_older(db);
+                } else {
+                    self.chat_panel.scroll_up(10);
+                }
+            }
             KeyCode::PageDown => self.chat_panel.scroll_down(10),
 
             // Quit — only from an empty input line. With text in the
@@ -1159,20 +1306,22 @@ impl App {
             NetworkEvent::HistoryReceived { from, messages } => {
                 // Idempotent merge (INSERT OR IGNORE per message):
                 // devices of one account converge without conflicts.
+                // Dedup against the cached DAG (O(1)) instead of
+                // rescanning the whole table per message (was O(N²)).
+                self.ensure_dag(db);
                 let mut new_count = 0usize;
                 for msg in &messages {
-                    let had_it = db
-                        .load_dag()
-                        .ok()
-                        .is_some_and(|dag| dag.nodes.contains_key(&msg.id));
+                    let had_it = self.dag_has(&msg.id);
                     if db.save_message(msg).is_ok() && !had_it {
+                        self.dag_insert(msg);
                         new_count += 1;
                     }
                 }
                 tracing::info!(%from, total = messages.len(), new_count, "history synced");
                 if new_count > 0 {
-                    self.chat_panel.invalidate();
-                    self.update_status_line(db);
+                    // Re-render the branch so synced history appears in the
+                    // windowed view (view_ids must pick up new ancestors).
+                    self.render_topic_view(db);
                 }
             }
 
@@ -1499,6 +1648,9 @@ impl App {
         if let Err(e) = db.save_message(&msg) {
             self.report_error("Failed to save message", e);
         }
+        // Keep the cached DAG current for every topic (dedup is idempotent).
+        self.ensure_dag(db);
+        self.dag_insert(&msg);
 
         // Learn new peers by their stable being_id
         if !msg.sender_name.is_empty() && !self.known_peers.contains_key(&msg.sender_id) {
@@ -1548,11 +1700,10 @@ impl App {
             None => true,
             Some(ref p) if self.branch_cursors.get(&msg.topic).is_some_and(|f| f == p) => true,
             Some(ref p) => {
+                let dag = self.dag.as_ref().expect("ensured above");
                 conversational
-                    && db.load_dag().ok().is_some_and(|dag| {
-                        self.branch_cursors.get(&msg.topic).is_some_and(|f| {
-                            dag.ancestors_of(f).iter().any(|m| m.id == *p)
-                        })
+                    && self.branch_cursors.get(&msg.topic).is_some_and(|f| {
+                        dag.ancestors_of(f).iter().any(|m| m.id == *p)
                     })
             }
         };
@@ -1572,9 +1723,12 @@ impl App {
         self.chat_panel.remove_stream_line(&msg.id);
 
         self.render_message_line(&msg, db);
-        // The view follows messages that extend the current branch.
+        // The view follows messages that extend the current branch; keep
+        // the window's id list in step so scroll-up paging stays correct.
+        self.view_ids.push(msg.id.clone());
         self.branch_cursors.insert(msg.topic.clone(), msg.id.clone());
         self.update_status_line(db);
+        self.retrim_window_if_needed(db);
     }
 
     /// Local agents stream reply deltas while they generate; the final
@@ -1808,14 +1962,17 @@ impl App {
         if let Err(e) = db.save_message(&msg) {
             self.report_error("Failed to save message", e);
         }
+        self.dag_insert(&msg);
 
         if topic == self.current_topic {
+            self.view_ids.push(msg.id.clone());
             let avatar = self
                 .known_peers
                 .get(&sender_id)
                 .and_then(|i| i.avatar.clone());
             self.chat_panel
                 .push(sender_id, sender_name, text, avatar, None);
+            self.retrim_window_if_needed(db);
         }
     }
 
@@ -3166,6 +3323,8 @@ impl App {
         };
 
         db.save_message(&msg)?;
+        self.dag_insert(&msg);
+        self.view_ids.push(msg.id.clone());
 
         self.chat_panel.push(
             self.peer_id.clone(),
@@ -3174,6 +3333,7 @@ impl App {
             my_avatar,
             Some(attachment),
         );
+        self.retrim_window_if_needed(db);
 
         if let Some(tx) = &self.cmd_tx {
             tx.send(NetworkCommand::PublishMessage {

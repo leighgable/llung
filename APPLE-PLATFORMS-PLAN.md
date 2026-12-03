@@ -45,7 +45,7 @@ for the current sandbox design.
 
 | Decision | Choice | Why |
 |---|---|---|
-| Frontend architecture | New `llung-client` crate; TUI, CLI, FFI on top | `tui/src/app.rs` holds ~3.6k lines of app logic with ~23 ratatui references — extract it, don't duplicate it |
+| Frontend architecture | New `llung-client` crate; TUI, CLI, FFI on top | `tui/src/app.rs` holds ~4.0k lines of app logic with ~16 ratatui references — extract it, don't duplicate it |
 | Swift ↔ Rust | UniFFI (already in `ios-bridge`), async + callback interface | Existing direction; supports async fns and foreign traits |
 | macOS sandbox | Seatbelt via `/usr/bin/sandbox-exec -p <profile> -D K=V …` | Only in-OS mechanism that confines an arbitrary child (interpreters, shell) without a VM; same approach as other agent harnesses on macOS |
 | macOS distribution | Developer ID + notarization + hardened runtime, **not** the Mac App Store | App Sandbox children inherit the app's sandbox and cannot apply their own Seatbelt profile (verify in Spike S1); Store rules also forbid spawning bundled unsigned interpreters |
@@ -53,9 +53,9 @@ for the current sandbox design.
 | Local models on Mac | llama-server with Metal (existing `LlamaCpp` backend, port 9931); optional MLX server | `OpenAiCompatible` already speaks both; model servers run *outside* the tool sandbox |
 | Mac runtime for sandboxed tools | Dev: Nix store closure (as on Linux). Shipped app: relocatable runtime bundled in `Contents/Resources/runtime` | Nix store paths are not relocatable; users won't have Nix |
 | Remote reachability | Your own relay (Circuit Relay v2 + DCUtR, `crates/relay`) with raised circuit limits; IPv6 listeners | Phones on cellular sit behind CGNAT; hole punching often fails, so relayed circuits must carry real traffic |
-| Who may drive an agent | Owner's verified devices + an explicit allowlist; everyone else is ignored | Today any @mention in a joined topic triggers a turn (`orchestrator.rs::handle_event`) |
+| Who may drive an agent | Owner's verified devices + an explicit allowlist; everyone else is ignored | Today any @mention in a joined topic triggers a turn (`orchestrator.rs::admit`; `handle_event` is a test-only shim) |
 | Remote permission prompts | Forwarded to the owner's devices as encrypted direct messages; answers signed and verified on the host | Today prompts only reach the local UI (`ask_permission` → `perm_tx`); a phone-triggered tool call would block |
-| Monitoring | Host-side watcher on run sentinels (`DONE`/`FAILED`) posts to the topic | The agent only acts when @mentioned; keeps "Rust knows files, not training" (RESEARCH-HARNESS-PLAN rule 1) |
+| Monitoring | Extend the existing `watch` tool (`agent/src/watch.rs`) with a no-turn notify post | Sentinel watches, persistence and wake turns already exist; a second watcher would diverge. Keeps "Rust knows files, not training" (RESEARCH-HARNESS-PLAN rule 1) |
 
 ---
 
@@ -88,6 +88,10 @@ plan.
   `proc_pid_rusage(..., RUSAGE_INFO_V4).ri_phys_footprint` over the
   child's process group every 250 ms and `kill(-pgid, SIGKILL)` over the
   limit. Measure overshoot on a `python -c 'b=bytearray(10**10)'` probe.
+  The same watchdog must also cap the group's **process count** (see
+  A4 — `RLIMIT_NPROC` is per-UID on macOS and useless as a sandbox
+  guard): probe with `sh -c ':(){ :|:& };:'` and record the overshoot
+  before the kill.
 - **S5 UniFFI round trip.** A SwiftUI "hello" (macOS + iOS simulator)
   linking an XCFramework that exposes one async Rust fn and one
   callback interface (Rust → Swift events). Proves the build pipeline
@@ -124,11 +128,13 @@ sandbox/
   bwrap.rs      #[cfg(target_os = "linux")]  spec -> bwrap argv (+ systemd scope)
   seatbelt.rs   #[cfg(target_os = "macos")]  spec -> SBPL profile + sandbox-exec argv
   closure.rs    runtime resolution (A5)
-  bash.rs, repl.rs   unchanged callers
+  bash.rs, repl.rs, pdf.rs   unchanged callers (use line only)
 ```
 
-- The public builder API stays byte-for-byte the same so `bash.rs` and
-  `repl.rs` only change their `use` line.
+- The public builder API stays byte-for-byte the same so the three
+  callers — `bash.rs`, `repl.rs`, `pdf.rs` — and `mod.rs::warm_up`
+  (which builds a baseline for the closure cache) only change their
+  `use` line.
 - `spec.rs` records intent, not mount syntax: `ro: Vec<PathBuf>`,
   `rw: Vec<PathBuf>`, `workspace`, `env`, `tmp: bool`, `gpu: bool`,
   `memory_max`, `network: false` (always, for now).
@@ -138,8 +144,12 @@ sandbox/
   remapping a bwrap-only capability and have the seatbelt backend return
   a clear error for src ≠ dest. Prefer changing such callers to use
   src == dest.
-- Keep the existing bwrap golden argv tests passing unchanged. That is
-  the refactor's acceptance test on Linux.
+- The bwrap golden argv **vectors** must stay byte-identical; that is
+  the refactor's acceptance test on Linux. The tests themselves move
+  with the code — they construct private builder fields in-module, so
+  they cannot literally stay unchanged: builder-shape tests go to
+  `spec.rs`, argv rendering goldens stay in `bwrap.rs` against the same
+  expected vectors.
 - `create_dev` / `create_proc` / `/dev/shm` are bwrap concepts: the
   seatbelt backend ignores them (with a comment).
 
@@ -179,6 +189,17 @@ Rules:
   function of the spec's *shape* and can be golden-tested like the bwrap argv.
 - **Canonicalize every path** (`/tmp` → `/private/tmp`, `/var` →
   `/private/var`, resolve symlinks): Seatbelt matches real paths.
+- **Rule order is semantics.** SBPL is last-match-wins; there is no
+  mount layering. Emit path rules parent-before-child (stable sort by
+  subpath depth, same idea as the bwrap argv layering) so an rw child
+  (`SessionConfig::rw_subdirs` in `repl.rs`) overrides its ro workspace
+  parent; `(deny network*)` and the GPU sub-profile come after the base
+  allows. Golden-test an overlapping ro-workspace + rw-subdir spec.
+- `file-read-metadata` is global in the skeleton only if S2 shows it
+  must be; prefer scoping it to the allowed subpaths. Seatbelt cannot
+  hide existence the way bwrap hides paths — even scoped metadata
+  allows directory listings inside allowed trees. Record the residual
+  leakage (e.g. `$HOME` top-level names) as an accepted parity gap.
 - **Per-session tmp**: create `$TMPDIR/llung-sbx-<rand>` (0700), set
   `HOME`, `TMPDIR`, `TRITON_CACHE_DIR`-style vars to it, and remove it
   when the run/session ends. This stands in for bwrap's tmpfs `/tmp`.
@@ -197,8 +218,13 @@ Rules:
 bwrap gives `--die-with-parent`, `--new-session` and a pid namespace.
 macOS has none of these. In `process.rs` (cfg macos):
 - Spawn every sandboxed child in its own process group
-  (`CommandExt::process_group(0)`); timeouts and drops kill the
-  **group** (`kill(-pgid, SIGKILL)`), not just the leader.
+  (`CommandExt::process_group(0)`) in BOTH `run` and `spawn_piped`;
+  timeouts and drops kill the **group** (`kill(-pgid, SIGKILL)`), not
+  just the leader. `ReplSession::kill` (repl.rs, `kill(-pid)`) already
+  group-kills but silently depends on bwrap's `--new-session` making
+  the child a group leader — on macOS that guarantee must come from
+  `process_group(0)` at spawn, or the kill hits a nonexistent group.
+  Register long-lived REPL session groups too, not just `run` children.
 - Keep a process-group registry in the agent runtime; kill every
   registered group on app shutdown (TUI exit, SwiftUI
   `applicationWillTerminate`).
@@ -220,7 +246,14 @@ macOS has none of these. In `process.rs` (cfg macos):
   exceeded" in `SandboxOutput` (add a `memory_killed: bool`).
   Document that it is soft (it can overshoot between polls).
 - CPU time: `RLIMIT_CPU` via `pre_exec` (enforced on macOS).
-- Process count: `RLIMIT_NPROC` via `pre_exec` (fork-bomb guard).
+- Process count: NOT `RLIMIT_NPROC` — on macOS it is per-UID, counting
+  every process the user owns, so it either fails every spawn (user
+  already over the cap) or constrains nothing sandbox-relative. Linux
+  gets per-sandbox counting from the pid namespace; macOS has none.
+  Instead the S4 watchdog also counts the group's members each poll and
+  kills the group past a cap (e.g. 64). Soft, like memory: a fork bomb
+  can overshoot between polls; `RLIMIT_CPU` and the wall-clock timeout
+  bound the damage. Measure containment in S4.
 - The systemd-scope / polkit code becomes `#[cfg(target_os = "linux")]`
   (`bwrap.rs::use_systemd_scope`, `scope_argv`, `scope_denied`, and the
   repaint logic in `tui/src/app.rs` around `repaint`).
@@ -310,7 +343,8 @@ macOS has none of these. In `process.rs` (cfg macos):
   read `~/.ssh` → denied; write outside runs/tmp → denied; `curl`
   / socket → denied; read the workspace → ok; write the runs dir → ok;
   timeout kills the whole group (child that forks a sleeper);
-  memory probe is killed; `sh -c ':(){ :|:& };:'` is contained by `RLIMIT_NPROC`.
+  memory probe is killed; `sh -c ':(){ :|:& };:'` is contained by the
+  watchdog's process-count cap (A4).
 - Repl tests in `repl.rs` (python/chibi/futhark/torch sessions) run on
   macOS unchanged; they already skip when interpreters are absent.
 - CI: a macOS arm64 runner runs `cargo test -p agent -p llung-core -p tui`.
@@ -365,6 +399,13 @@ pub enum ClientEvent { Message{..}, StreamStart/Delta/End{..}, Presence{..},
 - `agent` is a dependency only on non-iOS targets:
   `[target.'cfg(not(target_os = "ios"))'.dependencies] agent = …`.
   On iOS `Action::SpawnAgent` returns "agents run on a desktop peer".
+  Everything touching `agent` needs a cfg stub, not just spawn:
+  `format_tool_listing`, `tools::unavailable_reason`, grant plumbing,
+  the sandbox warm-up call. Define a small tools facade in
+  `llung-client` — non-iOS delegates to `agent`, iOS returns empty
+  listings / "desktop only" reasons. (`agent-rt`/wasmtime is only
+  reachable through `agent`, so excluding `agent` keeps wasmtime off
+  iOS.)
 - Move the tests with the code (`key_command_parsing`,
   `grant_command_parsing`, `parse_invite_*`,
   `mesh_dialing_is_directional_capped_and_deduped`,
@@ -455,29 +496,44 @@ the relay server in `crates/relay`.
 
 ### C1. Sender authorization for agent turns
 
-Today `orchestrator.rs::handle_event` takes a turn for any message in a
-joined topic whose text @mentions the agent. Combined with standing
-grants (which remote use pushes you towards), anyone who learns the topic
-name gets sandboxed bash and the GPU on the host.
+Today `orchestrator.rs::admit` admits any message in a joined topic
+whose text @mentions the agent (`handle_event` is a `#[cfg(test)]`
+shim). `admit` also runs mid-turn for the steering drain, so both paths
+must authorize. Combined with standing grants (which remote use pushes
+you towards), anyone who learns the topic name gets sandboxed bash and
+the GPU on the host.
 
-- Confirm `NetworkEvent::MessageReceived.sender` is the gossipsub
-  `message.source` (the signing author), not the propagating peer. If
-  it is the propagation source, change the engine to report the signed
-  source.
+- **Verified fact:** `NetworkEvent::MessageReceived.sender` is the
+  gossipsub `propagation_source`, not the signing author
+  (`network/behaviour.rs`, the `Gossipsub(Event::Message …)` arm). Do
+  NOT change `sender`'s meaning: presence handling
+  (`tui/src/app.rs::handle_presence`), mesh dialing and direct-message
+  keying all need the machine peer. Add a separate
+  `author: Option<PeerId>` field carrying `message.source` (the
+  Strict-mode signing author) and authorize on it.
+- Fix the existing self-filter while here: `admit` compares
+  `sender.to_base58() == ctx.self_being_id` — a machine peer id against
+  a being id, which never matches. Compare `author` against the
+  account's own machine ids / being instead.
 - Add to the agent's config an `authorized: Vec<String>` of being ids
   (default: the owner, i.e. the account's human being from
   `db.load_being()`), editable with `/agent allow <agent> <being>` /
   `/agent deny …`.
-- In `handle_event`, before `is_addressed`: map the verified sender
-  machine to a being via a valid device certificate (C2) and drop the
-  turn unless that being is authorized. Unauthorized @mentions are
-  persisted like any message (they're still chat) but never trigger a
-  turn. Optionally the agent replies once per peer per hour: "I only take
-  requests from my owner."
+- In `admit`, before `is_addressed` (and therefore also on the steering
+  drain): map the verified author machine to a being via a valid device
+  certificate (C2) and drop the message unless that being is
+  authorized. Local same-account machines map via the DB's
+  `machines.being_id`; remote owner devices need C2 — the gate can land
+  first (strangers blocked), but the M2.5 scenario requires C2.
+  Unauthorized @mentions are persisted like any message (they're still
+  chat) but never trigger a turn or steer one. Optionally the agent
+  replies once per peer per hour: "I only take requests from my owner."
 - Never authorize from `ChatMessage.sender_id` / `sender_name` (self-
   reported) or a presence message.
 - Tests: owner's device triggers a turn; another peer's identical
-  message does not; a forged `sender_id` equal to the owner's does not.
+  message does not; a forged `sender_id` equal to the owner's does not;
+  an unauthorized message arriving mid-turn is persisted but does not
+  steer; presence/DM routing is unchanged by the new `author` field.
 
 ### C2. Device certificates (verified multi-device accounts)
 
@@ -489,13 +545,26 @@ The being has its own keypair (`being_id` is its PeerId, see
 - `DeviceCert { being_id, machine_peer_id, issued_at, expires_at?,
   sig }`: signed by the being key. Each device holds its own cert and
   attaches it to presence. Peers cache verified certs per machine.
-- Pairing a new device (the phone) is an explicit step on an existing
-  device: show a QR code / short code containing a one-time pairing
-  secret; the new device proves possession over a direct connection and
-  receives its cert (and whatever account material multi-device needs).
-  Never pair from presence alone.
-- Revocation: a signed `DeviceRevoke { machine_peer_id }` gossiped on
-  the account's devices and honored by the host's agents (lost phone).
+- **Key custody (pinned decision):** the being secret key never leaves
+  the device that created it. A paired device holds only its own
+  machine key plus its cert. Pairing is therefore only possible from a
+  device that holds the being key (it must sign the cert); a phone
+  cannot pair a third device. Check what account sync copies today
+  (`storage/db.rs` stores the being's `secret_key`): if it transfers
+  the being secret to other devices, stop that as part of this work —
+  otherwise a lost phone can mint itself fresh certs and revocation is
+  meaningless. Losing the founding device = account recovery, out of
+  scope; document it.
+- Pairing a new device (the phone) is an explicit step on the
+  being-key device: show a QR code / short code containing a one-time
+  pairing secret; the new device proves possession of its machine key
+  over a direct connection and receives only its cert (plus the
+  account's shared data keys needed for history sync — never the being
+  secret). Never pair from presence alone.
+- Revocation: a signed `DeviceRevoke { machine_peer_id }` (signed by
+  the being key) gossiped on the account's devices and honored by the
+  host's agents (lost phone). Sound precisely because no paired device
+  can issue certs itself.
 - Replace the `is_own_device` check with "has a valid cert for our
   being". Verify what pairing does today before designing the migration.
 
@@ -593,20 +662,30 @@ laptop answers.
 - UI: the SwiftUI permission sheet (B4) is the same view whether the
   request is local or remote.
 
-### C7. Run watcher (monitoring without a human asking)
+### C7. Run monitoring (extend `watch`, don't build a second watcher)
 
-- A host-side watcher over the places runs dir (`agent/src/places.rs`)
-  notices new `DONE` / `FAILED` sentinels (filesystem events, or a poll
-  every 30 s). It reads only file names, the sentinel and `meta.json`;
-  it knows nothing about training.
-- To know where to report, the sandbox exports `LLUNG_TOPIC` and
-  `LLUNG_AGENT` to repl/gpu sessions, and `cli.py new` records them in
-  `meta.json`.
-- On a sentinel: the agent posts a short message on that topic
-  ("exp07 finished: DONE (exit 0) — @owner"). Optional per agent
-  (`wake_on_run_end = true` in agents.toml): also give the agent a
-  synthetic turn "run exp07 finished; summarize metrics.csv and publish
-  a loss plot" (costs tokens, hence opt-in).
+`agent/src/watch.rs` already exists: persisted watches (`agent_watches`
+table) over file paths and clocks, checked between turns, firing a
+synthetic wake turn when a `DONE`/`FAILED` sentinel appears — the agent
+does NOT only act when @mentioned. Build on it:
+
+- Add a `notify` field to `Watch`: when the watch fires, the harness
+  posts a templated message to a topic ("exp07 finished: DONE (exit 0)
+  — @owner") WITHOUT a model turn, then optionally takes the wake turn.
+  The template reads only the sentinel and `meta.json`; Rust still
+  knows nothing about training (RESEARCH-HARNESS-PLAN rule 1).
+- Auto-register a notify-watch when a run is launched: the sandbox
+  exports `LLUNG_TOPIC` and `LLUNG_AGENT` to repl/gpu sessions,
+  `cli.py new` records them in `meta.json`, and `cli.py launch` (or the
+  orchestrator observing the run's `PID` file) registers the watch on
+  the run's `DONE`/`FAILED` paths — the agent doesn't have to remember
+  to call `watch`.
+- The wake turn stays opt-in per agent (`wake_on_run_end = true` in
+  agents.toml): "run exp07 finished; summarize metrics.csv and publish
+  a loss plot" (costs tokens). The no-token notify post always happens.
+- Watches already survive restarts and fire missed check-ins once; the
+  always-on host (C5) inherits that — no new persistence, no second
+  polling loop.
 - Phase 2 of RESEARCH-HARNESS-PLAN (`show_image`) delivers the plot as
   an attachment, which the phone fetches through the relay image cache
   (encrypted per C3).
@@ -644,10 +723,13 @@ it after M5.
 
 ### C10. Tests
 
-- Unit: C1 authorization (owner / stranger / forged `sender_id`), C2
-  cert verification and revocation, C3 seal/open and wrong-key
-  rejection, C6 reply verification (wrong signer, unknown or expired
-  request, double answer).
+- Unit: C1 authorization (owner / stranger / forged `sender_id`;
+  unauthorized mid-turn steering persisted but ignored; presence/DM
+  routing unaffected by the `author` field), C2 cert verification and
+  revocation, C3 seal/open and wrong-key rejection, C6 reply
+  verification (wrong signer, unknown or expired request, double
+  answer), C7 notify-watch fires once, posts without a turn, survives
+  restart.
 - Integration in-process (like the existing multi-node tests): two
   nodes + a staged relay with a tiny circuit limit; messages survive
   circuit resets.
@@ -695,9 +777,11 @@ it after M5.
 
 M1 and M2 are independent and can run in parallel. M2.5 needs M2 for
 `cli --headless` and the forwarding hooks in `llung-client`, but C1, C3
-and C4 can start immediately against the current TUI (do C1 first: it
-is the prerequisite for safe standing grants). M6 can start any time
-after M1.
+and C4 can start immediately against the current TUI. Order within
+Track C: C1's gate first (prerequisite for safe standing grants), then
+C2 — C1 blocks strangers without certs, but authorizing the owner's
+REMOTE devices (the M2.5 scenario) requires C2, so C2 must land before
+the M2.5 gate. M6 can start any time after M1.
 
 ## Risks
 
@@ -707,8 +791,10 @@ after M1.
 - **Metal allowlist drift.** The GPU sub-profile is empirical (S3) and
   may change across macOS versions. Mitigation: opt-in (only `gpu:*`
   effects), escape tests + an MPS smoke test in CI.
-- **Soft memory limits.** The polling watchdog can overshoot. Document it
-  in the tool output; keep timeouts as the hard bound.
+- **Soft memory and process-count limits.** The polling watchdog can
+  overshoot (macOS has no per-sandbox rlimit for either). Document it
+  in the tool output; keep wall-clock and CPU-time limits as the hard
+  bounds.
 - **No die-with-parent.** Orphans are possible if the app crashes.
   Mitigation: the process-group registry plus a startup sweep of stale
   `llung-sbx-*` temp dirs and recorded pgids.
@@ -722,7 +808,9 @@ after M1.
   list); the relay never needs to be trusted for confidentiality (C3).
 - **Identity migration.** Moving multi-device from self-asserted
   presence to device certificates (C2) touches existing accounts. Plan
-  a one-time re-pairing.
+  a one-time re-pairing. If today's account sync copies the being
+  secret key to other devices, stop that (C2 key custody) and treat
+  existing copies as a rotation/re-pairing event.
 - **Remote approval UX.** Prompts that expire while the phone is
   suspended read as denials. Mitigation: pre-granted standing grants for
   routine effects, push later (C9).

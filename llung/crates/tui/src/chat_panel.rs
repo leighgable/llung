@@ -112,6 +112,10 @@ pub struct ChatPanel {
     cache: Vec<VisualLine>,
     cached_width: u16,
     pub thumb_cache: HashMap<String, AvatarThumbnail>,
+    /// After a scroll-up page loads older messages, keep the viewport on
+    /// the message the reader was on: pin to this `messages` index and
+    /// the next render resolves it to a visual-line scroll offset.
+    pin_msg_index: Option<usize>,
 }
 
 impl ChatPanel {
@@ -124,7 +128,27 @@ impl ChatPanel {
             cache: Vec::new(),
             cached_width: 0,
             thumb_cache: HashMap::new(),
+            pin_msg_index: None,
         }
+    }
+
+    /// Number of message blocks currently held (the ring-buffer size).
+    pub fn message_count(&self) -> usize {
+        self.messages.len()
+    }
+
+    /// True when the viewport is scrolled to the very top — the signal
+    /// the app uses to page in older history.
+    pub fn at_top(&self) -> bool {
+        self.scroll_offset == 0
+    }
+
+    /// Keep the given message block at the top of the viewport on the
+    /// next render (used after prepending an older page so the content
+    /// the reader was looking at does not jump).
+    pub fn pin_to(&mut self, msg_index: usize) {
+        self.pin_msg_index = Some(msg_index);
+        self.auto_scroll = false;
     }
 
     pub fn push(
@@ -802,6 +826,15 @@ impl ChatPanel {
 
         let total = self.cache.len();
         let height = area.height as usize;
+
+        // Resolve a pending pin (set after an older page loaded): put the
+        // pinned message's first visual line at the top of the viewport.
+        if let Some(mi) = self.pin_msg_index.take() {
+            if let Some(pos) = self.cache.iter().position(|l| l.msg_index == mi) {
+                self.scroll_offset = pos;
+                self.auto_scroll = false;
+            }
+        }
 
         if self.auto_scroll {
             self.scroll_offset = total.saturating_sub(height);

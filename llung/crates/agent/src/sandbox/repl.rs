@@ -73,7 +73,9 @@ impl Backend {
             "c" => Ok(Backend::C),
             "opencl" => Ok(Backend::OpenCl),
             "cuda" => Ok(Backend::Cuda),
-            other => Err(format!("repl: unknown backend '{other}' (c | opencl | cuda)")),
+            other => Err(format!(
+                "repl: unknown backend '{other}' (c | opencl | cuda)"
+            )),
         }
     }
 }
@@ -83,6 +85,8 @@ pub enum Interp {
     Python,
     Chibi,
     Futhark,
+    Grid,
+    Torus,
     /// The torch trainer interpreter: python with the fat ROCm torch
     /// closure bound. Always spawned in the GPU-enabled sandbox and
     /// reachable only through the `gpu:torch` effect.
@@ -99,7 +103,15 @@ pub enum Interp {
 /// only, so it needs no grant — not even for the `gpu:torch` closure.
 /// Missing interpreters and non-Nix hosts are skipped silently.
 pub(crate) fn warm_closures() {
-    for interp in [Interp::Python, Interp::Chibi, Interp::Futhark, Interp::Torch, Interp::Cad] {
+    for interp in [
+        Interp::Python,
+        Interp::Chibi,
+        Interp::Futhark,
+        Interp::Grid,
+        Interp::Torus,
+        Interp::Torch,
+        Interp::Cad,
+    ] {
         for dep in interp.deps() {
             if let Some(path) = closure::which(dep) {
                 let _ = closure::store_closure(&path);
@@ -115,6 +127,8 @@ impl Interp {
             "chibi" | "chibi-scheme" => Ok(Interp::Chibi),
             "futhark" => Ok(Interp::Futhark),
             "torch" | "pytorch" | "python-torch" => Ok(Interp::Torch),
+            "grid" => Ok(Interp::Grid),
+            "torus" => Ok(Interp::Torus),
             "cad" | "build123d" => Ok(Interp::Cad),
             other => Err(format!(
                 "repl: unknown interpreter '{other}' (python | chibi-scheme | futhark | torch | cad)"
@@ -127,6 +141,8 @@ impl Interp {
             Interp::Python => "python",
             Interp::Chibi => "chibi",
             Interp::Futhark => "futhark",
+            Interp::Grid => "grid",
+            Interp::Torus => "torus",
             Interp::Torch => "torch",
             Interp::Cad => "cad",
         }
@@ -144,6 +160,8 @@ impl Interp {
             Interp::Python => &["python3"],
             Interp::Chibi => &["chibi-scheme"],
             Interp::Futhark => &["futhark", "cc"],
+            Interp::Grid => &["python3"],
+            Interp::Torus => &["torus-repl", "chibi-scheme"],
             Interp::Torch => &["torch-python", "gcc"],
             Interp::Cad => &["cad-python"],
         }
@@ -151,21 +169,24 @@ impl Interp {
 
     fn config(&self, backend: Backend) -> Result<SessionConfig, String> {
         let empty: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-        let base =
-            |sentinel: SentinelStyle, prompt: PromptStyle, program: &str, args: Vec<String>, gpu: bool| {
-                SessionConfig {
-                    program: program.into(),
-                    args,
-                    sentinel,
-                    prompt,
-                    deps: self.deps(),
-                    gpu,
-                    extra_ro_binds: empty.clone(),
-                    rw_subdirs: Vec::new(),
-                    require_runs: false,
-                    max_timeout_secs: MAX_TIMEOUT_SECS,
-                }
-            };
+        let base = |sentinel: SentinelStyle,
+                    prompt: PromptStyle,
+                    program: &str,
+                    args: Vec<String>,
+                    gpu: bool| {
+            SessionConfig {
+                program: program.into(),
+                args,
+                sentinel,
+                prompt,
+                deps: self.deps(),
+                gpu,
+                extra_ro_binds: empty.clone(),
+                rw_subdirs: Vec::new(),
+                require_runs: false,
+                max_timeout_secs: MAX_TIMEOUT_SECS,
+            }
+        };
         match self {
             Interp::Python => Ok(base(
                 SentinelStyle::Print,
@@ -215,6 +236,20 @@ impl Interp {
                 cfg.max_timeout_secs = MAX_TORCH_TIMEOUT_SECS;
                 Ok(cfg)
             }
+            Interp::Grid => Ok(base(
+                SentinelStyle::Print,
+                PromptStyle::None,
+                "python3",
+                vec!["-i".into(), "-q".into(), "-B".into()],
+                false,
+            )),
+            Interp::Torus => Ok(base(
+                SentinelStyle::Display,
+                PromptStyle::Chibi,
+                "torus-repl",
+                vec![],
+                false,
+            )),
             Interp::Cad => {
                 // Python again (same sentinel protocol), the cad closure,
                 // no GPU. Models go to <runs>/cad: required, like torch.
@@ -324,7 +359,8 @@ impl PromptStyle {
                         if let Some(rest) = l.strip_prefix('[') {
                             if let Some(close) = rest.find(']') {
                                 let digits = &rest[..close];
-                                if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                                if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+                                {
                                     let after = &rest[close + 1..];
                                     if let Some(after) = after.strip_prefix("> ") {
                                         l = after;
@@ -411,11 +447,16 @@ fn parse_args(arguments_json: &str) -> Result<(Interp, Backend, ReplArgs), Strin
 /// Args for a `gpu:<interp>` effect. The effect name already says
 /// which interpreter runs, so the gpu schemas only require `input`:
 /// fill in `interp` when the model (correctly) leaves it out.
-fn parse_gpu_args(arguments_json: &str, interp: &str) -> Result<(Interp, Backend, ReplArgs), String> {
+fn parse_gpu_args(
+    arguments_json: &str,
+    interp: &str,
+) -> Result<(Interp, Backend, ReplArgs), String> {
     let mut value: serde_json::Value = serde_json::from_str(arguments_json)
         .map_err(|e| format!("gpu:{interp}: arguments must be a JSON object with 'input': {e}"))?;
     let Some(obj) = value.as_object_mut() else {
-        return Err(format!("gpu:{interp}: arguments must be a JSON object with 'input'"));
+        return Err(format!(
+            "gpu:{interp}: arguments must be a JSON object with 'input'"
+        ));
     };
     obj.entry("interp").or_insert_with(|| interp.into());
     parse_args(&value.to_string()).map_err(|e| e.replacen("repl:", &format!("gpu:{interp}:"), 1))
@@ -459,7 +500,11 @@ impl SessionIo {
         // stderr WITHOUT newlines, so they glue together into
         // ">>> ...>>> " strings. They are protocol noise, not output:
         // strip every occurrence before deciding stderr has content.
-        let err = err.replace(">>> ", "").replace("... ", "").replace(">>>", "").replace("...", "");
+        let err = err
+            .replace(">>> ", "")
+            .replace("... ", "")
+            .replace(">>>", "")
+            .replace("...", "");
         let err = err.trim();
         if !err.is_empty() {
             if !out.is_empty() {
@@ -503,7 +548,10 @@ pub struct ReplSession {
 impl ReplSession {
     /// Spawn the interpreter inside a fresh bubblewrap sandbox with the
     /// toolchain closure bound and stdout merged with stderr.
-    async fn spawn(config: &SessionConfig, places: &crate::places::Places) -> Result<ReplSession, String> {
+    async fn spawn(
+        config: &SessionConfig,
+        places: &crate::places::Places,
+    ) -> Result<ReplSession, String> {
         if std::env::var("LLUNG_SANDBOX").as_deref() == Ok("off") {
             return Err("repl: LLUNG_SANDBOX=off is not supported for repl sessions (they need persistent pipes)".into());
         }
@@ -683,7 +731,9 @@ impl ReplSession {
         }
         if let Err(e) = self.stdin.write_all(payload.as_bytes()).await {
             self.dead = true;
-            return Err(format!("repl: writing to interpreter: {e} (session is dead)"));
+            return Err(format!(
+                "repl: writing to interpreter: {e} (session is dead)"
+            ));
         }
         let _ = self.stdin.flush().await;
         self.in_flight = true;
@@ -791,7 +841,9 @@ impl ReplSession {
 fn shell_join(args: &[String]) -> String {
     args.iter()
         .map(|a| {
-            if a.chars().all(|c| c.is_ascii_alphanumeric() || "-_=./+".contains(c)) {
+            if a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_=./+".contains(c))
+            {
                 a.clone()
             } else {
                 format!("'{}'", a.replace('\'', "'\\''"))
@@ -858,7 +910,11 @@ impl ReplManager {
             interrupted = true;
         }
         let mut restarted = false;
-        if self.sessions.get(&key).is_some_and(|s| s.generation != places.generation) {
+        if self
+            .sessions
+            .get(&key)
+            .is_some_and(|s| s.generation != places.generation)
+        {
             if let Some(mut stale) = self.sessions.remove(&key) {
                 stale.kill().await;
             }
@@ -925,6 +981,7 @@ fn config_default_session(config: &SessionConfig) -> String {
         "chibi-scheme" => "chibi".into(),
         "futhark" => "futhark".into(),
         "torch-python" => "torch".into(),
+        "torus-repl" => "torus".into(),
         "cad-python" => "cad".into(),
         other => other.into(),
     }
@@ -1131,7 +1188,10 @@ done
             .evaluate("tester", &config, &fake_args("more", "s1", 10))
             .await
             .expect("turn 2");
-        assert_eq!(out2, "result 2", "state must persist across turns: {out2:?}");
+        assert_eq!(
+            out2, "result 2",
+            "state must persist across turns: {out2:?}"
+        );
 
         // A named second session is independent state.
         let out3 = mgr
@@ -1199,9 +1259,11 @@ done
             eprintln!("python3 not on PATH; skipping");
             return;
         }
-        let (interp, backend, mut args) =
-            parse_args(&serde_json::json!({"interp": "python", "input": "x = 41", "timeout_secs": 15}).to_string())
-                .unwrap();
+        let (interp, backend, mut args) = parse_args(
+            &serde_json::json!({"interp": "python", "input": "x = 41", "timeout_secs": 15})
+                .to_string(),
+        )
+        .unwrap();
         let config = SessionConfig::for_interp(interp, backend).unwrap();
         manager()
             .lock()
@@ -1217,7 +1279,11 @@ done
             .await
             .expect("read x");
         assert_eq!(out.trim(), "42", "state must persist: {out:?}");
-        manager().lock().await.kill_session("test-python:python").await;
+        manager()
+            .lock()
+            .await
+            .kill_session("test-python:python")
+            .await;
     }
 
     /// Inputs run as whole modules: a dedented line straight after a
@@ -1245,7 +1311,10 @@ done
             .await
             .expect("block then dedent");
         assert!(out.contains("after the block: ok \"γ\""), "{out:?}");
-        assert!(out.trim_end().ends_with('6'), "last expression echoed: {out:?}");
+        assert!(
+            out.trim_end().ends_with('6'),
+            "last expression echoed: {out:?}"
+        );
         assert!(!out.contains("SyntaxError"), "{out:?}");
         args.input = "def f():\n    return 1 / 0\n\nf()".into();
         let out = manager()
@@ -1255,9 +1324,19 @@ done
             .await
             .expect("traceback is output, not a tool error");
         assert!(out.contains("ZeroDivisionError"), "{out:?}");
-        assert!(out.contains("<input>"), "points at the user's code: {out:?}");
-        assert!(!out.contains("__llung_run"), "the runner frame is hidden: {out:?}");
-        manager().lock().await.kill_session("test-pymod:module").await;
+        assert!(
+            out.contains("<input>"),
+            "points at the user's code: {out:?}"
+        );
+        assert!(
+            !out.contains("__llung_run"),
+            "the runner frame is hidden: {out:?}"
+        );
+        manager()
+            .lock()
+            .await
+            .kill_session("test-pymod:module")
+            .await;
     }
 
     #[tokio::test]
@@ -1286,7 +1365,11 @@ done
             .await
             .expect("read y");
         assert_eq!(out.trim(), "10", "got: {out:?}");
-        manager().lock().await.kill_session("test-chibi:chibi").await;
+        manager()
+            .lock()
+            .await
+            .kill_session("test-chibi:chibi")
+            .await;
     }
 
     #[tokio::test]
@@ -1325,29 +1408,45 @@ done
             .await
             .expect("call f");
         assert!(out.contains('2'), "42 as i32 starts with 2: {out:?}");
-        manager().lock().await.kill_session("test-futhark:futhark").await;
+        manager()
+            .lock()
+            .await
+            .kill_session("test-futhark:futhark")
+            .await;
     }
 
     #[tokio::test]
     async fn arg_parsing_and_unknown_names() {
         let (interp, backend, args) = parse_args(
-            &serde_json::json!({"interp": "futhark", "input": "1", "backend": "opencl"}).to_string(),
+            &serde_json::json!({"interp": "futhark", "input": "1", "backend": "opencl"})
+                .to_string(),
         )
         .unwrap();
         assert_eq!(interp, Interp::Futhark);
         assert_eq!(backend, Backend::OpenCl);
         assert_eq!(args.timeout_secs, None, "default filled at evaluate time");
         // Missing input is a schema error.
-        assert!(parse_args(&serde_json::json!({"interp": "python"}).to_string())
-            .unwrap_err()
-            .contains("input"));
-        assert!(Interp::parse("cobol").unwrap_err().contains("unknown interpreter"));
-        assert!(Backend::parse("metal").unwrap_err().contains("unknown backend"));
+        assert!(
+            parse_args(&serde_json::json!({"interp": "python"}).to_string())
+                .unwrap_err()
+                .contains("input")
+        );
+        assert!(
+            Interp::parse("cobol")
+                .unwrap_err()
+                .contains("unknown interpreter")
+        );
+        assert!(
+            Backend::parse("metal")
+                .unwrap_err()
+                .contains("unknown backend")
+        );
         // Torch parses under all its aliases and never routes through
         // the plain repl executor.
         assert_eq!(Interp::parse("torch").unwrap(), Interp::Torch);
         // gpu:torch's schema requires only `input`: interp is implied.
-        let (interp, _, args) = parse_gpu_args(r#"{"input":"1+1","session":"train"}"#, "torch").unwrap();
+        let (interp, _, args) =
+            parse_gpu_args(r#"{"input":"1+1","session":"train"}"#, "torch").unwrap();
         assert_eq!(interp, Interp::Torch);
         assert_eq!(args.session.as_deref(), Some("train"));
         let (interp, _, _) = parse_gpu_args(r#"{"input":"1"}"#, "futhark").unwrap();
@@ -1355,14 +1454,24 @@ done
         // An explicit mismatching interp is kept (and refused by run_gpu).
         let (interp, _, _) = parse_gpu_args(r#"{"input":"1","interp":"python"}"#, "torch").unwrap();
         assert_eq!(interp, Interp::Python);
-        assert!(parse_gpu_args(r#"{"session":"x"}"#, "torch").unwrap_err().contains("gpu:torch"));
+        assert!(
+            parse_gpu_args(r#"{"session":"x"}"#, "torch")
+                .unwrap_err()
+                .contains("gpu:torch")
+        );
         assert_eq!(Interp::parse("pytorch").unwrap(), Interp::Torch);
         assert_eq!(Interp::parse("python-torch").unwrap(), Interp::Torch);
         assert_eq!(Interp::Torch.default_session(), "torch");
-        assert!(run("tester", &serde_json::json!({"interp": "torch", "input": "1"}).to_string(), &crate::places::current())
+        assert!(
+            run(
+                "tester",
+                &serde_json::json!({"interp": "torch", "input": "1"}).to_string(),
+                &crate::places::current()
+            )
             .await
             .unwrap_err()
-            .contains("gpu:torch"));
+            .contains("gpu:torch")
+        );
     }
 
     /// Phase 0 acceptance (RESEARCH-HARNESS-PLAN.md 0.1): a torch REPL
@@ -1388,16 +1497,23 @@ done
             .evaluate("test-torch", &config, &args)
             .await
             .expect("import torch on GPU");
-        assert!(out.contains("dev cuda"), "the iGPU must be visible inside the sandbox: {out:?}");
+        assert!(
+            out.contains("dev cuda"),
+            "the iGPU must be visible inside the sandbox: {out:?}"
+        );
         // State persists: x is still there; matmul on the iGPU.
-        args.input = "y = x @ torch.ones(8, 8, device=dev); print('matmul_sum', y.sum().item())".into();
+        args.input =
+            "y = x @ torch.ones(8, 8, device=dev); print('matmul_sum', y.sum().item())".into();
         let out = manager()
             .lock()
             .await
             .evaluate("test-torch", &config, &args)
             .await
             .expect("matmul");
-        assert!(out.contains("matmul_sum 0.0"), "8x0 @ 8x1 must sum to 0: {out:?}");
+        assert!(
+            out.contains("matmul_sum 0.0"),
+            "8x0 @ 8x1 must sum to 0: {out:?}"
+        );
         // Triton's cache must outlive the session (HOME is a tmpfs):
         // it lives in the runs dir, with autotune results persisted.
         args.input = "import os; print('triton_cache', os.environ['TRITON_CACHE_DIR'].startswith(os.environ['LLUNG_RUNS_DIR']), os.environ['TRITON_CACHE_AUTOTUNING'])".into();
@@ -1445,7 +1561,11 @@ done
             .await
             .expect("prefix kernels in the sandbox");
         assert!(out.contains("prefix_err True True"), "{out:?}");
-        manager().lock().await.kill_session("test-prefix:prefix").await;
+        manager()
+            .lock()
+            .await
+            .kill_session("test-prefix:prefix")
+            .await;
     }
 
     #[test]
@@ -1457,7 +1577,10 @@ done
         assert!(cfg.require_runs, "models are written under <runs>/cad");
         assert_eq!(cfg.deps, &["cad-python"]);
         let c = cfg.args.iter().position(|a| a == "-c").expect("-c prelude");
-        assert!(cfg.args.contains(&"-i".to_string()), "stays interactive after the prelude");
+        assert!(
+            cfg.args.contains(&"-i".to_string()),
+            "stays interactive after the prelude"
+        );
         assert!(cfg.args[c + 1].contains("from build123d import *"));
         assert!(cfg.args[c + 1].contains("from llung_cad import *"));
         assert_eq!(config_default_session(&cfg), "cad");
@@ -1473,10 +1596,14 @@ done
         let err = parse_cad_args(r#"{"session":"x"}"#).unwrap_err();
         assert!(err.starts_with("cad:"), "{err}");
         let places = crate::places::Places::fixed("/tmp", "/tmp", vec![]);
-        let err = run("a", r#"{"interp":"cad","input":"1"}"#, &places).await.unwrap_err();
+        let err = run("a", r#"{"interp":"cad","input":"1"}"#, &places)
+            .await
+            .unwrap_err();
         assert!(err.contains("cad tool"), "{err}");
         // The cad tool runs nothing but the cad interpreter.
-        let err = run_cad("a", r#"{"interp":"python","input":"1"}"#, &places).await.unwrap_err();
+        let err = run_cad("a", r#"{"interp":"python","input":"1"}"#, &places)
+            .await
+            .unwrap_err();
         assert!(err.contains("only runs the cad interpreter"), "{err}");
     }
 
@@ -1515,7 +1642,10 @@ done
         // 80*50*30 - 76*46*28 shell, minus a 12 mm hole through a 2 mm wall.
         assert!(out.contains("VOL 21886"), "{out}");
         for ext in ["stl", "step", "png", "json"] {
-            assert!(runs.join("cad").join(format!("box.{ext}")).is_file(), "box.{ext} missing: {out}");
+            assert!(
+                runs.join("cad").join(format!("box.{ext}")).is_file(),
+                "box.{ext} missing: {out}"
+            );
         }
         // Same session: the mesh path on the STL just written.
         let out = run_cad(
@@ -1532,28 +1662,57 @@ done
         .expect("mesh cut");
         assert!(out.contains("manifold: NoError"), "{out}");
         // The full path, not just the file name (models mistype paths).
-        assert!(out.contains(&format!("loaded {}", runs.join("cad/box.stl").display())), "{out}");
+        assert!(
+            out.contains(&format!("loaded {}", runs.join("cad/box.stl").display())),
+            "{out}"
+        );
         // save() announces its preview for the harness to attach.
         assert!(
-            out.contains(&format!("[llung:image {}]", runs.join("cad/box_slot.png").display())),
+            out.contains(&format!(
+                "[llung:image {}]",
+                runs.join("cad/box_slot.png").display()
+            )),
             "{out}"
         );
         // A 20x8 slot through the 2 mm end wall: 320 mm³ less.
         assert!(out.contains("CUT 21566 True"), "{out}");
         assert!(runs.join("cad/box_slot.png").is_file());
         assert!(
-            std::fs::metadata(runs.join("cad/box_slot.png")).unwrap().len() <= 480_000,
+            std::fs::metadata(runs.join("cad/box_slot.png"))
+                .unwrap()
+                .len()
+                <= 480_000,
             "previews fit a model attachment"
         );
         // A guessed helper gets a hint listing the real ones.
-        let out = run_cad("test-cad", &call("cad_render(m)"), &places).await.expect("name error is output");
+        let out = run_cad("test-cad", &call("cad_render(m)"), &places)
+            .await
+            .expect("name error is output");
         assert!(out.contains("NameError"), "{out}");
-        assert!(out.contains("hint: 'cad_render' does not exist. Did you mean: render"), "{out}");
-        assert!(out.contains("mesh_cut") && out.contains("cad_help()"), "{out}");
+        assert!(
+            out.contains("hint: 'cad_render' does not exist. Did you mean: render"),
+            "{out}"
+        );
+        assert!(
+            out.contains("mesh_cut") && out.contains("cad_help()"),
+            "{out}"
+        );
         // render() on its own announces its image too.
-        let out = run_cad("test-cad", &call("p = render(m, 'look', views=('iso',))"), &places).await.unwrap();
-        assert!(out.contains("[llung:image ") && out.contains("look.png]"), "{out}");
-        assert!(!runs.join("cad/box_slot.step").exists(), "meshes have no STEP");
+        let out = run_cad(
+            "test-cad",
+            &call("p = render(m, 'look', views=('iso',))"),
+            &places,
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.contains("[llung:image ") && out.contains("look.png]"),
+            "{out}"
+        );
+        assert!(
+            !runs.join("cad/box_slot.step").exists(),
+            "meshes have no STEP"
+        );
         manager().lock().await.kill_session("test-cad:test").await;
         std::fs::remove_dir_all(&base).ok();
     }
@@ -1564,7 +1723,10 @@ done
         assert!(cfg.gpu, "torch sessions always spawn in the GPU sandbox");
         assert_eq!(cfg.program, "torch-python");
         assert_eq!(cfg.sentinel, SentinelStyle::Print, "it IS python");
-        assert!(cfg.rw_subdirs.is_empty(), "the runs directory replaced experiments/");
+        assert!(
+            cfg.rw_subdirs.is_empty(),
+            "the runs directory replaced experiments/"
+        );
         assert!(cfg.require_runs, "checkpoints must not silently go nowhere");
         assert!(
             cfg.deps.contains(&"gcc"),
@@ -1625,7 +1787,11 @@ print(r.stdout.strip() or r.stderr[-500:])
             out.contains("triton_ok True"),
             "custom triton kernels must compile and run in the sandbox: {out:?}"
         );
-        manager().lock().await.kill_session("test-torch:triton").await;
+        manager()
+            .lock()
+            .await
+            .kill_session("test-torch:triton")
+            .await;
         // Fixture cleanup (host side; the runs bind is rw).
         let _ = std::fs::remove_dir_all(crate::places::current().runs().join("triton-smoke"));
     }
@@ -1697,7 +1863,11 @@ print(r.stdout.strip() or r.stderr[-500:])
             out.contains("trace-bytes"),
             "external data must be streamable in the sandbox: {out:?}"
         );
-        manager().lock().await.kill_session("test-robind:python").await;
+        manager()
+            .lock()
+            .await
+            .kill_session("test-robind:python")
+            .await;
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1719,11 +1889,20 @@ print(r.stdout.strip() or r.stderr[-500:])
         let mut v2 = v1.clone();
         v2.generation = 8;
         let mut mgr = ReplManager::default();
-        let a = mgr.evaluate_in("gen", &config, &fake_args("x", "s", 10), &v1).await.unwrap();
+        let a = mgr
+            .evaluate_in("gen", &config, &fake_args("x", "s", 10), &v1)
+            .await
+            .unwrap();
         assert_eq!(a.trim(), "result 1");
-        let b = mgr.evaluate_in("gen", &config, &fake_args("x", "s", 10), &v1).await.unwrap();
+        let b = mgr
+            .evaluate_in("gen", &config, &fake_args("x", "s", 10), &v1)
+            .await
+            .unwrap();
         assert_eq!(b.trim(), "result 2", "same generation: same session");
-        let c = mgr.evaluate_in("gen", &config, &fake_args("x", "s", 10), &v2).await.unwrap();
+        let c = mgr
+            .evaluate_in("gen", &config, &fake_args("x", "s", 10), &v2)
+            .await
+            .unwrap();
         assert!(c.starts_with(RESTART_NOTE), "{c}");
         assert!(c.ends_with("result 1"), "fresh interpreter: {c}");
         mgr.kill_session("gen:s").await;
@@ -1734,9 +1913,6 @@ print(r.stdout.strip() or r.stderr[-500:])
     fn shell_join_quotes() {
         assert_eq!(shell_join(&["a".into(), "b-c".into()]), "a b-c");
         assert_eq!(shell_join(&["it's".into()]), "'it'\\''s'");
-        assert_eq!(
-            shell_join(&["--backend=opencl".into()]),
-            "--backend=opencl"
-        );
+        assert_eq!(shell_join(&["--backend=opencl".into()]), "--backend=opencl");
     }
 }
