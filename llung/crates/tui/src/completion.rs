@@ -288,22 +288,8 @@ fn split_path(raw: &str) -> Option<(String, String, &str)> {
 
 /// `.`, `..`, `./…`, `../…`: a path explicitly relative to the
 /// launch directory (pi-style `@./src/main.rs`).
-pub fn is_cwd_relative(raw: &str) -> bool {
-    matches!(raw, "." | "..") || raw.starts_with("./") || raw.starts_with("../")
-}
-
-/// Resolve a cwd-relative path (see [`is_cwd_relative`]) to an absolute
-/// one; anything else is only `~`-expanded. Agents and tools may run
-/// with a different working directory, so `./x` must not leak through.
-pub fn absolutize_cwd(raw: &str) -> String {
-    if is_cwd_relative(raw)
-        && let Ok(cwd) = std::env::current_dir()
-    {
-        let p = cwd.join(raw);
-        return p.canonicalize().unwrap_or(p).to_string_lossy().into_owned();
-    }
-    shellexpand::tilde(raw).into_owned()
-}
+/// (Moved to `llung_client::paths` in B1; re-exported for the picker.)
+pub use llung_client::paths::{absolutize_cwd, is_cwd_relative};
 
 /// 950 → "950B", 3456 → "3.5kB", 1_234_567 → "1.2MB".
 fn human_size(n: u64) -> String {
