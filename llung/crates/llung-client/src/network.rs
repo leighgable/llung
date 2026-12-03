@@ -17,7 +17,27 @@ use util::{should_dial_for_mesh, MESH_TARGET};
 impl ClientCore {
     // ── B1 slice 6: event reduction ──
 
-    pub fn handle_presence(&mut self, sender: PeerId, presence: PresenceMessage) {
+    pub fn handle_presence(&mut self, db: &Database, sender: PeerId, presence: PresenceMessage) {
+        // Plan C2: verify any device cert before trusting it, and cache
+        // it so our agents can map this remote machine to its being
+        // (C1's remote-device authorization). A cert that fails
+        // verification is ignored entirely — never cached.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mut cert_valid_for_own_being = false;
+        if let Some(cert) = &presence.device_cert {
+            if cert.verify(now).is_ok()
+                && cert.machine_peer_id() == presence.machine_id.to_base58()
+                && !db.device_is_revoked(cert.machine_peer_id()).unwrap_or(true)
+            {
+                let _ = db.device_cert_save(cert);
+                cert_valid_for_own_being = !self.self_being_id.is_empty()
+                    && cert.being_id() == self.self_being_id;
+            }
+        }
+
         // Key by being_id if your PresenceMessage has it, otherwise by peer_id
         let key = if presence.being_id.is_empty() {
             sender.to_base58()
@@ -43,9 +63,11 @@ impl ClientCore {
         // devices (over direct, hole-punched, or relay-circuit paths).
         // Own devices always get dialed, mesh rules don't apply.
         let their_machine = presence.machine_id.to_base58();
-        let is_own_device = !self.self_being_id.is_empty()
-            && presence.being_id == self.self_being_id
-            && their_machine != self.peer_id;
+        // Plan C2: an "own device" must present a VALID being-signed cert
+        // for our being — not merely claim our being_id in presence
+        // (which any peer could forge). No cert / bad cert → treated as a
+        // stranger (mesh rules), never auto-dialed as our own device.
+        let is_own_device = cert_valid_for_own_being && their_machine != self.peer_id;
         if is_own_device {
             for addr in &presence.listen_addrs {
                 if self.dialed_self_addrs.insert(addr.clone()) {
@@ -117,7 +139,7 @@ impl ClientCore {
                 }
 
                 if let Ok(presence) = serde_json::from_slice::<PresenceMessage>(&data) {
-                    self.handle_presence(sender, presence);
+                    self.handle_presence(db, sender, presence);
                     return;
                 }
 
@@ -320,6 +342,13 @@ impl ClientCore {
     pub fn handle_invite(&mut self, sender: PeerId, invite: InvitePayload) {
         let topic_id = invite.topic_id;
 
+        // Plan C3: adopt the topic key the inviter sent (if any) so we
+        // can read and write the private topic, then follow the invite.
+        if !invite.encryption_key.is_empty() {
+            if let Ok(k) = llung_core::network::topic_crypto::TopicKey::from_hex(&invite.encryption_key) {
+                self.set_topic_key(&topic_id, k.0);
+            }
+        }
         // Follow the invite into the new topic.
         self.join_topic(&topic_id);
         self.emit(ClientEvent::TopicJoined { topic: topic_id.clone() });
@@ -389,5 +418,84 @@ impl ClientCore {
             view: ViewDisposition::Render,
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod c2_tests {
+    use super::*;
+    use libp2p::identity::Keypair;
+    use llung_core::config::CoreConfig;
+    use llung_core::identity::being::{BeingKind, BeingStatus, PresenceMessage};
+    use llung_core::identity::device::issue_cert;
+    use llung_core::identity::machine::MachineIdentity;
+    use llung_core::storage::db::Database;
+
+    fn core_with_db(path: &str, self_being: &str) -> ClientCore {
+        let kp = Keypair::generate_ed25519();
+        let machine = MachineIdentity {
+            peer_id: kp.public().to_peer_id(),
+            keypair: kp,
+            device_name: "test".into(),
+            being_id: self_being.to_string(),
+        };
+        let mut core = ClientCore::new(
+            CoreConfig {
+                db_path: path.into(),
+                chat_topic: "t".into(),
+                relays: Vec::new(),
+            },
+            machine,
+        );
+        core.self_being_id = self_being.to_string();
+        core
+    }
+
+    fn presence(machine: PeerId, being_id: &str, cert: Option<llung_core::identity::device::DeviceCert>) -> PresenceMessage {
+        PresenceMessage {
+            being_id: being_id.into(),
+            machine_id: machine,
+            human_name: "other-device".into(),
+            kind: BeingKind::Human,
+            status: BeingStatus::Available,
+            avatar_cid: None,
+            enc_public_key: None,
+            listen_addrs: vec!["/ip4/1.2.3.4/tcp/4001".into()],
+            device_cert: cert,
+        }
+    }
+
+    /// Plan C2: claiming our being_id in presence is NOT enough to be
+    /// treated as our own device — a valid being-signed cert is required.
+    #[test]
+    fn own_device_requires_a_valid_cert_not_a_claim() {
+        let path = std::env::temp_dir().join(format!("llung-c2-presence-{}.db", std::process::id()));
+        let path_str = path.to_str().unwrap().to_string();
+        let (db, _m) = Database::new(&path_str).unwrap();
+
+        let being_kp = Keypair::generate_ed25519();
+        let being_id = being_kp.public().to_peer_id().to_base58();
+        let remote = Keypair::generate_ed25519();
+        let remote_id = remote.public().to_peer_id();
+        let mut core = core_with_db(&path_str, &being_id);
+
+        // Forged: claims our being, no cert → NOT dialed as own device.
+        core.handle_presence(&db, remote_id, presence(remote_id, &being_id, None));
+        assert!(core.dialed_self_addrs.is_empty(), "a bare being_id claim must not be trusted");
+
+        // Valid cert for our being → dialed as own device.
+        let cert = issue_cert(&being_kp, &being_id, &remote_id.to_base58(), 0, None).unwrap();
+        core.handle_presence(&db, remote_id, presence(remote_id, &being_id, Some(cert)));
+        assert!(
+            core.dialed_self_addrs.contains("/ip4/1.2.3.4/tcp/4001"),
+            "a verified own-device cert must be dialed"
+        );
+        // The cert was cached for C1's remote-device mapping.
+        assert_eq!(
+            db.verified_cert_being(&remote_id.to_base58(), 1000).unwrap().as_deref(),
+            Some(being_id.as_str())
+        );
+
+        std::fs::remove_file(&path).ok();
     }
 }

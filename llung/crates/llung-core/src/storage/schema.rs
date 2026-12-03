@@ -171,6 +171,39 @@ pub const CREATE_AGENT_AUTHORIZED_TABLE: &str = "
     );
 ";
 
+// Verified device certificates (plan C2): a being-signed binding of a
+// machine to an account, cached so peers (and our own agents) can map a
+// verified gossipsub author to a being without trusting presence.
+pub const CREATE_DEVICE_CERTS_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS device_certs (
+        machine_peer_id TEXT PRIMARY KEY,
+        being_id TEXT NOT NULL,
+        cert TEXT NOT NULL,
+        verified_at INTEGER NOT NULL
+    );
+";
+
+// Being-signed revocations (plan C2). Kept so a revoked machine stays
+// revoked across restarts; a cert for a revoked machine is never trusted.
+pub const CREATE_DEVICE_REVOCATIONS_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS device_revocations (
+        machine_peer_id TEXT PRIMARY KEY,
+        being_id TEXT NOT NULL,
+        revoke TEXT NOT NULL,
+        revoked_at INTEGER NOT NULL
+    );
+";
+
+// Per-topic symmetric keys (plan C3). A topic with a key is private:
+// its gossipsub payloads are sealed. Absent = public/plaintext topic.
+pub const CREATE_TOPIC_KEYS_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS topic_keys (
+        topic TEXT PRIMARY KEY,
+        key BLOB NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+";
+
 pub const CREATE_MESSAGE_ATTACHMENTS_TABLE: &str = "
     CREATE TABLE IF NOT EXISTS message_attachments (
         message_id TEXT NOT NULL,
@@ -216,6 +249,9 @@ pub fn run_migrations(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch(CREATE_AGENT_INBOX_TABLE)?;
     conn.execute_batch(CREATE_AGENT_SPAWNS_TABLE)?;
     conn.execute_batch(CREATE_AGENT_AUTHORIZED_TABLE)?;
+    conn.execute_batch(CREATE_DEVICE_CERTS_TABLE)?;
+    conn.execute_batch(CREATE_DEVICE_REVOCATIONS_TABLE)?;
+    conn.execute_batch(CREATE_TOPIC_KEYS_TABLE)?;
 
     // Older databases have a `beings` table without the `kind` column.
     let mut stmt = conn.prepare("PRAGMA table_info(beings)")?;

@@ -23,6 +23,7 @@ fn presence(name: &str, peer_id: PeerId) -> PresenceMessage {
         avatar_cid: None,
         enc_public_key: None,
         listen_addrs: Vec::new(),
+        device_cert: None,
     }
 }
 
@@ -167,4 +168,69 @@ async fn two_local_nodes_exchange_topic_messages() {
         }
     }
     assert!(got_reply, "node A never received bob's reply");
+}
+
+/// Plan C3: a keyed (private) topic seals payloads on the wire. Two nodes
+/// that share the key read plaintext; a third node WITHOUT the key sees
+/// only ciphertext it cannot open (and the engine drops it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyed_topic_is_sealed_on_the_wire() {
+    let (tx_a, _rx_a, peer_a) = spawn_node("alice");
+    let (tx_b, mut rx_b, _peer_b) = spawn_node("bob");
+    let (tx_c, mut rx_c, _peer_c) = spawn_node("eve");
+
+    let topic = IdentTopic::new("private-lab");
+    let key = [42u8; 32];
+    for tx in [&tx_a, &tx_b, &tx_c] {
+        tx.send(NetworkCommand::SubscribeTopic { topic: topic.clone() }).await.unwrap();
+    }
+    // A and B are members; C (eve) is not given the key.
+    tx_a.send(NetworkCommand::SetTopicKey { topic: topic.clone(), key }).await.unwrap();
+    tx_b.send(NetworkCommand::SetTopicKey { topic: topic.clone(), key }).await.unwrap();
+
+    // Wire A → B (same-process dial, like the TUI + agent).
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    tx_a.send(NetworkCommand::GetListenAddrs { responder: resp_tx }).await.unwrap();
+    for addr in resp_rx.await.unwrap() {
+        tx_b.send(NetworkCommand::Dial { multiaddr: addr.clone() }).await.unwrap();
+        tx_c.send(NetworkCommand::Dial { multiaddr: addr }).await.unwrap();
+    }
+
+    let secret = b"the launch codes are 1234";
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut b_got_plain = false;
+    let mut publishes = 0;
+    while !b_got_plain && tokio::time::Instant::now() < deadline {
+        publishes += 1;
+        tx_a.send(NetworkCommand::PublishMessage {
+            topic: topic.clone(),
+            contents: secret.to_vec(),
+        }).await.unwrap();
+
+        let wait = tokio::time::sleep(Duration::from_secs(2));
+        tokio::pin!(wait);
+        loop {
+            tokio::select! {
+                _ = &mut wait => break,
+                maybe = rx_b.recv() => {
+                    if let Some(NetworkEvent::MessageReceived { data, author, .. }) = maybe {
+                        if data == secret {
+                            assert_eq!(author, Some(peer_a));
+                            b_got_plain = true;
+                            break;
+                        }
+                    }
+                }
+                // Eve must NEVER see the plaintext: her engine has no key,
+                // so it drops the sealed payload (no event) — or, if any
+                // raw bytes ever leak, they must not equal the secret.
+                maybe = rx_c.recv() => {
+                    if let Some(NetworkEvent::MessageReceived { data, .. }) = maybe {
+                        assert_ne!(data, secret, "eve must not read the private topic");
+                    }
+                }
+            }
+        }
+    }
+    assert!(b_got_plain, "member B never read the sealed message after {publishes} publishes");
 }

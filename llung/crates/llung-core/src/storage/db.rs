@@ -210,6 +210,17 @@ impl Database {
     /// agent's allowlist with it. Filters on `kind = 'human'` rather than
     /// taking `load_being`'s first row, because every locally spawned
     /// agent is also a row in `beings`.
+    /// The being's ed25519 keypair (from `beings.secret_key`), if this
+    /// device holds it. Only the founding device does (key custody, plan
+    /// C2); paired devices have no being secret and get `None`.
+    pub fn load_being_keypair(&self, being_id: &str) -> Result<Option<Keypair>> {
+        let row: Option<Vec<u8>> = self.conn.query_row(
+            "SELECT secret_key FROM beings WHERE being_id = ?1",
+            params![being_id], |r| r.get::<_, Vec<u8>>(0),
+        ).optional()?;
+        Ok(row.and_then(|b| Keypair::from_protobuf_encoding(&b).ok()))
+    }
+
     pub fn owner_being_id(&self) -> Result<Option<String>> {
         self.conn
             .query_row(
@@ -873,6 +884,104 @@ impl Database {
         rows.collect()
     }
 
+    // ── device certificates (plan C2) ──
+
+    /// Cache a verified device cert (call only after `DeviceCert::verify`
+    /// succeeded). Upserts by machine.
+    pub fn device_cert_save(&self, cert: &crate::identity::device::DeviceCert) -> Result<()> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        let json = serde_json::to_string(cert).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.conn.execute(
+            "INSERT INTO device_certs (machine_peer_id, being_id, cert, verified_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(machine_peer_id) DO UPDATE SET being_id = excluded.being_id,
+               cert = excluded.cert, verified_at = excluded.verified_at",
+            params![cert.machine_peer_id(), cert.being_id(), json, now],
+        )?;
+        Ok(())
+    }
+
+    /// Record a verified revocation (call after `DeviceRevoke::verify`).
+    pub fn device_revoke_save(&self, rev: &crate::identity::device::DeviceRevoke) -> Result<()> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        let json = serde_json::to_string(rev).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.conn.execute(
+            "INSERT INTO device_revocations (machine_peer_id, being_id, revoke, revoked_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(machine_peer_id) DO UPDATE SET being_id = excluded.being_id,
+               revoke = excluded.revoke, revoked_at = excluded.revoked_at",
+            params![rev.machine_peer_id, rev.being_id, json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn device_is_revoked(&self, machine_peer_id: &str) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM device_revocations WHERE machine_peer_id = ?1",
+            params![machine_peer_id], |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The being a machine belongs to via a CACHED, still-valid,
+    /// non-revoked certificate — the C2 mapping for remote devices the
+    /// local `machines` table does not know. `now` is unix seconds.
+    /// Returns None when there is no cert, it is expired, or revoked.
+    pub fn verified_cert_being(&self, machine_peer_id: &str, now: i64) -> Result<Option<String>> {
+        if self.device_is_revoked(machine_peer_id)? {
+            return Ok(None);
+        }
+        let row: Option<String> = self.conn.query_row(
+            "SELECT cert FROM device_certs WHERE machine_peer_id = ?1",
+            params![machine_peer_id], |r| r.get::<_, String>(0),
+        ).optional()?;
+        let Some(json) = row else { return Ok(None) };
+        let Ok(cert) = serde_json::from_str::<crate::identity::device::DeviceCert>(&json) else {
+            return Ok(None);
+        };
+        if cert.verify(now).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(cert.being_id().to_string()))
+    }
+
+    // ── per-topic keys (plan C3) ──
+
+    /// Store (or replace) a topic's symmetric key. A topic with a key is
+    /// private; its gossipsub payloads are sealed.
+    pub fn topic_key_save(&self, topic: &str, key: &[u8; 32]) -> Result<()> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        self.conn.execute(
+            "INSERT INTO topic_keys (topic, key, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(topic) DO UPDATE SET key = excluded.key",
+            params![topic, key.to_vec(), now],
+        )?;
+        Ok(())
+    }
+
+    pub fn topic_key_load(&self, topic: &str) -> Result<Option<[u8; 32]>> {
+        let row: Option<Vec<u8>> = self.conn.query_row(
+            "SELECT key FROM topic_keys WHERE topic = ?1",
+            params![topic], |r| r.get::<_, Vec<u8>>(0),
+        ).optional()?;
+        Ok(row.and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok()))
+    }
+
+    /// Every (topic, key) we hold — pushed to the network engine at
+    /// startup so it can seal/open the topics we are members of.
+    pub fn topic_keys_all(&self) -> Result<Vec<(String, [u8; 32])>> {
+        let mut stmt = self.conn.prepare("SELECT topic, key FROM topic_keys")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (topic, key) = row?;
+            if let Ok(k) = <[u8; 32]>::try_from(key.as_slice()) {
+                out.push((topic, k));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn agent_spawn_delete(&self, name: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM agent_spawns WHERE name = ?1", [name])?;
@@ -1055,6 +1164,50 @@ mod tests {
         db.agent_spawn_delete("scout").unwrap();
         assert!(db.agent_spawn_load_all().unwrap().is_empty());
 
+        std::fs::remove_file(&path).ok();
+    }
+    #[test]
+    fn device_cert_cache_maps_verified_non_revoked_machine() {
+        use crate::identity::device::{issue_cert, issue_revoke};
+        let path = temp_db_path("c2cert");
+        let (db, _m) = Database::new(&path).unwrap();
+        let bk = Keypair::generate_ed25519();
+        let bid = bk.public().to_peer_id().to_base58();
+        let machine = Keypair::generate_ed25519().public().to_peer_id().to_base58();
+
+        // No cert yet → no mapping.
+        assert_eq!(db.verified_cert_being(&machine, 1500).unwrap(), None);
+
+        let cert = issue_cert(&bk, &bid, &machine, 1000, Some(2000)).unwrap();
+        db.device_cert_save(&cert).unwrap();
+        assert_eq!(db.verified_cert_being(&machine, 1500).unwrap().as_deref(), Some(bid.as_str()));
+        // Expired → no mapping.
+        assert_eq!(db.verified_cert_being(&machine, 2500).unwrap(), None);
+
+        // Revoke → no mapping even within the validity window.
+        let rev = issue_revoke(&bk, &bid, &machine, 1200).unwrap();
+        db.device_revoke_save(&rev).unwrap();
+        assert!(db.device_is_revoked(&machine).unwrap());
+        assert_eq!(db.verified_cert_being(&machine, 1500).unwrap(), None);
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn topic_keys_round_trip() {
+        let path = temp_db_path("c3keys");
+        let (db, _m) = Database::new(&path).unwrap();
+        assert_eq!(db.topic_key_load("lab").unwrap(), None);
+        let k = [9u8; 32];
+        db.topic_key_save("lab", &k).unwrap();
+        assert_eq!(db.topic_key_load("lab").unwrap(), Some(k));
+        // Replace.
+        let k2 = [3u8; 32];
+        db.topic_key_save("lab", &k2).unwrap();
+        assert_eq!(db.topic_key_load("lab").unwrap(), Some(k2));
+        db.topic_key_save("other", &k).unwrap();
+        let all = db.topic_keys_all().unwrap();
+        assert_eq!(all.len(), 2);
         std::fs::remove_file(&path).ok();
     }
 }

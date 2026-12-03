@@ -901,7 +901,22 @@ fn admit(ctx: &mut AgentLoopContext, event: NetworkEvent) -> Option<Admitted> {
             tracing::warn!("could not map a message author to a being: {e}");
             None
         })
-        .map(|being| being.being_id);
+        .map(|being| being.being_id)
+        // Plan C2: the local `machines` table only knows THIS host's
+        // devices. A remote device of the same account (a paired phone /
+        // laptop) is mapped through a verified, non-revoked device cert
+        // cached from presence — still cryptographically verified, never
+        // self-reported. This is what lets the owner's other devices drive
+        // the agent (the M2.5 scenario).
+        .or_else(|| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            ctx.db
+                .verified_cert_being(&author.to_base58(), now)
+                .unwrap_or(None)
+        });
     // Our own traffic never triggers a turn. This replaces the old
     // `sender.to_base58() == ctx.self_being_id` check, which compared a
     // MACHINE peer id with a BEING id and therefore never matched.
@@ -4169,6 +4184,41 @@ mod tests {
 
     fn inbound(msg: &ChatMessage, author: libp2p::PeerId) -> NetworkEvent {
         signed(msg, Some(author))
+    }
+
+    /// Plan C2 ↔ C1: the owner's REMOTE device (a machine this host never
+    /// registered locally) can drive the agent once a valid being-signed
+    /// cert for it is cached from presence; without the cert, or once
+    /// revoked, it is refused like any stranger.
+    #[tokio::test]
+    async fn remote_owner_device_authorizes_via_verified_cert() {
+        use llung_core::identity::device::{issue_cert, issue_revoke};
+        let (mut ctx, backend, _rx) = scripted_ctx(vec!["ok".into(), "ok".into(), "ok".into()]);
+        ctx.config.name = "tester".into();
+        // The owner being + its key (the founding device holds the key).
+        let owner_kp = libp2p::identity::Keypair::generate_ed25519();
+        let owner_being = owner_kp.public().to_peer_id().to_base58();
+        ctx.config.authorized = vec![owner_being.clone()];
+        // A remote machine NOT in the local machines table.
+        let remote = libp2p::identity::Keypair::generate_ed25519();
+        let remote_id = remote.public().to_peer_id();
+        assert!(ctx.db.get_being_by_peer_id(&remote_id).unwrap().is_none());
+
+        // No cert yet → refused.
+        handle_event(&mut ctx, inbound(&human_msg("t", "owner", "@tester hi"), remote_id)).await;
+        assert!(backend.prompts().is_empty(), "remote device without a cert must be refused");
+
+        // Cache a valid cert (as handle_presence would after verifying).
+        let cert = issue_cert(&owner_kp, &owner_being, &remote_id.to_base58(), 0, None).unwrap();
+        ctx.db.device_cert_save(&cert).unwrap();
+        handle_event(&mut ctx, inbound(&human_msg("t", "owner", "@tester hi"), remote_id)).await;
+        assert_eq!(backend.prompts().len(), 1, "a verified remote owner device earns a turn");
+
+        // Revoke → refused again.
+        let rev = issue_revoke(&owner_kp, &owner_being, &remote_id.to_base58(), 0).unwrap();
+        ctx.db.device_revoke_save(&rev).unwrap();
+        handle_event(&mut ctx, inbound(&human_msg("t", "owner", "@tester hi"), remote_id)).await;
+        assert_eq!(backend.prompts().len(), 1, "a revoked device must not earn another turn");
     }
 
     // ── Plan C1: sender authorization for agent turns ────────────────

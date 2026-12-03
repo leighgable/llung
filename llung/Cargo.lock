@@ -4041,6 +4041,7 @@ dependencies = [
 name = "llung-core"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
  "cid",
  "crypto_box",
  "dirs 5.0.1",

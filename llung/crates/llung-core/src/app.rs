@@ -196,12 +196,37 @@ impl LlungApp {
     ) -> Result<(Self, mpsc::Receiver<NetworkEvent>), Box<dyn std::error::Error>> {
         let local_peer_id = machine.peer_id;
 
-        // Publish our DM encryption key so peers can send us invites.
-        let enc_public_key = config
+        // Publish our DM encryption key so peers can send us invites,
+        // and (plan C2) a self-signed device cert IF this device holds the
+        // being key. Only the founding device does; paired devices carry
+        // a cert issued to them instead (see identity::device).
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let (enc_public_key, device_cert) = config
             .db_path
             .to_str()
             .and_then(|p| crate::storage::db::Database::open(p).ok())
-            .and_then(|db| db.get_human_enc_public_key().ok().flatten());
+            .map(|db| {
+                let enc = db.get_human_enc_public_key().ok().flatten();
+                let cert = db
+                    .load_being_keypair(&being.being_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|bk| {
+                        crate::identity::device::issue_cert(
+                            &bk,
+                            &being.being_id,
+                            &machine.peer_id.to_base58(),
+                            now,
+                            None,
+                        )
+                        .ok()
+                    });
+                (enc, cert)
+            })
+            .unwrap_or((None, None));
 
         let local_presence = PresenceMessage {
             being_id: being.being_id.clone(),
@@ -215,6 +240,7 @@ impl LlungApp {
             // fills live listeners + relay-circuit addrs on every
             // heartbeat.
             listen_addrs: Vec::new(),
+            device_cert,
         };
 
         let dns = dns::system(dns::DEFAULT_WAIT).await;

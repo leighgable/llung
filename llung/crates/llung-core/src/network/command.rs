@@ -24,6 +24,15 @@ pub enum NetworkCommand {
     SubscribeTopic {
         topic: IdentTopic,
     },
+    /// Install a per-topic symmetric key (plan C3). The engine seals
+    /// every payload it publishes to this topic and opens every payload
+    /// it receives; a topic without a key stays plaintext. The client
+    /// sends this at startup (from the DB) and whenever an invite or
+    /// join supplies a key.
+    SetTopicKey {
+        topic: IdentTopic,
+        key: [u8; 32],
+    },
     PutProfile {
         profile: Being,
     },

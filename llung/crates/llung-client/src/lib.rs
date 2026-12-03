@@ -302,6 +302,9 @@ impl ClientCore {
         let (llung_app, event_rx) =
             LlungApp::init(self.config.clone(), self.machine.clone(), being).await?;
         self.cmd_tx = Some(llung_app.command_tx());
+        // Plan C3: hand the engine every topic key we hold so it can
+        // seal/open the private topics we are members of.
+        self.push_all_topic_keys();
         if !llung_app.dns_available {
             self.notice(
                 "No DNS (offline?): local peers only. Restart llung after reconnecting \
@@ -327,8 +330,70 @@ impl ClientCore {
         self.current_topic = topic_id.clone();
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.try_send(NetworkCommand::SubscribeTopic {
-                topic: IdentTopic::new(topic_id),
+                topic: IdentTopic::new(topic_id.clone()),
             });
+        }
+        // Plan C3: a private topic we already hold a key for must be
+        // sealed/opened by the engine from the moment we (re)join it.
+        if let Some(key) = self.load_topic_key(&topic_id) {
+            self.push_topic_key(&topic_id, key);
+        }
+    }
+
+    // ── per-topic keys (plan C3) ──
+
+    /// Open a short-lived connection to the account DB (the client does
+    /// not own the handle; the frontend does).
+    fn open_db(&self) -> Option<llung_core::storage::db::Database> {
+        self.config
+            .db_path
+            .to_str()
+            .and_then(|p| llung_core::storage::db::Database::open(p).ok())
+    }
+
+    fn load_topic_key(&self, topic: &str) -> Option<[u8; 32]> {
+        self.open_db()?.topic_key_load(topic).ok().flatten()
+    }
+
+    /// Tell the engine to seal/open this topic with `key`.
+    fn push_topic_key(&self, topic: &str, key: [u8; 32]) {
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.try_send(NetworkCommand::SetTopicKey {
+                topic: IdentTopic::new(topic),
+                key,
+            });
+        }
+    }
+
+    /// Persist a topic key and push it to the engine (invite/join path).
+    pub fn set_topic_key(&self, topic: &str, key: [u8; 32]) {
+        if let Some(db) = self.open_db() {
+            let _ = db.topic_key_save(topic, &key);
+        }
+        self.push_topic_key(topic, key);
+    }
+
+    /// The shared key for a topic: reuse the stored one, or mint and
+    /// persist a fresh one. ONE key per topic, so every invitee of the
+    /// same topic can read each other (plan C3).
+    pub fn ensure_topic_key(&self, topic: &str) -> [u8; 32] {
+        if let Some(k) = self.load_topic_key(topic) {
+            self.push_topic_key(topic, k);
+            return k;
+        }
+        let k = llung_core::network::topic_crypto::TopicKey::generate().0;
+        self.set_topic_key(topic, k);
+        k
+    }
+
+    /// Push every stored topic key to the engine (startup).
+    fn push_all_topic_keys(&self) {
+        if let Some(db) = self.open_db() {
+            if let Ok(keys) = db.topic_keys_all() {
+                for (topic, key) in keys {
+                    self.push_topic_key(&topic, key);
+                }
+            }
         }
     }
 

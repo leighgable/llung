@@ -1,7 +1,7 @@
 //! Slash-command implementations extracted from `tui::App` (B1
 //! slice 5): invite, attach, places, keys, plot, grant-pending.
 
-use crate::commands::{parse_invite_args, random_hex_key};
+use crate::commands::parse_invite_args;
 use crate::paths::normalize_plot_path;
 use crate::spawn::stored_spawn;
 use crate::util::tier_label;
@@ -62,6 +62,12 @@ impl ClientCore {
             remote_targets.push(self.resolve_peer(q)?);
         }
 
+        // Plan C3: ONE shared key per topic (reuse the stored one or mint
+        // it), so every invitee can read the others. Sealed into the
+        // invite DM; the engine seals the topic's gossipsub payloads.
+        let topic_key_hex =
+            llung_core::network::topic_crypto::TopicKey(self.ensure_topic_key(&topic_id)).to_hex();
+
         // ── Remote peers: encrypted DM invite ──
         for target in &remote_targets {
             let id = target.to_base58();
@@ -73,7 +79,7 @@ impl ClientCore {
 
             let payload = InvitePayload {
                 topic_id: topic_id.clone(),
-                encryption_key: random_hex_key(),
+                encryption_key: topic_key_hex.clone(),
                 display_name: display_name.clone(),
                 invited_by: self.my_name.clone(),
                 timestamp: chrono::Utc::now().timestamp(),

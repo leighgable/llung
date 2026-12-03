@@ -98,6 +98,10 @@ pub struct NetworkEngine {
     pending_syncs: HashMap<request_response::OutboundRequestId, PendingSync>,
     /// The presence heartbeat topic (not a chat topic — never synced).
     presence_topic: TopicHash,
+    /// Per-topic symmetric keys (plan C3). A topic present here is
+    /// private: payloads are sealed on publish and opened on receipt.
+    /// Absent = public/plaintext (the lobby, and older peers).
+    topic_keys: HashMap<TopicHash, [u8; 32]>,
 }
 
 impl NetworkEngine {
@@ -133,6 +137,7 @@ impl NetworkEngine {
             connected: HashSet::new(),
             pending_syncs: HashMap::new(),
             presence_topic,
+            topic_keys: HashMap::new(),
         }
     }
 
@@ -176,11 +181,12 @@ impl NetworkEngine {
                         let topics: Vec<TopicHash> =
                             self.subscribed_topics.iter().cloned().collect();
                         for topic in topics {
+                            let sealed = self.seal_for(&topic, payload.clone());
                             if let Err(e) = self
                                 .swarm
                                 .behaviour_mut()
                                 .gossipsub
-                                .publish(topic, payload.clone())
+                                .publish(topic, sealed)
                             {
                                 tracing::debug!("Presence heartbeat failed: {e:?}");
                             }
@@ -191,12 +197,34 @@ impl NetworkEngine {
         }
     }
 
+    /// Seal a payload for a topic if we hold its key (plan C3); otherwise
+    /// pass it through unchanged (public topic). The topic hash is the
+    /// AAD, so a ciphertext cannot be replayed into another topic.
+    fn seal_for(&self, topic: &TopicHash, data: Vec<u8>) -> Vec<u8> {
+        match self.topic_keys.get(topic) {
+            Some(k) => crate::network::topic_crypto::seal(k, topic.to_string().as_bytes(), &data),
+            None => data,
+        }
+    }
+
+    /// Open an inbound payload for a topic. `None` when we hold a key but
+    /// the payload does not open (wrong key / tampered / not a member) —
+    /// the caller drops it. Keyless topics pass through.
+    fn open_for(&self, topic: &TopicHash, data: &[u8]) -> Option<Vec<u8>> {
+        match self.topic_keys.get(topic) {
+            Some(k) => crate::network::topic_crypto::open(k, topic.to_string().as_bytes(), data).ok(),
+            None => Some(data.to_vec()),
+        }
+    }
+
     async fn handle_command(
         &mut self,
         cmd: NetworkCommand,
     ) -> Result<(), Box<dyn std::error::Error>> {
         match cmd {
             NetworkCommand::PublishMessage { topic, contents } => {
+                let hash: TopicHash = topic.clone().into();
+                let contents = self.seal_for(&hash, contents);
                 if let Err(e) = self
                     .swarm
                     .behaviour_mut()
@@ -222,6 +250,8 @@ impl NetworkEngine {
                     tracing::info!("Subscribed to topic: {}", topic);
                     match serde_json::to_vec(&self.local_presence) {
                         Ok(payload) => {
+                            let hash: TopicHash = topic.clone().into();
+                            let payload = self.seal_for(&hash, payload);
                             if let Err(e) =
                                 self.swarm.behaviour_mut().gossipsub.publish(topic, payload)
                             {
@@ -242,6 +272,10 @@ impl NetworkEngine {
                         self.trigger_history_sync(peer);
                     }
                 }
+            }
+            NetworkCommand::SetTopicKey { topic, key } => {
+                let hash: TopicHash = topic.into();
+                self.topic_keys.insert(hash, key);
             }
             NetworkCommand::SendDirectMessage { target, payload } => {
                 let request_id = self
@@ -545,6 +579,22 @@ impl NetworkEngine {
             SwarmEvent::Behaviour(behaviour_event) => {
                 // Delegate protocol routing to LlungBehaviour
                 if let Some(app_event) = self.swarm.behaviour_mut().handle_event(behaviour_event) {
+                    // Plan C3: open sealed topic payloads before handing
+                    // them up. A payload we cannot open (no key match /
+                    // tampered) is dropped — we are not a member.
+                    let app_event = match app_event {
+                        NetworkEvent::MessageReceived { topic, sender, author, data } => {
+                            let hash = TopicHash::from_raw(topic.clone());
+                            match self.open_for(&hash, &data) {
+                                Some(plain) => NetworkEvent::MessageReceived { topic, sender, author, data: plain },
+                                None => {
+                                    tracing::debug!(%topic, "dropping an unreadable sealed topic payload");
+                                    return;
+                                }
+                            }
+                        }
+                        other => other,
+                    };
                     let _ = self.event_tx.send(app_event).await;
                 }
             }

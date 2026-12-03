@@ -150,6 +150,12 @@ pub struct PresenceMessage {
     /// peers on old versions.
     #[serde(default)]
     pub listen_addrs: Vec<String>,
+    /// Plan C2: a being-signed certificate binding `machine_id` to
+    /// `being_id`. Present only on devices that hold (or were issued) a
+    /// cert; verifiable by any peer from `being_id` alone. Replaces the
+    /// old self-asserted `being_id` trust for own-device detection.
+    #[serde(default)]
+    pub device_cert: Option<crate::identity::device::DeviceCert>,
 }
 
 impl PresenceMessage {
@@ -167,6 +173,7 @@ impl PresenceMessage {
             avatar_cid: being.avatar_cid.clone(),
             enc_public_key,
             listen_addrs: Vec::new(),
+            device_cert: None,
         }
     }
 }

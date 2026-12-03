@@ -25,6 +25,7 @@ fn presence(name: &str, peer_id: PeerId) -> PresenceMessage {
         avatar_cid: None,
         enc_public_key: None,
         listen_addrs: Vec::new(),
+        device_cert: None,
     }
 }
 
