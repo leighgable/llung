@@ -65,12 +65,40 @@ Each spike is a throwaway branch with a written result appended to this
 file (`## Spike results`). Do them in this order; S1–S3 can change the
 plan.
 
+**Model routing legend.** Each spike (and each track step, see the
+routing table under Milestones) is tagged with a difficulty and a
+suggested model tier:
+
+- **FAST** — cheap/small model with shell access. Mechanical work, tight
+  feedback loop, the plan already contains the answer.
+- **MID** — solid workhorse model. Multi-file work, iterative debugging,
+  well-documented APIs.
+- **FRONTIER** — top model. Novel platform surface, security protocol
+  design, or large-scale delicate refactoring. Also use FRONTIER to
+  *review* anything security-critical a cheaper model wrote.
+- **+human** — needs physical hardware, an Apple developer account, or
+  hands on a device; no model tier removes this.
+
+Rule of thumb: empirical loops (S2, S5, packaging) need patience and
+tool access more than raw intelligence; security protocols (C1/C2/C3/C6)
+and uncharted platform behaviour (S3, S6) need FRONTIER.
+
+**Execution environment:** S1–S6 all run on a Mac, not the Linux dev
+box. S1–S4 need only a terminal + Command Line Tools (`codesign`,
+`sandbox-exec`, `log`); S5 needs full Xcode; S6 needs an iPhone, a
+carrier SIM and the relay VPS. An agent on the Linux box can *prepare*
+profiles/scripts/probes, but execution and log capture happen on the
+Mac — route the session accordingly.
+
 - **S1 Seatbelt under a hardened-runtime app.** A minimal signed
   (ad-hoc is fine) `.app` whose Rust binary spawns
   `sandbox-exec -p '(version 1)(deny default)(allow process-exec)(allow process-fork)(allow file-read* (subpath "/usr") (subpath "/System") (subpath "/private/var/db/dyld"))' /bin/echo ok`.
   Confirm it works. Then enable App Sandbox
   (`com.apple.security.app-sandbox`) and confirm it **fails** — this
   justifies the non-Store distribution decision.
+  _Difficulty: LOW (~1 h). Model: FAST. Known mechanism, one command,
+  ad-hoc codesign; the plan spells out the exact profile. Escalate to
+  MID only if signing/entitlement errors fight back._
 - **S2 Deny-default reads with a Nix interpreter.** Run
   `python3 -c 'import numpy; print(1)'` from the `python_tool` closure
   under `(deny default)` with reads limited to the closure + system
@@ -78,11 +106,22 @@ plan.
   `/System/Library`, `/private/etc` bits, `sysctl-read`, a few
   `mach-lookup`s). Diagnose with `(debug deny)` and
   `log stream --style compact --predicate 'sender == "Sandbox"'`.
+  _Difficulty: MEDIUM (½–1 day). Model: MID. Iterative allowlist
+  archaeology: run → read denial log → add rule → repeat. Tedium, not
+  novelty — needs a patient model with good log-diffing discipline and
+  a long-enough context for the growing profile. FRONTIER not needed
+  unless a denial has no obvious path (then escalate one question)._
 - **S3 Metal under Seatbelt.** Same as S2, adding torch with the MPS
   backend: a 100-step `torch.ones(512,512, device="mps")` matmul loop.
   Record the GPU allowlist (expect `iokit-open` for the AGX/IOSurface
   user clients, `mach-lookup` for `com.apple.MTLCompilerService`,
   read access to Metal shader caches). This becomes the GPU sub-profile.
+  _Difficulty: HIGH (1–3 days, may fail → A10). Model: FRONTIER. The
+  Metal/IOKit surface under Seatbelt is undocumented territory:
+  iokit user-client classes, MTLCompilerService, shader caches, and
+  failures that look like hangs rather than denials. Needs hypothesis-
+  driven debugging and web research, not just log iteration. This is
+  the spike most likely to change the plan — budget accordingly._
 - **S4 Memory enforcement.** `setrlimit(RLIMIT_AS)` is not reliably
   enforced on macOS. Prototype a watchdog: sum
   `proc_pid_rusage(..., RUSAGE_INFO_V4).ri_phys_footprint` over the
@@ -92,16 +131,33 @@ plan.
   A4 — `RLIMIT_NPROC` is per-UID on macOS and useless as a sandbox
   guard): probe with `sh -c ':(){ :|:& };:'` and record the overshoot
   before the kill.
+  _Difficulty: LOW–MEDIUM (½ day). Model: MID (FAST works if handed the
+  libproc API signatures). Small self-contained Rust probe against
+  documented APIs (`proc_listpids`, `proc_pid_rusage`); the only craft
+  is honest measurement of overshoot and race-free group kills._
 - **S5 UniFFI round trip.** A SwiftUI "hello" (macOS + iOS simulator)
   linking an XCFramework that exposes one async Rust fn and one
   callback interface (Rust → Swift events). Proves the build pipeline
   before real code depends on it.
+  _Difficulty: MEDIUM (~1 day). Model: MID +human (Xcode). Toolchain
+  plumbing: bindgen, XCFramework, SwiftPM, async + callback bridging.
+  Well-trodden path with fiddly, verbose build errors — patience and
+  exact version-matching (uniffi crate ↔ bindgen ↔ generated Swift)
+  matter more than intelligence. First SwiftUI/Xcode project setup may
+  need a human click-through (signing team, simulator)._
 - **S6 libp2p on an iOS device over cellular.** Extend the S5 app to
   start a swarm (TCP + QUIC, relay client, DCUtR, mDNS disabled), dial
   the relay by `/dns4/…` AND `/ip4/…` multiaddr, and reach a laptop on
   home Wi-Fi through a circuit. Record: does `network::dns::system`
   find resolvers on iOS; DCUtR success rate on 2–3 carriers; IPv6
   reachability; what survives a Wi-Fi ↔ cellular switch.
+  _Difficulty: HIGH (1–2 days). Model: FRONTIER +human (iPhone, SIMs,
+  relay VPS). The code is medium; the diagnosis is hard — real-world
+  NAT/carrier behaviour, non-deterministic results, device logs, and
+  several interacting unknowns (DNS, IPv6, DCUtR, interface switches).
+  Human runs the phone scenarios; model designs the measurement matrix
+  and interprets results. Second-most-likely spike to change the plan
+  (C4/C8)._
 
 Gate: all six spikes written up; any failed assumption reflected in the
 phases below before Phase 1 starts.
@@ -365,6 +421,13 @@ contingency, not the plan. Do not build it unless forced.
 
 ### B1. `llung-client` crate (extract from `tui/src/app.rs`)
 
+**Execution plan: `B1-CLIENT-EXTRACTION.md`** (repo root) — slice-by-slice
+instructions for the executing model. It pins the architecture:
+`ClientCore` is an embeddable state struct with an event outbox, driven
+by each frontend's own loop; the `Action`/`dispatch`/`snapshot` facade
+below is delivered by B3 as a wrapper around it. `handle_branch_command`
+stays in the TUI until B4; iOS cfg gating lands in B3.
+
 New workspace member `crates/llung-client`. It owns everything in
 `tui::App` that is not drawing or key handling:
 
@@ -377,7 +440,8 @@ New workspace member `crates/llung-client`. It owns everything in
 | Permissions | `queue_permission`, `promote_permission`, `answer_permission`, `perm_queue` |
 | Keys / places / tools | `key_list`, key storage (not the masked input UI), `places_show/change`, `format_tool_listing` |
 
-API sketch:
+API sketch (delivered by the B3 wrapper over `ClientCore`; B1 itself
+ships the embeddable struct — see `B1-CLIENT-EXTRACTION.md` §8):
 
 ```rust
 pub struct Client { /* owns LlungApp handles, agents, state */ }
@@ -782,6 +846,41 @@ Track C: C1's gate first (prerequisite for safe standing grants), then
 C2 — C1 blocks strangers without certs, but authorizing the owner's
 REMOTE devices (the M2.5 scenario) requires C2, so C2 must land before
 the M2.5 gate. M6 can start any time after M1.
+
+### Step difficulty and model routing
+
+Same tiers as the Phase 0 legend. "Review" means: a cheaper model may
+implement, but a FRONTIER pass over the diff is mandatory before merge
+(security-critical or hard-to-reverse code).
+
+| Step | Difficulty | Model | Why |
+|---|---|---|---|
+| A1 policy/backend split | MEDIUM (large, mechanical) | MID | Fully specified, golden argv vectors are the oracle; long context helps, novelty none |
+| A2 seatbelt backend | MEDIUM–HIGH | MID, FRONTIER review | SBPL semantics from S2/S3; escape tests are the oracle; profile bugs = silent over-permission |
+| A3 process lifecycle | MEDIUM | MID | Group registry + kill paths; well-understood after S4 |
+| A4 resource limits | LOW–MEDIUM | MID | Port the S4 prototype behind the existing API |
+| A5 runtime resolution | MEDIUM | MID | Nix/Fallback branches easy; relocatable Bundle is the hard part (lands at M4) |
+| A6 platform plumbing | LOW | FAST | Keychain, cfg gates, env vars; plan names every file |
+| A7 local models | MEDIUM | MID | flake Darwin cross-build of llama.cpp can turn nasty; escalate that sub-task only |
+| A8 research harness | MEDIUM | MID | Darwin python set + MPS device selection |
+| A9 tests/CI | MEDIUM | MID | Escape tests are security assertions — FRONTIER review |
+| A10 VM fallback | HIGH | FRONTIER | Only if S3 forces it; do not staff speculatively |
+| B1 client extraction | HIGH (scale, not novelty) | FRONTIER plans slices, MID executes | ~4k lines, tests green after every slice; wrong seams are expensive to undo |
+| B2 CLI frontend | LOW–MEDIUM | MID | Thin renderer over `llung-client` |
+| B3 FFI crate | MEDIUM | MID | Pipeline already proven by S5 |
+| B4 SwiftUI macOS | MEDIUM–HIGH | FRONTIER +human | UI architecture + Swift concurrency; small models write poor SwiftUI; Xcode signing needs a human |
+| B5 iOS app | MEDIUM | MID | Reuses B4 views; lifecycle rules already in C8 |
+| C1 sender authorization | MEDIUM, security-critical | MID + FRONTIER review | Small diff, but a hole here = remote RCE-by-@mention |
+| C2 device certs + pairing | HIGH | FRONTIER | Crypto protocol, key custody, migration of live accounts |
+| C3 topic encryption | MEDIUM–HIGH | FRONTIER | Key handling and sync membership; misuse bugs are silent |
+| C4 relay/transport | LOW–MEDIUM | FAST/MID | Config knobs, listeners, reconnect test |
+| C5 always-on host | LOW–MEDIUM | MID | agents.toml + service units; mostly plumbing |
+| C6 remote approval | HIGH | FRONTIER | Signed-command protocol, expiry, races between devices |
+| C7 watch notify | LOW–MEDIUM | MID | Extends existing `watch.rs`; clear spec |
+| C8 iOS networking | MEDIUM–HIGH | FRONTIER +human | Entitlements, device behaviour, S6 findings |
+| C9 push | deferred | — | Design only until after M5 |
+| C10 tests | MEDIUM | MID | Protocol tests; FRONTIER review of the security cases |
+| Packaging/notarization | MEDIUM | MID +human | Apple Developer account, clean-Mac iteration; tedium over novelty |
 
 ## Risks
 
