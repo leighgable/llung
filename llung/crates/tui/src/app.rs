@@ -4,12 +4,11 @@ use crate::registration_panel::RegistrationPanel;
 use crate::{chat_panel::ChatPanel, taffy_ui::TaffyUi};
 use llung_client::{ClientCore, ClientEvent, PeerRecord, ViewDisposition};
 use llung_client::commands::{
-    SPAWN_USAGE, format_tool_listing, help_text, parse_grant_command, parse_invite_args,
-    parse_key_command, parse_places_command, random_hex_key, GrantCommand, KeyCommand,
+    SPAWN_USAGE, format_tool_listing, help_text, parse_grant_command,
+    parse_key_command, parse_places_command, GrantCommand, KeyCommand,
 };
-use llung_client::paths::{expand_file_mentions, normalize_plot_path};
+use llung_client::paths::expand_file_mentions;
 use llung_client::spawn::stored_spawn;
-use llung_client::util::tier_label;
 use core::option::Option::None;
 use crossterm::{
     ExecutableCommand,
@@ -22,12 +21,11 @@ use llung_core::{
     config::CoreConfig,
     identity::{
         being::{BeingKind, PresenceMessage, create_local_being},
-        crypto::encrypt_to_public_key,
         machine::MachineIdentity,
     },
     network::{
         NetworkCommand, NetworkEvent,
-        message::{Attachment, AttachmentKind, ChatMessage, MessageKind},
+        message::{AttachmentKind, ChatMessage, MessageKind},
     },
     storage::db::Database,
 };
@@ -1114,21 +1112,8 @@ impl App {
         };
         match key.code {
             KeyCode::Enter => {
-                if entry.buffer.is_empty() {
-                    self.system(format!("key entry for '{}' cancelled (empty)", entry.provider));
-                } else {
-                    match llung_core::secrets::store_api_key(&entry.provider, &entry.buffer).await
-                    {
-                        Ok(()) => self.system(format!(
-                            "🔑 stored {provider} API key in the login keyring",
-                            provider = entry.provider
-                        )),
-                        Err(e) => self.system(format!(
-                            "✗ storing {provider} key failed: {e}",
-                            provider = entry.provider
-                        )),
-                    }
-                }
+                let provider = entry.provider.clone();
+                self.core.store_key(provider, std::mem::take(&mut entry.buffer)).await;
                 // `entry` drops here with the key material.
             }
             KeyCode::Esc => {
@@ -1151,65 +1136,11 @@ impl App {
         Ok(())
     }
 
-    /// `/key list`: which providers have a stored key (env override not
-    /// visible to the keyring — mentioned for completeness).
-    async fn key_list(&mut self) {
-        for provider in agent::config::BackendKind::KEY_PROVIDERS {
-            match llung_core::secrets::has_api_key(provider).await {
-                true => self.system(format!("{provider}: set")),
-                false => self.system(format!(
-                    "{provider}: not set — `/key set {provider}` or LLUNG_{}_API_KEY",
-                    provider.to_ascii_uppercase()
-                )),
-            }
-        }
-    }
 
-    /// `/places`: where agents work on this machine.
-    fn places_show(&mut self) {
-        let places = agent::places::current();
-        self.system("Agent places (workspace · runs · rw · data):");
-        for line in places.describe() {
-            self.system(format!("  {line}"));
-        }
-        if let Some(err) = agent::places::load_error() {
-            self.system(format!("  ⚠ could not read the saved places: {err}"));
-        }
-        self.system(
-            "  change: /workspace <dir>|reset · /runs <dir>|reset · /rw add|rm <dir> · /data add|rm <dir>",
-        );
-    }
 
-    /// `/workspace`, `/runs`, `/data add|rm`: apply, save, and report.
-    /// Local agents adopt the change at their next turn (their prompt
-    /// leads with a NOTICE of what changed) and REPL sessions restart
-    /// on next use — nothing is published to the network: paths are
-    /// machine-local.
-    fn places_change(&mut self, change: agent::places::Change) {
-        match agent::places::change(change) {
-            Err(e) => self.system(format!("✗ {e}")),
-            Ok(report) => {
-                if report.changes.is_empty() {
-                    self.system("places unchanged");
-                }
-                for c in &report.changes {
-                    self.system(format!("✓ {c}"));
-                }
-                for w in &report.warnings {
-                    self.system(format!("⚠ {w}"));
-                }
-                if !report.changes.is_empty() {
-                    let n = self.core.agent_grant_txs.len();
-                    if n > 0 {
-                        self.system(format!(
-                            "{n} local agent(s) will be told at their next turn; their REPL \
-                             sessions restart on next use"
-                        ));
-                    }
-                }
-            }
-        }
-    }
+
+
+
 
     /// Show a system message in the chat panel.
     fn system(&mut self, text: impl Into<String>) {
@@ -1981,9 +1912,12 @@ impl App {
             "/media" => self.toggle_sidebar(SidebarMode::Media),
             "/theme" => self.handle_theme_command(args),
             "/invite" => {
-                if let Err(e) = self.handle_invite_command(args, db).await {
+                if let Err(e) = self.core.handle_invite_command(args, db).await {
+                    self.drain_client_events(db);
                     self.chat_panel
                         .push("system".to_string(), "system".to_string(), e, None, None);
+                } else {
+                    self.drain_client_events(db);
                 }
             }
             "/join" => {
@@ -2108,7 +2042,7 @@ impl App {
                     return Ok(());
                 }
 
-                if let Err(e) = self.send_attachment(path, caption, db).await {
+                if let Err(e) = self.core.send_attachment(path, caption, db).await {
                     self.chat_panel.push(
                         "system".into(),
                         String::new(),
@@ -2117,39 +2051,19 @@ impl App {
                         None,
                     );
                 }
+                self.drain_client_events(db);
             }
             "/plot" => {
                 // /plot <path> [kind=scatter] [x=col] [y=col] [z=col] [bins=N]
                 // Run plot_device on a CSV file directly — the pending
                 // panel spins while the wasm tool runs.
-                let mut parts = args.split_whitespace();
-                let Some(path) = parts.next() else {
-                    self.chat_panel.push(
-                        "system".into(), "system".into(),
-                        "Usage: /plot <csv-path> [kind=scatter|histogram|cdf] [x=col] [y=col] [z=col] [bins=N]".into(),
-                        None, None,
-                    );
-                    return Ok(());
-                };
-                let mut map = serde_json::json!({
-                    "path": normalize_plot_path(path),
-                });
-                for kv in parts {
-                    let Some((k, v)) = kv.split_once('=') else {
-                        self.chat_panel.push(
-                            "system".into(), "system".into(),
-                            format!("Usage: /plot <csv-path> [kind=…] [x=col] [y=col] [z=col] [bins=N] — '{kv}' is not key=value"),
-                            None, None,
-                        );
+                let (call_id, arguments) = match self.core.prepare_plot(args) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.system(e);
                         return Ok(());
-                    };
-                    map[k] = serde_json::Value::String(v.to_string());
-                }
-                let arguments = map.to_string();
-                let call_id = generate_cid_from_bytes(
-                    &(self.core.peer_id.clone() + &arguments).as_bytes(),
-                )
-                .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
+                    }
+                };
                 self.chat_panel.push_tool(
                     self.core.peer_id.clone(),
                     self.core.my_name.clone(),
@@ -2201,17 +2115,8 @@ impl App {
                 match parse_grant_command(args) {
                     Err(usage) => self.system(usage),
                     Ok(GrantCommand::Pending) => {
-                        if let Some(req) = &self.core.pending_perm {
-                            self.system(format!(
-                                "pending: {} asks `{}`{} — answer with y/Y/n",
-                                req.agent_name,
-                                req.effect,
-                                tier_label(req.tier)
-                            ));
-                        } else if !self.core.perm_queue.is_empty() {
-                            self.system(format!("{} permission request(s) queued", self.core.perm_queue.len()));
-                        } else {
-                            self.system("no pending permission requests");
+                        for line in self.core.grant_pending_lines() {
+                            self.system(line);
                         }
                     }
                     Ok(GrantCommand::List) => self.core.grant_list().await,
@@ -2226,14 +2131,22 @@ impl App {
             "/places" | "/workspace" | "/runs" | "/data" | "/rw" => {
                 match parse_places_command(name, args) {
                     Err(usage) => self.system(usage),
-                    Ok(None) => self.places_show(),
-                    Ok(Some(change)) => self.places_change(change),
+                    Ok(None) => {
+                        for line in self.core.places_show() {
+                            self.system(line);
+                        }
+                    }
+                    Ok(Some(change)) => self.core.places_change(change),
                 }
             }
             "/key" => {
                 match parse_key_command(args.trim()) {
                     Err(usage) => self.system(usage),
-                    Ok(KeyCommand::List) => self.key_list().await,
+                    Ok(KeyCommand::List) => {
+                        for line in self.core.key_list_lines().await {
+                            self.system(line);
+                        }
+                    }
                     Ok(KeyCommand::Set { provider }) => {
                         self.system(format!(
                             "typing now goes to the '{provider}' key (hidden) — Enter stores, \
@@ -2245,11 +2158,7 @@ impl App {
                         });
                     }
                     Ok(KeyCommand::Delete { provider }) => {
-                        match llung_core::secrets::delete_api_key(&provider).await {
-                            Ok(true) => self.system(format!("deleted {provider} API key")),
-                            Ok(false) => self.system(format!("no stored {provider} key")),
-                            Err(e) => self.system(format!("✗ {e}")),
-                        }
+                        self.core.delete_key(provider).await;
                     }
                 }
             }
@@ -2272,171 +2181,9 @@ impl App {
         Ok(())
     }
 
-    async fn send_attachment(
-        &mut self,
-        path: &std::path::Path,
-        caption: Option<String>,
-        db: &Database,
-    ) -> Result<(), Box<dyn Error>> {
-        let bytes = std::fs::read(path)?;
 
-        let cid = generate_cid_from_bytes(&bytes)?;
-        db.save_avatar_cache(&cid, &bytes)?;
 
-        let attachment = Attachment::from_path(path.to_str().unwrap_or("unknown"), cid.clone())?;
 
-        if let Some(tx) = &self.core.cmd_tx {
-            tx.send(NetworkCommand::ProvideMediaCid { cid: cid.clone() })
-                .await?;
-            // Lightweight images (avatars, message images ≤512KB) also
-            // go into the relay caches, so peers behind NATs and your
-            // other devices can fetch them later.
-            let mime = attachment.mime_type.clone();
-            if attachment.kind == AttachmentKind::Image
-                && bytes.len() <= llung_core::media::image::MAX_IMAGE_BYTES
-            {
-                tx.send(NetworkCommand::PublishImage {
-                    cid: cid.clone(),
-                    mime_type: mime,
-                    data: bytes.clone(),
-                })
-                .await?;
-            }
-        }
-
-        let my_avatar = self.avatars.get(&self.core.peer_id).cloned();
-
-        if attachment.kind == AttachmentKind::Image {
-            if let Some(thumb) = decode_attachment(&bytes) {
-                self.chat_panel
-                    .thumb_cache
-                    .insert(attachment.cid.clone(), thumb);
-            }
-        }
-
-        let timestamp = chrono::Utc::now().timestamp();
-        let msg = ChatMessage {
-            id: generate_cid_from_bytes(
-                &(self.core.peer_id.clone() + &cid + &timestamp.to_string()).as_bytes(),
-            )
-            .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string()),
-            topic: self.core.current_topic.clone(),
-            parent_id: None,
-            sender_id: self.core.peer_id.clone(),
-            sender_name: self.core.my_name.clone(),
-            content: caption.clone().unwrap_or_default(),
-            timestamp: timestamp as u64,
-            kind: MessageKind::Media(attachment.clone()),
-            attachment: Some(attachment.clone()),
-        };
-
-        db.save_message(&msg)?;
-        self.core.dag_insert(&msg);
-        self.view_ids.push(msg.id.clone());
-
-        self.chat_panel.push(
-            self.core.peer_id.clone(),
-            self.core.my_name.clone(),
-            msg.content.clone(),
-            my_avatar,
-            Some(attachment),
-        );
-        self.retrim_window_if_needed(db);
-
-        if let Some(tx) = &self.core.cmd_tx {
-            tx.send(NetworkCommand::PublishMessage {
-                topic: IdentTopic::new(&self.core.current_topic),
-                contents: serde_json::to_vec(&msg)?,
-            })
-            .await?;
-        }
-
-        Ok(())
-    }
-
-    async fn handle_invite_command(
-        &mut self,
-        args: &str,
-        db: &Database,
-    ) -> std::result::Result<(), String> {
-        let (peer_queries, topic_id, display_name) =
-            parse_invite_args(args, &self.core.current_topic)?;
-
-        let mut remote_targets: Vec<PeerId> = Vec::new();
-
-        for q in &peer_queries {
-            // LOCAL AGENT: by name. It is a peer like any other — we just
-            // also hold its command channel, so tell it to join directly
-            // instead of sending an encrypted DM to itself.
-            if let Some(tx) = self.core.agent_cmd_txs.get(q) {
-                let _ = tx.send(NetworkCommand::SubscribeTopic {
-                    topic: IdentTopic::new(&topic_id),
-                }).await;
-                // The network now delivers the topic; the agent LOOP
-                // must also stop filtering it out, or it never answers.
-                if let Some(agent_tx) = self.core.agent_grant_txs.get(q) {
-                    let _ = agent_tx
-                        .send(agent::AgentCommand::JoinTopic { topic: topic_id.clone() })
-                        .await;
-                }
-                // Remembered, so a resumed agent answers here too.
-                if let Some(mut spec) = stored_spawn(db, q) {
-                    if !spec.topics.contains(&topic_id) {
-                        spec.topics.push(topic_id.clone());
-                        let being = db
-                            .agent_spawn_load_all()
-                            .ok()
-                            .and_then(|all| all.into_iter().find(|(n, _, _)| n == q))
-                            .map(|(_, b, _)| b);
-                        if let (Some(being), Ok(json)) = (being, serde_json::to_string(&spec)) {
-                            let _ = db.agent_spawn_save(q, &being, &json);
-                        }
-                    }
-                }
-                continue;
-            }
-            // REMOTE PEER: resolve via known_peers / DHT
-            remote_targets.push(self.core.resolve_peer(q)?);
-        }
-
-        // ── Remote peers: encrypted DM invite ──
-        for target in &remote_targets {
-            let id = target.to_base58();
-            let info = self.core.known_peers.get(&id);
-            let name = info.map(|i| i.name.as_str()).unwrap_or(&id);
-            let Some(pk) = info.and_then(|i| i.enc_public_key) else {
-                return Err(format!("no encryption key for '{name}'"));
-            };
-
-            let payload = InvitePayload {
-                topic_id: topic_id.clone(),
-                encryption_key: random_hex_key(),
-                display_name: display_name.clone(),
-                invited_by: self.core.my_name.clone(),
-                timestamp: chrono::Utc::now().timestamp(),
-            };
-            let json = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-            let encrypted = encrypt_to_public_key(&pk, &json).map_err(|e| e.to_string())?;
-
-            let tx = self.core.cmd_tx.as_ref().ok_or("network not connected")?;
-            tx.send(NetworkCommand::SendDirectMessage {
-                target: *target,
-                payload: encrypted,
-            }).await.map_err(|e| e.to_string())?;
-        }
-
-        // Join the topic ourselves
-        self.core.join_topic(&topic_id);
-        self.render_topic_view(db);
-
-        let invited_names = peer_queries.join(", ");
-        self.chat_panel.push(
-            "system".into(), "system".into(),
-            format!("Invited {invited_names} to '{display_name}' — now in #{topic_id}"),
-            None, None,
-        );
-        Ok(())
-    }
 
     fn toggle_sidebar(&mut self, mode: SidebarMode) {
         if self.sidebar_mode == mode {

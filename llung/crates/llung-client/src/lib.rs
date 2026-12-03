@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::sync::mpsc;
 
 pub mod agents;
+pub mod commandimpls;
 pub mod commands;
 pub mod network;
 pub mod paths;
