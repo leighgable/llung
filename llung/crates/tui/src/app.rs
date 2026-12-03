@@ -2,29 +2,25 @@ use crate::avatar::{decode_attachment, decode_avatar_hex, fallback_avatar, rende
 use crate::prefix_text::PrefixText;
 use crate::registration_panel::RegistrationPanel;
 use crate::{chat_panel::ChatPanel, taffy_ui::TaffyUi};
-use llung_client::{ClientCore, ClientEvent, PeerRecord, ViewDisposition};
+use llung_client::{ClientCore, ClientEvent, ViewDisposition};
 use llung_client::commands::{
     SPAWN_USAGE, format_tool_listing, help_text, parse_grant_command,
     parse_key_command, parse_places_command, GrantCommand, KeyCommand,
 };
-use llung_client::paths::expand_file_mentions;
 use llung_client::spawn::stored_spawn;
 use core::option::Option::None;
 use crossterm::{
     ExecutableCommand,
     event::{Event, KeyCode, KeyEventKind, KeyModifiers},
 };
-use libp2p::{PeerId, gossipsub::IdentTopic};
-use llung_core::protocol::invite::InvitePayload;
-use llung_core::utils::generate_cid_from_bytes;
 use llung_core::{
     config::CoreConfig,
     identity::{
-        being::{BeingKind, PresenceMessage, create_local_being},
+        being::{BeingKind, create_local_being},
         machine::MachineIdentity,
     },
     network::{
-        NetworkCommand, NetworkEvent,
+        NetworkEvent,
         message::{AttachmentKind, ChatMessage, MessageKind},
     },
     storage::db::Database,
@@ -34,7 +30,6 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::Rect,
 };
-use serde_json;
 
 use crate::settings::Settings;
 use crate::theme::watch::ThemeWatcher;
@@ -315,7 +310,7 @@ impl App {
                         None => std::future::pending().await,
                     }
                 } => {
-                    self.handle_network_event(net_ev, db);
+                    self.core.handle_network_event(net_ev, db);
                 }
                 Some(stream_ev) = stream_rx.recv() => {
                     self.handle_agent_stream(stream_ev);
@@ -947,62 +942,8 @@ impl App {
                     } else if !self.input.text.trim().is_empty() {
                         let raw = std::mem::take(&mut self.input.text);
                         self.input.submit();
-                        let text = expand_file_mentions(raw.trim()).trim().to_string();
-                        let timestamp = chrono::Utc::now().timestamp();
-                        // The new message extends the focused node: the
-                        // topic tip normally, or the `/branch` focus —
-                        // which is how a message forks the chat.
-                        self.core.ensure_dag(db);
-                        let parent_id = self.core.branch_cursors
-                            .get(&self.core.current_topic)
-                            .cloned()
-                            .or_else(|| {
-                                self.core.dag
-                                    .as_ref()
-                                    .and_then(|dag| dag.tip_of(&self.core.current_topic))
-                            });
-                        let msg = ChatMessage {
-                            id: generate_cid_from_bytes(
-                                &(self.core.peer_id.clone() + &text + &timestamp.to_string()).as_bytes(),
-                            )
-                            .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string()),
-                            topic: self.core.current_topic.clone(),
-                            parent_id,
-                            sender_id: self.core.peer_id.clone(),
-                            sender_name: self.core.my_name.clone(),
-                            content: text.clone(),
-                            timestamp: timestamp as u64,
-                            kind: MessageKind::Human,
-                            attachment: None,
-                        };
-
-                        if let Err(e) = db.save_message(&msg) {
-                            self.report_error("Failed to save message", e);
-                        }
-                        self.core.dag_insert(&msg);
-                        self.view_ids.push(msg.id.clone());
-                        let my_avatar = self.avatars.get(&self.core.peer_id).cloned();
-                        let my_id = self.core.peer_id.clone();
-                        self.chat_panel.push(
-                            my_id,
-                            self.core.my_name.clone(),
-                            text.clone(),
-                            my_avatar,
-                            None,
-                        );
-                        self.retrim_window_if_needed(db);
-
-                        let cmd = NetworkCommand::PublishMessage {
-                            topic: IdentTopic::new(&self.core.current_topic),
-                            contents: serde_json::to_vec(&msg)?,
-                        };
-                        if let Some(tx) = &self.core.cmd_tx {
-                            tx.send(cmd).await?;
-                        }
-                        // The view follows the message just sent (the
-                        // new tip of this branch).
-                        self.core.branch_cursors
-                            .insert(self.core.current_topic.clone(), msg.id.clone());
+                        self.core.send_text(raw, db).await?;
+                        self.drain_client_events(db);
                     }
                 }
             }
@@ -1036,68 +977,7 @@ impl App {
         Ok(())
     }
 
-    fn handle_network_event(&mut self, ev: NetworkEvent, db: &Database) {
-        match ev {
-            NetworkEvent::MessageReceived {
-                sender,
-                data,
-                topic,
-            } => {
-                if let Ok(msg) = serde_json::from_slice::<ChatMessage>(&data) {
-                    self.handle_chat_message(msg, db);
-                    return;
-                }
 
-                if let Ok(presence) = serde_json::from_slice::<PresenceMessage>(&data) {
-                    self.core.handle_presence(sender, presence);
-                    return;
-                }
-
-                let text = String::from_utf8_lossy(&data).into_owned();
-                self.handle_raw_text(sender, topic, text, db);
-            }
-
-            NetworkEvent::DirectMessageReceived { sender, payload } => {
-                self.handle_direct_message(sender, payload, db);
-            }
-
-            NetworkEvent::HistoryReceived { from, messages } => {
-                // Idempotent merge (INSERT OR IGNORE per message):
-                // devices of one account converge without conflicts.
-                // Dedup against the cached DAG (O(1)) instead of
-                // rescanning the whole table per message (was O(N²)).
-                self.core.ensure_dag(db);
-                let mut new_count = 0usize;
-                for msg in &messages {
-                    let had_it = self.core.dag_has(&msg.id);
-                    if db.save_message(msg).is_ok() && !had_it {
-                        self.core.dag_insert(msg);
-                        new_count += 1;
-                    }
-                }
-                tracing::info!(%from, total = messages.len(), new_count, "history synced");
-                if new_count > 0 {
-                    // Re-render the branch so synced history appears in the
-                    // windowed view (view_ids must pick up new ancestors).
-                    self.render_topic_view(db);
-                }
-            }
-
-            NetworkEvent::ImagePushed {
-                from,
-                cid,
-                data,
-                ..
-            } => {
-                // A relay (or peer) cached one of our images back to us
-                // — usually our own avatar/attachment arriving on a
-                // second device of this account.
-                tracing::debug!(%from, %cid, bytes = data.len(), "image pushed; caching");
-                self.core.on_image_fetched(db, &cid, &data);
-            }
-            _ => {}
-        }
-    }
 
     /// Key-entry mode (`/key set <provider>`): accumulate typed
     /// characters into the hidden buffer; Enter stores the key in the
@@ -1243,92 +1123,7 @@ impl App {
         );
     }
 
-    fn handle_chat_message(&mut self, msg: ChatMessage, db: &Database) {
-        // Save to local history
-        if let Err(e) = db.save_message(&msg) {
-            self.report_error("Failed to save message", e);
-        }
-        // Keep the cached DAG current for every topic (dedup is idempotent).
-        self.core.ensure_dag(db);
-        self.core.dag_insert(&msg);
 
-        // Learn new peers by their stable being_id
-        if !msg.sender_name.is_empty() && !self.core.known_peers.contains_key(&msg.sender_id) {
-            self.core.known_peers.insert(
-                msg.sender_id.clone(),
-                PeerRecord {
-                    name: msg.sender_name.clone(),
-                    avatar_cid: None,
-                    enc_public_key: None,
-                },
-            );
-        }
-
-        // A message image we don't have yet: ask the relay cache. The
-        // render path reads the avatar/media cache; when the bytes land
-        // (handle_image_result) the panel invalidates and shows it.
-        if let MessageKind::Media(attachment) = &msg.kind {
-            if attachment.kind == AttachmentKind::Image
-                && db.get_avatar_cache(&attachment.cid).ok().flatten().is_none()
-            {
-                self.core.fetch_image_from_relays(&attachment.cid);
-            }
-        }
-
-        // Only render if it's the current topic
-        if msg.topic != self.core.current_topic {
-            return;
-        }
-
-        // Branch views: humans fork explicitly via /branch, so their
-        // messages render only if they extend the focused node (or are
-        // unparented legacy traffic). Conversational traffic — agent
-        // replies, tool calls/responses, system, media — renders if it
-        // is attached ANYWHERE along the viewed branch (several agents
-        // answering the same message stay in view, and in each other's
-        // context), but chatter on explicit forks stays out.
-        let conversational = matches!(
-            msg.kind,
-            MessageKind::Agent
-                | MessageKind::System
-                | MessageKind::ToolCall { .. }
-                | MessageKind::ToolResponse { .. }
-                | MessageKind::Media(_)
-        );
-        let extends_focus = match msg.parent_id {
-            None => true,
-            Some(ref p) if self.core.branch_cursors.get(&msg.topic).is_some_and(|f| f == p) => true,
-            Some(ref p) => {
-                let dag = self.core.dag.as_ref().expect("ensured above");
-                conversational
-                    && self.core.branch_cursors.get(&msg.topic).is_some_and(|f| {
-                        dag.ancestors_of(f).iter().any(|m| m.id == *p)
-                    })
-            }
-        };
-        if !extends_focus {
-            self.chat_panel.push(
-                "system".into(),
-                "system".into(),
-                "new message on another branch — /branch tip for the newest".into(),
-                None,
-                None,
-            );
-            return;
-        }
-
-        // Drop the streaming preview of this message, if any — the
-        // authoritative copy renders next (same id, gossipsub-signed).
-        self.chat_panel.remove_stream_line(&msg.id);
-
-        self.render_message_line(&msg, db);
-        // The view follows messages that extend the current branch; keep
-        // the window's id list in step so scroll-up paging stays correct.
-        self.view_ids.push(msg.id.clone());
-        self.core.branch_cursors.insert(msg.topic.clone(), msg.id.clone());
-        self.core.update_status_line(db);
-        self.retrim_window_if_needed(db);
-    }
 
     /// Local agents stream reply deltas while they generate; the final
     /// gossipsub message (same id) replaces the preview when it lands.
@@ -1453,45 +1248,7 @@ impl App {
         }
     }
 
-    fn handle_raw_text(&mut self, sender: PeerId, topic: String, text: String, db: &Database) {
-        let sender_id = sender.to_base58();
-        let sender_name = self.core.known_peers
-            .get(&sender_id)
-            .map(|i| i.name.clone())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| {
-                // Raw-text peer we haven't identified: short id beats "unknown".
-                let mut short = sender_id.clone();
-                short.truncate(8);
-                short
-            });
 
-        let msg = ChatMessage {
-            id: generate_cid_from_bytes(&(sender_id.clone() + &text).as_bytes())
-                .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string()),
-            topic: topic.clone(),
-            parent_id: None,
-            sender_id: sender_id.clone(),
-            sender_name: sender_name.clone(),
-            content: text.clone(),
-            timestamp: chrono::Utc::now().timestamp() as u64,
-            kind: MessageKind::Human,
-            attachment: None,
-        };
-
-        if let Err(e) = db.save_message(&msg) {
-            self.report_error("Failed to save message", e);
-        }
-        self.core.dag_insert(&msg);
-
-        if topic == self.core.current_topic {
-            self.view_ids.push(msg.id.clone());
-            let avatar = self.avatars.get(&sender_id).cloned();
-            self.chat_panel
-                .push(sender_id, sender_name, text, avatar, None);
-            self.retrim_window_if_needed(db);
-        }
-    }
 
     pub fn draw(&mut self) -> io::Result<()> {
         // The agents' part is read live from their status handles (cheap
@@ -1649,44 +1406,9 @@ impl App {
         );
     }
 
-    fn handle_direct_message(&mut self, sender: PeerId, payload: Vec<u8>, db: &Database) {
-        let plaintext = match db.decrypt_with_identity_key(&payload) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                tracing::warn!("Failed to decrypt DM from {sender}: {e}");
-                return;
-            }
-        };
 
-        if let Ok(invite) = serde_json::from_slice::<InvitePayload>(&plaintext) {
-            self.handle_invite(sender, invite);
-            return;
-        }
 
-        let text = String::from_utf8_lossy(&plaintext).into_owned();
-        let dm_id = sender.to_base58();
-        let dm_name = format!("[DM] {}", self.core.resolve_name(&sender));
-        self.chat_panel.push(dm_id, dm_name, text, None, None);
-    }
 
-    pub fn handle_invite(&mut self, sender: PeerId, invite: InvitePayload) {
-        let topic_id = invite.topic_id;
-
-        // Follow the invite into the new topic.
-        self.core.join_topic(&topic_id);
-
-        let from = self.core.resolve_name(&sender);
-        self.chat_panel.push(
-            "system".to_string(),
-            "system".to_string(),
-            format!(
-                "{} invited you to '{}' — switched to #{}",
-                from, invite.display_name, topic_id
-            ),
-            None,
-            None,
-        );
-    }
 
     /// The input box: top border, wrapped text, bottom border, then the
     /// status row (pi-style). With fewer than 3 rows the bottom border
