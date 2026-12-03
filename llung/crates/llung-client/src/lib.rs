@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 
 pub mod agents;
 pub mod commandimpls;
+pub mod completion;
 pub mod commands;
 pub mod network;
 pub mod paths;
