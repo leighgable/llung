@@ -13,7 +13,7 @@ use llung_client::commands::{
 };
 use llung_client::paths::{expand_file_mentions, normalize_plot_path};
 use llung_client::spawn::{stored_spawn, SpawnSpec};
-use llung_client::util::{MESH_TARGET, should_dial_for_mesh, tier_label};
+use llung_client::util::tier_label;
 use core::option::Option::None;
 use crossterm::{
     ExecutableCommand,
@@ -331,7 +331,7 @@ impl App {
                     self.handle_agent_stream(stream_ev);
                 }
                 Some(req) = perm_rx.recv() => {
-                    self.queue_permission(req);
+                    self.core.queue_permission(req);
                 }
                 Some((cid, result)) = async {
                     match self.core.image_result_rx.as_mut() {
@@ -347,7 +347,7 @@ impl App {
                     // layout cache is only dropped while something is
                     // actually spinning, so idle ticks cost nothing.
                     crate::spinner::tick();
-                    self.expire_permission();
+                    self.core.expire_permission();
                     if self.chat_panel.has_running_tools() || self.chat_panel.has_spinning_streams()
                     {
                         self.chat_panel.invalidate();
@@ -813,14 +813,14 @@ impl App {
         if self.core.pending_perm.is_some() {
             use agent::permissions::PermissionAnswer;
             match key.code {
-                KeyCode::Char('y') => self.answer_permission(PermissionAnswer::Once),
+                KeyCode::Char('y') => self.core.answer_permission(PermissionAnswer::Once),
                 KeyCode::Char('Y') => {
                     let allow = self.core.pending_perm
                         .as_ref()
                         .map(|r| r.allow_standing)
                         .unwrap_or(false);
                     if allow {
-                        self.answer_permission(PermissionAnswer::Standing);
+                        self.core.answer_permission(PermissionAnswer::Standing);
                     } else {
                         self.system(
                             "this tier has no 'always' — use `/grant <effect> perpetual`",
@@ -828,7 +828,7 @@ impl App {
                     }
                 }
                 KeyCode::Char('n') | KeyCode::Esc => {
-                    self.answer_permission(PermissionAnswer::Deny)
+                    self.core.answer_permission(PermissionAnswer::Deny)
                 }
                 _ => {}
             }
@@ -1106,97 +1106,6 @@ impl App {
                 self.core.on_image_fetched(db, &cid, &data);
             }
             _ => {}
-        }
-    }
-
-    /// Queue a permission request: shown one at a time; concurrent
-    /// asks from other agents wait their turn.
-    fn queue_permission(&mut self, req: agent::permissions::PermissionRequest) {
-        self.core.perm_queue.push_back(req);
-        self.promote_permission();
-    }
-
-    /// Move the next queued request onto the screen (if idle).
-    fn promote_permission(&mut self) {
-        if self.core.pending_perm.is_some() {
-            return;
-        }
-        if let Some(req) = self.core.perm_queue.pop_front() {
-            let standing = if req.allow_standing { " · Y always" } else { "" };
-            self.system(format!(
-                "🔐 {} asks for `{}`{}: {} — [y once{} · n deny]",
-                req.agent_name, req.effect, tier_label(req.tier), req.summary, standing,
-            ));
-            self.update_status_line_pending();
-            self.core.pending_perm = Some(req);
-        }
-    }
-
-    /// ` · agents: scout (gpu:torch 4m), helper` for the status row.
-    fn agents_status(&self) -> String {
-        if self.core.agent_cmd_txs.is_empty() {
-            return String::new();
-        }
-        let mut names: Vec<&String> = self.core.agent_cmd_txs.keys().collect();
-        names.sort();
-        let parts: Vec<String> = names
-            .into_iter()
-            .map(|n| match self.core.agent_status.get(n) {
-                Some(h) => agent::status::snapshot(h).short(),
-                None => n.clone(),
-            })
-            .collect();
-        format!(" · agents: {}", parts.join(", "))
-    }
-
-    /// Drop the on-screen permission prompt if its agent stopped waiting
-    /// (the request timed out, or the turn was stopped).
-    fn expire_permission(&mut self) {
-        if self.core.pending_perm.as_ref().is_some_and(|r| r.respond.is_closed()) {
-            if let Some(req) = self.core.pending_perm.take() {
-                self.system(format!(
-                    "🔐 `{}` for {} expired unanswered (treated as denied)",
-                    req.effect, req.agent_name
-                ));
-            }
-            self.core.status_line.clear();
-        }
-        self.core.perm_queue.retain(|r| !r.respond.is_closed());
-        self.promote_permission();
-    }
-
-    fn update_status_line_pending(&mut self) {
-        if let Some(req) = &self.core.pending_perm {
-            let always = if req.allow_standing { " · Y=always" } else { "" };
-            self.core.status_line = format!(
-                "⏳ permission: {} → `{}` — y=once{} · n=deny",
-                req.agent_name, req.effect, always
-            );
-        }
-    }
-
-    /// Answer the on-screen permission prompt (y/Y/n).
-    fn answer_permission(&mut self, answer: agent::permissions::PermissionAnswer) {
-        // Anything an approved launch writes straight to the TTY lands
-        // outside ratatui's knowledge. Sandboxes use a user systemd
-        // scope with --no-ask-password, so the old polkit TTY prompt is
-        // gone; this repaint (and the one when the tool result arrives,
-        // and Ctrl+L) is cheap insurance against other residue.
-        self.repaint = true;
-        if let Some(req) = self.core.pending_perm.take() {
-            let verb = match answer {
-                agent::permissions::PermissionAnswer::Once => "allowed (once)",
-                agent::permissions::PermissionAnswer::Standing => "allowed (always)",
-                agent::permissions::PermissionAnswer::Deny => "denied",
-            };
-            self.system(format!("🔐 `{}` for {} {}", req.effect, req.agent_name, verb));
-            let _ = req.respond.send(answer);
-        }
-        self.promote_permission();
-        // Restore the normal status row on the next relevant update;
-        // cheap to redo now only when idle.
-        if self.core.pending_perm.is_none() {
-            self.core.status_line.clear();
         }
     }
 
@@ -1667,7 +1576,7 @@ impl App {
         let status_owned = if self.core.pending_perm.is_some() {
             self.core.status_line.clone()
         } else {
-            format!("{}{}", self.core.status_line, self.agents_status())
+            format!("{}{}", self.core.status_line, self.core.agents_status())
         };
         let taffy_ui = &mut self.taffy_ui;
         let chat_panel = &mut self.chat_panel;

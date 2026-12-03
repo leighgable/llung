@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 pub mod commands;
 pub mod network;
 pub mod paths;
+pub mod perm;
 pub mod spawn;
 pub mod util;
 
