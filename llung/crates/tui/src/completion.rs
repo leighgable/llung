@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 
 use crate::theme::{Role, Theme};
 
-pub use llung_client::completion::{Completion, Item, MAX_VISIBLE, for_input, for_path_field};
+pub use llung_client::completion::{Completion, Item, for_input, for_path_field};
 
 /// Render the picker into its own rect: a title border row
 /// (" spawn · backend ") then the selectable items with the detail

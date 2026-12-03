@@ -29,7 +29,7 @@ hickory-resolver = { version = "0.25", default-features = false, features = ["sy
 
 
 # API-key storage: freedesktop Secret Service (gnome-keyring / KWallet).
-# iOS has no Secret Service; the module stubs out there (ios-bridge
+# iOS has no Secret Service; the module stubs out there (llung-ffi
 # links this crate).
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 secret-service = { version = "4", features = ["rt-tokio-crypto-rust"] }

@@ -28,6 +28,11 @@ pub mod perm;
 pub mod spawn;
 pub mod util;
 
+/// The topic every client starts in. One definition, used by
+/// `ClientCore::new` and by frontends that let the user override it
+/// (CLI `--topic`, the FFI `ClientConfig.topic`).
+pub const DEFAULT_TOPIC: &str = "introductions";
+
 /// What a frontend should do with a stored message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum ViewDisposition {
@@ -68,6 +73,17 @@ pub enum ClientEvent {
         name: String,
         text: String,
     },
+}
+
+/// Topic names as users write them: `#lab` and ` lab ` both mean `lab`.
+/// Empty falls back to [`DEFAULT_TOPIC`].
+pub fn normalize_topic(raw: &str) -> String {
+    let t = raw.trim().trim_start_matches('#').trim();
+    if t.is_empty() {
+        DEFAULT_TOPIC.to_string()
+    } else {
+        t.to_string()
+    }
 }
 
 /// A peer as the app core knows it. The UI thumbnail cache lives in
@@ -150,16 +166,23 @@ pub struct ClientCore {
 }
 
 impl ClientCore {
-    pub fn new(config: CoreConfig, machine: MachineIdentity) -> Self {
+    /// `config.chat_topic` is the start topic: it is normalized here
+    /// (trimmed, `#` stripped, empty → [`DEFAULT_TOPIC`]) and written
+    /// back into `config`, so the topic the UI shows and the topic the
+    /// network subscribes to (`start_network` → `LlungApp::init`) are
+    /// always the same string.
+    pub fn new(mut config: CoreConfig, machine: MachineIdentity) -> Self {
         let (image_tx, image_rx) = mpsc::channel::<(String, Option<(String, Vec<u8>)>)>(32);
+        let topic = normalize_topic(&config.chat_topic);
+        config.chat_topic = topic.clone();
         Self {
             config,
             peer_id: machine.peer_id.to_base58(),
             machine,
             cmd_tx: None,
             my_name: String::new(),
-            chats: vec!["introductions".to_string()],
-            current_topic: "introductions".to_string(),
+            chats: vec![topic.clone()],
+            current_topic: topic,
             known_peers: HashMap::new(),
             agent_cmd_txs: HashMap::new(),
             agent_grant_txs: HashMap::new(),
@@ -290,11 +313,18 @@ impl ClientCore {
 
     /// Join a topic: track it in the chats sidebar, switch to it, and
     /// subscribe the network. Idempotent — safe to call on every invite.
+    /// Switch to (and subscribe) a topic. Unlike [`ClientCore::new`], a
+    /// blank name is a NO-OP here — it must never silently jump to the
+    /// default topic.
     pub fn join_topic(&mut self, topic_id: &str) {
-        if !self.chats.iter().any(|t| t == topic_id) {
-            self.chats.push(topic_id.to_string());
+        if topic_id.trim().trim_start_matches('#').trim().is_empty() {
+            return;
         }
-        self.current_topic = topic_id.to_string();
+        let topic_id = normalize_topic(topic_id);
+        if !self.chats.iter().any(|t| *t == topic_id) {
+            self.chats.push(topic_id.clone());
+        }
+        self.current_topic = topic_id.clone();
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.try_send(NetworkCommand::SubscribeTopic {
                 topic: IdentTopic::new(topic_id),
@@ -399,5 +429,66 @@ impl ClientCore {
                 .flatten();
             let _ = result_tx.send((cid_owned, result)).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llung_core::identity::machine::MachineIdentity;
+
+    fn machine() -> MachineIdentity {
+        let keypair = libp2p::identity::Keypair::generate_ed25519();
+        let peer_id = keypair.public().to_peer_id();
+        MachineIdentity {
+            keypair,
+            peer_id,
+            device_name: "test-device".to_string(),
+            being_id: String::new(),
+        }
+    }
+
+    /// The configured start topic wins over the default, and is
+    /// normalized the same way for the UI and the network.
+    #[test]
+    fn start_topic_comes_from_the_config() {
+        let cfg = |topic: &str| CoreConfig {
+            db_path: "/tmp/x.db".into(),
+            chat_topic: topic.to_string(),
+            relays: Vec::new(),
+        };
+
+        let core = ClientCore::new(cfg("lab"), machine());
+        assert_eq!(core.current_topic, "lab");
+        assert_eq!(core.config.chat_topic, "lab", "network subscribes to the same topic");
+        assert_eq!(core.chats, vec!["lab".to_string()]);
+
+        // User spellings normalize identically in both places.
+        let core = ClientCore::new(cfg("  #Lab-Room "), machine());
+        assert_eq!(core.current_topic, "Lab-Room");
+        assert_eq!(core.config.chat_topic, "Lab-Room");
+
+        // Empty falls back to the default.
+        let core = ClientCore::new(cfg(""), machine());
+        assert_eq!(core.current_topic, DEFAULT_TOPIC);
+        assert_eq!(core.config.chat_topic, DEFAULT_TOPIC);
+    }
+
+    #[test]
+    fn join_topic_normalizes_and_dedupes() {
+        let mut core = ClientCore::new(
+            CoreConfig {
+                db_path: "/tmp/x.db".into(),
+                chat_topic: "introductions".into(),
+                relays: Vec::new(),
+            },
+            machine(),
+        );
+        core.join_topic("#lab");
+        assert_eq!(core.current_topic, "lab");
+        core.join_topic("lab");
+        assert_eq!(core.chats, vec!["introductions".to_string(), "lab".to_string()]);
+        core.join_topic("   ");
+        assert_eq!(core.current_topic, "lab", "an empty topic changes nothing");
     }
 }

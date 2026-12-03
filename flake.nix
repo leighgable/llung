@@ -235,6 +235,15 @@
                 "rustfmt"
                 "clippy"
               ];
+              # Apple targets for the llung-ffi XCFramework / LlungKit
+              # (plan B3: scripts/build-xcframework.sh). Darwin only —
+              # Xcode and xcodebuild deliberately stay outside Nix.
+              targets = lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+                "aarch64-apple-darwin"
+                "x86_64-apple-darwin"
+                "aarch64-apple-ios"
+                "aarch64-apple-ios-sim"
+              ];
             }
           );
           python_tool = pkgs.python314.withPackages (

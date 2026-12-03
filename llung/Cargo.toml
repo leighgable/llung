@@ -5,7 +5,7 @@ members = [
   "crates/cli",
   "crates/tui",
   "crates/relay",
-  "crates/ios-bridge",
+  "crates/llung-ffi",
   "crates/agent",
   "crates/agent-rt",
   "crates/llung-pdf",

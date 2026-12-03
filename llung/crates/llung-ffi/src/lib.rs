@@ -1,0 +1,1190 @@
+//! llung-ffi — the UniFFI bridge between Rust and the Swift apps
+//! (B3). Renamed from `ios-bridge`: it serves macOS and iOS alike.
+//!
+//! Shape: ONE [`Client`] object per app, owning the single tokio
+//! runtime for the process. The object is a thin command sender; an
+//! actor task owns the [`ClientCore`] and the SQLite handle, runs the
+//! same select loop the TUI and CLI run, and pushes every
+//! [`ClientEvent`] out through the [`EventListener`] callback the
+//! foreign side implements (Swift wraps it in an `AsyncStream`).
+//!
+//! No app logic lives here: commands go in, core events come out, and
+//! the only transformation is the DTO mapping at the boundary.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use llung_client::input::FrontendAction;
+use llung_client::{ClientCore, ClientEvent, ViewDisposition, DEFAULT_TOPIC};
+use llung_core::config::CoreConfig;
+use llung_core::identity::being::{create_local_being, BeingKind};
+use llung_core::network::message::{Attachment, ChatMessage, MessageKind};
+use llung_core::network::NetworkEvent;
+use llung_core::storage::db::Database;
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+
+uniffi::setup_scaffolding!();
+
+// ─────────────────────────────────────────────────────────────────────
+// Errors
+// ─────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum FfiError {
+    #[error("the client is not running any more")]
+    Closed,
+    #[error("startup failed: {message}")]
+    Startup { message: String },
+    #[error("the client did not answer within {secs}s")]
+    Timeout { secs: u64 },
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Data types crossing the boundary
+// ─────────────────────────────────────────────────────────────────────
+
+/// Startup configuration. Swift owns the paths: on iOS everything must
+/// live inside the app container, so `dirs` is never consulted here.
+#[derive(Debug, uniffi::Record)]
+pub struct ClientConfig {
+    /// Absolute path of the account SQLite database.
+    pub db_path: String,
+    /// Start topic; `None` = the client default (`introductions`).
+    pub topic: Option<String>,
+    /// Relay multiaddrs (`LLUNG_RELAY` on the desktop clients). Phones
+    /// behind CGNAT need at least one.
+    pub relays: Vec<String>,
+    /// Restore every remembered agent at startup. Desktop hosts say
+    /// true; iOS says false — agents run on a desktop peer there.
+    pub restore_agents: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum ViewDto {
+    Render,
+    OtherBranch,
+    OffTopic,
+}
+
+impl From<ViewDisposition> for ViewDto {
+    fn from(v: ViewDisposition) -> Self {
+        match v {
+            ViewDisposition::Render => ViewDto::Render,
+            ViewDisposition::OtherBranch => ViewDto::OtherBranch,
+            ViewDisposition::OffTopic => ViewDto::OffTopic,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum MessageKindDto {
+    Human,
+    Agent,
+    System,
+    Notes,
+    Media,
+    ToolCall { tool_name: String, arguments: String },
+    ToolResponse { tool_name: String, error: bool },
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AttachmentDto {
+    pub cid: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub kind: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+impl From<&Attachment> for AttachmentDto {
+    fn from(a: &Attachment) -> Self {
+        Self {
+            cid: a.cid.clone(),
+            filename: a.filename.clone(),
+            mime_type: a.mime_type.clone(),
+            size_bytes: a.size_bytes,
+            kind: format!("{:?}", a.kind),
+            width: a.width,
+            height: a.height,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MessageDto {
+    pub id: String,
+    pub topic: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub content: String,
+    pub kind: MessageKindDto,
+    pub parent_id: Option<String>,
+    pub attachment: Option<AttachmentDto>,
+    pub timestamp: u64,
+}
+
+fn message_dto(msg: &ChatMessage) -> MessageDto {
+    let kind = match &msg.kind {
+        MessageKind::Human => MessageKindDto::Human,
+        MessageKind::Agent => MessageKindDto::Agent,
+        MessageKind::System => MessageKindDto::System,
+        MessageKind::Notes => MessageKindDto::Notes,
+        MessageKind::Media(_) => MessageKindDto::Media,
+        MessageKind::ToolCall {
+            tool_name,
+            arguments,
+        } => MessageKindDto::ToolCall {
+            tool_name: tool_name.clone(),
+            arguments: arguments.clone(),
+        },
+        MessageKind::ToolResponse {
+            tool_name, error, ..
+        } => MessageKindDto::ToolResponse {
+            tool_name: tool_name.clone(),
+            error: *error,
+        },
+    };
+    MessageDto {
+        id: msg.id.clone(),
+        topic: msg.topic.clone(),
+        sender_id: msg.sender_id.clone(),
+        sender_name: msg.sender_name.clone(),
+        content: msg.content.clone(),
+        kind,
+        parent_id: msg.parent_id.clone(),
+        attachment: msg.attachment.as_ref().map(AttachmentDto::from),
+        timestamp: msg.timestamp,
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum StreamState {
+    Working,
+    Thought,
+    Delta,
+    Retract,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PermissionPromptDto {
+    pub agent_name: String,
+    pub agent_id: String,
+    pub effect: String,
+    pub tier: String,
+    pub summary: String,
+    /// False when the tier forbids standing grants: the UI must not
+    /// offer "always" (mirrors `PermissionRequest::allow_standing`).
+    pub allow_standing: bool,
+}
+
+/// Identity of a prompt for transition tracking (see `sync_prompt`).
+fn prompt_key(p: &PermissionPromptDto) -> String {
+    format!("{}\u{0}{}\u{0}{}", p.agent_id, p.effect, p.summary)
+}
+
+fn prompt_dto(req: &agent::permissions::PermissionRequest) -> PermissionPromptDto {
+    PermissionPromptDto {
+        agent_name: req.agent_name.clone(),
+        agent_id: req.agent_id.clone(),
+        effect: req.effect.clone(),
+        tier: format!("{:?}", req.tier),
+        summary: req.summary.clone(),
+        allow_standing: req.allow_standing,
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum PermissionAnswerDto {
+    Once,
+    Standing,
+    Deny,
+}
+
+impl From<PermissionAnswerDto> for agent::permissions::PermissionAnswer {
+    fn from(a: PermissionAnswerDto) -> Self {
+        use agent::permissions::PermissionAnswer as A;
+        match a {
+            PermissionAnswerDto::Once => A::Once,
+            PermissionAnswerDto::Standing => A::Standing,
+            PermissionAnswerDto::Deny => A::Deny,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PeerDto {
+    pub id: String,
+    pub name: String,
+    pub avatar_cid: Option<String>,
+    /// True when this peer can receive encrypted DMs (invite needs it).
+    pub can_dm: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AgentDto {
+    pub name: String,
+    /// One-line live status (phase, turn time, queue).
+    pub status: String,
+}
+
+/// Everything a renderer needs to draw the current state. Cheap to
+/// build; call it after events that change structure (topic switch,
+/// agent spawn) rather than per frame.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ClientSnapshot {
+    pub registered: bool,
+    pub my_name: String,
+    pub peer_id: String,
+    pub self_being_id: String,
+    pub current_topic: String,
+    pub topics: Vec<String>,
+    pub peers: Vec<PeerDto>,
+    pub agents: Vec<AgentDto>,
+    pub prompt: Option<PermissionPromptDto>,
+    pub status_line: String,
+}
+
+/// Core → foreign events. Terminal-only signals (`Repaint`,
+/// `StatusDirty`) are dropped here: a SwiftUI renderer has no cells to
+/// repaint and reads the status row from [`ClientSnapshot`].
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiEvent {
+    /// Account loaded (or just registered) and the swarm is up.
+    Ready {
+        name: String,
+        peer_id: String,
+        topic: String,
+    },
+    /// No account in this database yet: call `register`.
+    NeedsRegistration,
+    /// A system line (command output, warnings, errors).
+    Notice { text: String },
+    /// A persisted chat message plus how to treat it.
+    Message { message: MessageDto, view: ViewDto },
+    /// History sync merged unseen messages.
+    HistoryMerged { new_count: u32 },
+    /// An image (avatar, attachment) landed in the local cache.
+    ImageCached { cid: String },
+    PeerRenamed { being_id: String, name: String },
+    TopicJoined { topic: String },
+    DirectMessage { sender_id: String, name: String, text: String },
+    /// An agent needs a decision: answer with `answer_permission`.
+    PermissionRequested { prompt: PermissionPromptDto },
+    /// The prompt was settled (locally or by expiry): dismiss the sheet.
+    PermissionSettled { effect: String },
+    /// Live agent output.
+    Stream {
+        state: StreamState,
+        message_id: String,
+        sender: String,
+        delta: String,
+    },
+    /// `/key set <provider>`: show a secure field, then call `store_key`.
+    KeyEntryRequested { provider: String },
+    /// `/quit`: the host app decides what that means.
+    QuitRequested,
+    /// Unrecoverable: the actor stopped. Create a new client.
+    Fatal { message: String },
+}
+
+/// Map one core event to zero or more FFI events (pure function; the
+/// unit tests below pin it).
+fn ffi_events(ev: ClientEvent) -> Vec<FfiEvent> {
+    match ev {
+        ClientEvent::Notice(text) => vec![FfiEvent::Notice { text }],
+        ClientEvent::MessageStored { msg, view } => vec![FfiEvent::Message {
+            message: message_dto(&msg),
+            view: view.into(),
+        }],
+        ClientEvent::HistoryMerged { new_count } => vec![FfiEvent::HistoryMerged {
+            new_count: new_count as u32,
+        }],
+        ClientEvent::ImageCached { cid } => vec![FfiEvent::ImageCached { cid }],
+        ClientEvent::PeerRenamed { being_id, name } => vec![FfiEvent::PeerRenamed { being_id, name }],
+        ClientEvent::TopicJoined { topic } => vec![FfiEvent::TopicJoined { topic }],
+        ClientEvent::DirectMessage {
+            sender_id,
+            name,
+            text,
+        } => vec![FfiEvent::DirectMessage {
+            sender_id,
+            name,
+            text,
+        }],
+        // Terminal-only.
+        ClientEvent::Repaint | ClientEvent::StatusDirty => vec![],
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Callback interface (implemented in Swift, bridged to an AsyncStream)
+// ─────────────────────────────────────────────────────────────────────
+
+#[uniffi::export(with_foreign)]
+pub trait EventListener: Send + Sync {
+    fn on_event(&self, event: FfiEvent);
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Actor: owns the core + DB, runs the loop, emits events
+// ─────────────────────────────────────────────────────────────────────
+
+type ImageResult = (String, Option<(String, Vec<u8>)>);
+/// Reply channel for the two calls that need an answer. `std` (not
+/// tokio) so waiting never needs a reactor and never panics when a
+/// foreign thread calls in.
+type Reply<T> = std::sync::mpsc::Sender<Result<T, FfiError>>;
+
+enum Command {
+    Input { line: String },
+    Register { name: String, avatar_path: Option<String>, reply: Reply<()> },
+    Answer { answer: PermissionAnswerDto },
+    Grant { effect: String, agent: Option<String>, allow: bool },
+    Spawn { name: String, terms: Vec<String> },
+    Stop { agent: Option<String> },
+    StoreKey { provider: String, key: String },
+    DeleteKey { provider: String },
+    Snapshot { reply: Reply<ClientSnapshot> },
+    Shutdown,
+}
+
+struct Actor {
+    core: ClientCore,
+    db: Database,
+    listener: Arc<dyn EventListener>,
+    restore_agents: bool,
+    /// Taken by `run` (kept out of the signature so `create` can build
+    /// everything on the actor's own thread).
+    cmd_rx: Option<mpsc::Receiver<Command>>,
+    /// The prompt currently shown to the foreign UI, so transitions
+    /// (queued → promoted → answered → expired) become exactly one
+    /// `PermissionRequested` / `PermissionSettled` pair.
+    prompt: Option<PermissionPromptDto>,
+}
+
+impl Actor {
+    fn emit(&self, ev: FfiEvent) {
+        self.listener.on_event(ev);
+    }
+
+    /// Flush the core's outbox, in order, then reconcile the
+    /// permission sheet with whatever the core now holds.
+    fn drain(&mut self) {
+        for ev in self.core.take_events() {
+            for out in ffi_events(ev) {
+                self.emit(out);
+            }
+        }
+        self.sync_prompt();
+    }
+
+    /// Emit the prompt transitions since the last drain.
+    ///
+    /// `PermissionRequest` carries no id, so "the same prompt" is
+    /// decided by its fingerprint (agent + effect + summary). Two
+    /// byte-identical prompts back to back therefore collapse into one
+    /// sheet; the notice text still shows both, so nothing is silent.
+    fn sync_prompt(&mut self) {
+        let now = self.core.pending_perm.as_ref().map(prompt_dto);
+        let same = match (&self.prompt, &now) {
+            (Some(a), Some(b)) => prompt_key(a) == prompt_key(b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        if let Some(old) = self.prompt.take() {
+            self.emit(FfiEvent::PermissionSettled {
+                effect: old.effect,
+            });
+        }
+        if let Some(prompt) = now {
+            self.emit(FfiEvent::PermissionRequested {
+                prompt: prompt.clone(),
+            });
+            self.prompt = Some(prompt);
+        }
+    }
+
+    /// Load the account (if any) and start the swarm.
+    async fn boot(&mut self) -> Option<mpsc::Receiver<NetworkEvent>> {
+        match self.db.load_being() {
+            Ok(Some(being)) => self.start(being).await,
+            Ok(None) => {
+                self.emit(FfiEvent::NeedsRegistration);
+                None
+            }
+            Err(e) => {
+                self.emit(FfiEvent::Fatal {
+                    message: format!("could not load the account: {e}"),
+                });
+                None
+            }
+        }
+    }
+
+    /// Adopt a being, start the network, restore agents. `None` when
+    /// the network failed (the caller reports Fatal).
+    async fn start(
+        &mut self,
+        being: llung_core::identity::being::Being,
+    ) -> Option<mpsc::Receiver<NetworkEvent>> {
+        let name = being.human_name.clone();
+        self.core.setup_identity(&being);
+        match self.core.start_network(being).await {
+            Ok(rx) => {
+                let (peer_id, topic) = (self.core.peer_id.clone(), self.core.current_topic.clone());
+                if self.restore_agents {
+                    self.core.restore_all_agents(&self.db).await;
+                } else {
+                    self.core.resume_agents(&self.db).await;
+                }
+                self.drain();
+                self.emit(FfiEvent::Ready {
+                    name,
+                    peer_id,
+                    topic,
+                });
+                Some(rx)
+            }
+            Err(e) => {
+                self.drain();
+                self.emit(FfiEvent::Fatal {
+                    message: format!("the network failed to start: {e}"),
+                });
+                None
+            }
+        }
+    }
+
+    /// The frontend-only arms of the shared command table.
+    async fn frontend_action(&mut self, action: FrontendAction) {
+        match action {
+            FrontendAction::Quit => self.emit(FfiEvent::QuitRequested),
+            FrontendAction::RunPlot { arguments, .. } => {
+                match ClientCore::run_plot(&arguments).await {
+                    Ok(output) => self.emit(FfiEvent::Notice { text: output }),
+                    Err(e) => self.emit(FfiEvent::Notice {
+                        text: format!("[tool error] plot_device: {e}"),
+                    }),
+                }
+            }
+            FrontendAction::KeyEntry { provider } => {
+                self.emit(FfiEvent::KeyEntryRequested { provider })
+            }
+            FrontendAction::ToggleSidebar { .. }
+            | FrontendAction::Theme { .. }
+            | FrontendAction::Branch { .. } => self.emit(FfiEvent::Notice {
+                text: "that command belongs to the terminal UI; it has no effect here".into(),
+            }),
+        }
+    }
+
+    fn snapshot(&self) -> ClientSnapshot {
+        let mut peers: Vec<PeerDto> = self
+            .core
+            .known_peers
+            .iter()
+            .map(|(id, info)| PeerDto {
+                id: id.clone(),
+                name: info.name.clone(),
+                avatar_cid: info.avatar_cid.clone(),
+                can_dm: info.enc_public_key.is_some(),
+            })
+            .collect();
+        peers.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+
+        let mut agents: Vec<AgentDto> = self
+            .core
+            .agent_status
+            .iter()
+            .map(|(name, handle)| AgentDto {
+                name: name.clone(),
+                status: agent::status::snapshot(handle).short(),
+            })
+            .collect();
+        agents.sort_by(|a, b| a.name.cmp(&b.name));
+
+        ClientSnapshot {
+            registered: !self.core.self_being_id.is_empty(),
+            my_name: self.core.my_name.clone(),
+            peer_id: self.core.peer_id.clone(),
+            self_being_id: self.core.self_being_id.clone(),
+            current_topic: self.core.current_topic.clone(),
+            topics: self.core.chats.clone(),
+            peers,
+            agents,
+            prompt: self.core.pending_perm.as_ref().map(prompt_dto),
+            status_line: self.core.status_line.clone(),
+        }
+    }
+
+    /// The select loop. Receivers are locals (not fields) so the arm
+    /// bodies can borrow the actor mutably — the same shape as the
+    /// TUI's run loop.
+    async fn run(
+        mut self,
+        mut stream_rx: mpsc::Receiver<agent::AgentStream>,
+        mut perm_rx: mpsc::Receiver<agent::permissions::PermissionRequest>,
+        mut image_rx: Option<mpsc::Receiver<ImageResult>>,
+    ) {
+        let mut cmd_rx = self.cmd_rx.take().expect("actor built with a command receiver");
+        let mut event_rx = self.boot().await;
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+
+        loop {
+            tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    let Some(cmd) = cmd else { break };
+                    match cmd {
+                        Command::Input { line } => {
+                            // Before `Ready` (or after a failed network
+                            // start) there is nowhere to publish: refuse
+                            // instead of silently storing a local-only
+                            // message.
+                            if self.core.cmd_tx.is_none() {
+                                self.emit(FfiEvent::Notice {
+                                    text: "not connected yet — register the account or wait for ready".into(),
+                                });
+                                continue;
+                            }
+                            let outcome = self
+                                .core
+                                .handle_input(&line, &self.db)
+                                .await
+                                .map_err(|e| e.to_string());
+                            match outcome {
+                                Ok(Some(action)) => self.frontend_action(action).await,
+                                Ok(None) => {}
+                                Err(text) => {
+                                    self.emit(FfiEvent::Notice {
+                                        text: format!("error: {text}"),
+                                    })
+                                }
+                            }
+                            self.drain();
+                        }
+                        Command::Register { name, avatar_path, reply } => {
+                            match create_local_being(
+                                &self.db,
+                                name,
+                                avatar_path.as_deref(),
+                                BeingKind::Human,
+                            ) {
+                                Ok(being) => {
+                                    if let Some(rx) = self.start(being).await {
+                                        event_rx = Some(rx);
+                                    }
+                                    let _ = reply.send(Ok(()));
+                                }
+                                Err(e) => {
+                                    let _ = reply.send(Err(FfiError::Startup {
+                                        message: e.to_string(),
+                                    }));
+                                }
+                            }
+                        }
+                        Command::Answer { answer } => {
+                            if self.core.pending_perm.is_none() {
+                                self.emit(FfiEvent::Notice {
+                                    text: "no pending permission request".into(),
+                                });
+                            } else {
+                                self.core.answer_permission(answer.into());
+                            }
+                            self.drain();
+                        }
+                        Command::Grant { effect, agent, allow } => {
+                            self.core.grant_change(effect, agent, allow).await;
+                            self.drain();
+                        }
+                        Command::Spawn { name, terms } => {
+                            let spawned = self
+                                .core
+                                .spawn_from_command(&self.db, name, terms)
+                                .await
+                                .map_err(|e| e.to_string());
+                            if let Err(e) = spawned {
+                                self.emit(FfiEvent::Notice {
+                                    text: format!("could not spawn the agent: {e}"),
+                                });
+                            }
+                            self.drain();
+                        }
+                        Command::Stop { agent } => {
+                            self.core.stop_agents(agent.as_deref().unwrap_or("")).await;
+                            self.drain();
+                        }
+                        Command::StoreKey { provider, key } => {
+                            self.core.store_key(provider, key).await;
+                            self.drain();
+                        }
+                        Command::DeleteKey { provider } => {
+                            self.core.delete_key(provider).await;
+                            self.drain();
+                        }
+                        Command::Snapshot { reply } => {
+                            let _ = reply.send(Ok(self.snapshot()));
+                        }
+                        Command::Shutdown => break,
+                    }
+                }
+                ev = async {
+                    match event_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(ev) = ev {
+                        self.core.handle_network_event(ev, &self.db);
+                        self.drain();
+                    }
+                }
+                Some(stream) = stream_rx.recv() => {
+                    use agent::AgentStream as S;
+                    let (state, message_id, sender, delta) = match stream {
+                        S::Working { message_id, sender_name, .. } =>
+                            (StreamState::Working, message_id, sender_name, String::new()),
+                        S::Thought { message_id, delta, .. } =>
+                            (StreamState::Thought, message_id, String::new(), delta),
+                        S::Delta { message_id, sender_name, delta, .. } =>
+                            (StreamState::Delta, message_id, sender_name, delta),
+                        S::Retract { message_id, .. } =>
+                            (StreamState::Retract, message_id, String::new(), String::new()),
+                    };
+                    self.emit(FfiEvent::Stream { state, message_id, sender, delta });
+                }
+                Some(req) = perm_rx.recv() => {
+                    self.core.queue_permission(req);
+                    self.drain();
+                }
+                Some((cid, result)) = async {
+                    match image_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.core.handle_image_result(&self.db, cid, result);
+                    self.drain();
+                }
+                _ = tick.tick() => {
+                    // Expired prompts drop out of the core; sync_prompt
+                    // turns that into PermissionSettled.
+                    self.core.expire_permission();
+                    self.drain();
+                }
+            }
+        }
+        tracing::info!("llung-ffi actor stopped");
+    }
+}
+
+/// Open the database and wire the actor. Runs ON the actor thread: the
+/// SQLite handle is `!Send`, so nothing here may cross a thread
+/// boundary afterwards.
+/// What `build_actor` hands to the actor thread: the actor plus the
+/// receivers it selects over.
+type ActorParts = (
+    Actor,
+    mpsc::Receiver<agent::AgentStream>,
+    mpsc::Receiver<agent::permissions::PermissionRequest>,
+    Option<mpsc::Receiver<ImageResult>>,
+);
+
+fn build_actor(
+    config: ClientConfig,
+    listener: Arc<dyn EventListener>,
+    cmd_rx: mpsc::Receiver<Command>,
+) -> Result<ActorParts, FfiError> {
+    let (db, machine) = Database::new(&config.db_path)
+        .map_err(|e| FfiError::Startup { message: e.to_string() })?;
+
+    // No hardcoded topic here: Swift may pick one, `ClientCore::new`
+    // normalizes it and falls back to DEFAULT_TOPIC — the network then
+    // subscribes to exactly the topic the UI shows.
+    let topic = config.topic.clone().unwrap_or_default();
+
+    let mut core = ClientCore::new(
+        CoreConfig {
+            db_path: config.db_path.clone().into(),
+            chat_topic: topic,
+            relays: config.relays.clone(),
+        },
+        machine,
+    );
+
+    // Agent streaming + permission prompts arrive on channels the
+    // frontend owns (same wiring as the TUI and CLI loops).
+    let (stream_tx, stream_rx) = mpsc::channel::<agent::AgentStream>(256);
+    core.stream_tx = Some(stream_tx);
+    let (perm_tx, perm_rx) = mpsc::channel::<agent::permissions::PermissionRequest>(32);
+    core.perm_tx = Some(perm_tx);
+    let image_rx = core.image_result_rx.take();
+
+    Ok((
+        Actor {
+            core,
+            db,
+            listener,
+            restore_agents: config.restore_agents,
+            prompt: None,
+            cmd_rx: Some(cmd_rx),
+        },
+        stream_rx,
+        perm_rx,
+        image_rx,
+    ))
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// The object Swift holds
+// ─────────────────────────────────────────────────────────────────────
+
+/// The runtime for one client. It is driven by `block_on` on a
+/// dedicated thread (see `create`): the SQLite handle inside the core
+/// is `!Send`, so the actor future cannot be `spawn`ed — exactly the
+/// situation the TUI and CLI are in under `#[tokio::main]`. Tasks the
+/// core spawns (agent loops, image fetches) still land on the worker
+/// threads.
+///
+/// One `Client` per process is the intended shape (plan B3: "one tokio
+/// runtime per process, owned by the FFI object"); a second client
+/// would get its own runtime and is logged as a mistake.
+fn runtime() -> Result<Runtime, FfiError> {
+    static CLIENTS: AtomicUsize = AtomicUsize::new(0);
+    let n = CLIENTS.fetch_add(1, Ordering::Relaxed);
+    if n > 0 {
+        tracing::warn!("creating a second llung-ffi Client (and runtime) in this process");
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("llung-ffi")
+        .build()
+        .map_err(|e| FfiError::Startup {
+            message: format!("could not start the tokio runtime: {e}"),
+        })
+}
+
+#[derive(uniffi::Object)]
+pub struct Client {
+    /// Keeps the runtime alive for as long as the app holds the client.
+    #[allow(dead_code)]
+    rt: Arc<Runtime>,
+    cmd_tx: mpsc::Sender<Command>,
+}
+
+impl Client {
+    fn send(&self, cmd: Command) -> Result<(), FfiError> {
+        self.cmd_tx.try_send(cmd).map_err(|_| FfiError::Closed)
+    }
+
+    /// Send a command and wait for its reply (registration, snapshot).
+    fn request<T: Send + 'static>(
+        &self,
+        build: impl FnOnce(Reply<T>) -> Command,
+    ) -> Result<T, FfiError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send(build(tx))?;
+        rx.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| FfiError::Timeout { secs: 30 })?
+    }
+}
+
+#[uniffi::export]
+impl Client {
+    /// Create the client: opens the account database, starts the actor
+    /// and begins delivering events to `listener`.
+    #[uniffi::constructor]
+    pub fn create(
+        config: ClientConfig,
+        listener: Arc<dyn EventListener>,
+    ) -> Result<Arc<Self>, FfiError> {
+        let rt = Arc::new(runtime()?);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(64);
+        // Startup errors (bad db path, unreadable account) are reported
+        // synchronously, even though the database is opened on the
+        // actor's thread (it is !Send).
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), FfiError>>();
+
+        {
+            let rt = rt.clone();
+            std::thread::Builder::new()
+                .name("llung-ffi-actor".into())
+                .spawn(move || {
+                    let built = build_actor(config, listener, cmd_rx);
+                    let (actor, stream_rx, perm_rx, image_rx) = match built {
+                        Ok(parts) => {
+                            let _ = ready_tx.send(Ok(()));
+                            parts
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    rt.block_on(actor.run(stream_rx, perm_rx, image_rx));
+                })
+                .map_err(|e| FfiError::Startup {
+                    message: format!("could not start the client thread: {e}"),
+                })?;
+        }
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(60))
+            .map_err(|_| FfiError::Timeout { secs: 60 })??;
+
+        Ok(Arc::new(Self { rt, cmd_tx }))
+    }
+
+    /// One line of user input: a chat message or a `/command`. Results
+    /// arrive as events.
+    pub fn submit(&self, line: String) -> Result<(), FfiError> {
+        self.send(Command::Input { line })
+    }
+
+    /// Register the account in this database (after `NeedsRegistration`).
+    pub fn register(&self, name: String, avatar_path: Option<String>) -> Result<(), FfiError> {
+        self.request(|reply| Command::Register {
+            name,
+            avatar_path,
+            reply,
+        })
+    }
+
+    /// Answer the pending permission prompt.
+    pub fn answer_permission(&self, answer: PermissionAnswerDto) -> Result<(), FfiError> {
+        self.send(Command::Answer { answer })
+    }
+
+    /// Standing grant (`/grant <effect> perpetual [agent]` when `allow`,
+    /// `/grant revoke …` otherwise).
+    pub fn set_grant(
+        &self,
+        effect: String,
+        agent: Option<String>,
+        allow: bool,
+    ) -> Result<(), FfiError> {
+        self.send(Command::Grant {
+            effect,
+            agent,
+            allow,
+        })
+    }
+
+    /// `/agent spawn <name> [backend=… model=… thinking=…]`.
+    pub fn spawn_agent(&self, name: String, terms: Vec<String>) -> Result<(), FfiError> {
+        self.send(Command::Spawn { name, terms })
+    }
+
+    /// `/stop [agent]`: abort the running turn(s).
+    pub fn stop_agents(&self, agent: Option<String>) -> Result<(), FfiError> {
+        self.send(Command::Stop { agent })
+    }
+
+    /// Store an API key (Keychain on Apple platforms — see
+    /// `llung_core::secrets`).
+    pub fn store_key(&self, provider: String, key: String) -> Result<(), FfiError> {
+        self.send(Command::StoreKey { provider, key })
+    }
+
+    pub fn delete_key(&self, provider: String) -> Result<(), FfiError> {
+        self.send(Command::DeleteKey { provider })
+    }
+
+    /// Current state for rendering.
+    pub fn snapshot(&self) -> Result<ClientSnapshot, FfiError> {
+        self.request(|reply| Command::Snapshot { reply })
+    }
+
+    /// Stop the actor. The runtime stays (one per process); the object
+    /// is unusable afterwards.
+    pub fn shutdown(&self) {
+        let _ = self.send(Command::Shutdown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llung_core::network::message::{AttachmentKind, MessageKind};
+
+    fn msg(kind: MessageKind, content: &str) -> ChatMessage {
+        ChatMessage {
+            id: "id1".into(),
+            topic: "lab".into(),
+            sender_id: "12D3".into(),
+            sender_name: "alice".into(),
+            parent_id: None,
+            kind,
+            content: content.into(),
+            attachment: None,
+            timestamp: 7,
+        }
+    }
+
+    #[test]
+    fn message_kinds_map_one_to_one() {
+        let m = msg(MessageKind::Human, "hi");
+        assert!(matches!(message_dto(&m).kind, MessageKindDto::Human));
+
+        let m = msg(
+            MessageKind::ToolCall {
+                tool_name: "bash".into(),
+                arguments: "{}".into(),
+            },
+            "",
+        );
+        match message_dto(&m).kind {
+            MessageKindDto::ToolCall {
+                tool_name,
+                arguments,
+            } => {
+                assert_eq!(tool_name, "bash");
+                assert_eq!(arguments, "{}");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let m = msg(
+            MessageKind::ToolResponse {
+                tool_name: "bash".into(),
+                result_summary: "ok".into(),
+                error: true,
+            },
+            "boom",
+        );
+        match message_dto(&m).kind {
+            MessageKindDto::ToolResponse { tool_name, error } => {
+                assert_eq!(tool_name, "bash");
+                assert!(error);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Content, ids and timestamps survive untouched.
+        let d = message_dto(&msg(MessageKind::Agent, "answer"));
+        assert_eq!((d.id.as_str(), d.sender_name.as_str(), d.timestamp), ("id1", "alice", 7));
+        assert_eq!(d.content, "answer");
+    }
+
+    #[test]
+    fn attachments_cross_the_boundary() {
+        let mut m = msg(MessageKind::Media(dummy_attachment()), "caption");
+        m.attachment = Some(dummy_attachment());
+        let d = message_dto(&m);
+        assert!(matches!(d.kind, MessageKindDto::Media));
+        let att = d.attachment.expect("attachment");
+        assert_eq!(att.cid, "cid1");
+        assert_eq!(att.kind, "Image");
+        assert_eq!(att.size_bytes, 12);
+    }
+
+    fn dummy_attachment() -> Attachment {
+        Attachment {
+            cid: "cid1".into(),
+            filename: "plot.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 12,
+            kind: AttachmentKind::Image,
+            width: Some(4),
+            height: Some(2),
+        }
+    }
+
+    /// Terminal-only signals must not reach a native renderer; every
+    /// other event maps to exactly one FFI event.
+    #[test]
+    fn terminal_only_events_are_dropped() {
+        assert!(ffi_events(ClientEvent::Repaint).is_empty());
+        assert!(ffi_events(ClientEvent::StatusDirty).is_empty());
+
+        let one = ffi_events(ClientEvent::Notice("n".into()));
+        assert_eq!(one.len(), 1);
+        assert!(matches!(&one[0], FfiEvent::Notice { text } if text == "n"));
+
+        let one = ffi_events(ClientEvent::MessageStored {
+            msg: msg(MessageKind::Human, "hi"),
+            view: ViewDisposition::OtherBranch,
+        });
+        match &one[0] {
+            FfiEvent::Message { view, message } => {
+                assert!(matches!(view, ViewDto::OtherBranch));
+                assert_eq!(message.content, "hi");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let one = ffi_events(ClientEvent::HistoryMerged { new_count: 3 });
+        assert!(matches!(&one[0], FfiEvent::HistoryMerged { new_count } if *new_count == 3));
+
+        let one = ffi_events(ClientEvent::DirectMessage {
+            sender_id: "s".into(),
+            name: "[DM] bob".into(),
+            text: "hey".into(),
+        });
+        assert!(matches!(&one[0], FfiEvent::DirectMessage { name, .. } if name == "[DM] bob"));
+    }
+
+    #[test]
+    fn permission_answers_round_trip() {
+        use agent::permissions::PermissionAnswer as A;
+        assert_eq!(A::from(PermissionAnswerDto::Once), A::Once);
+        assert_eq!(A::from(PermissionAnswerDto::Standing), A::Standing);
+        assert_eq!(A::from(PermissionAnswerDto::Deny), A::Deny);
+    }
+
+    #[test]
+    fn prompts_carry_the_tier_and_standing_flag() {
+        let (respond, _rx) = tokio::sync::oneshot::channel();
+        let req = agent::permissions::PermissionRequest {
+            agent_name: "scout".into(),
+            agent_id: "being1".into(),
+            effect: "gpu:torch".into(),
+            tier: agent::effects::Tier::Gpu,
+            summary: "run a training step".into(),
+            allow_standing: true,
+            respond,
+        };
+        let dto = prompt_dto(&req);
+        assert_eq!(dto.effect, "gpu:torch");
+        assert_eq!(dto.tier, "Gpu");
+        assert!(dto.allow_standing);
+        assert_eq!(dto.agent_name, "scout");
+    }
+    // ── End-to-end: the actor thread, the runtime and the reply
+    // channels. No network assertions (a sandbox may have none): the
+    // point is that create → event → command → snapshot → shutdown
+    // works across the thread boundary with a !Send database.
+
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<String>>);
+
+    impl EventListener for Recorder {
+        fn on_event(&self, event: FfiEvent) {
+            self.0.lock().expect("recorder").push(tag(&event));
+        }
+    }
+
+    /// Stable name per event case, so tests can assert on sequences.
+    fn tag(ev: &FfiEvent) -> String {
+        match ev {
+            FfiEvent::Ready { .. } => "ready",
+            FfiEvent::NeedsRegistration => "needs_registration",
+            FfiEvent::Notice { .. } => "notice",
+            FfiEvent::Message { .. } => "message",
+            FfiEvent::HistoryMerged { .. } => "history_merged",
+            FfiEvent::ImageCached { .. } => "image_cached",
+            FfiEvent::PeerRenamed { .. } => "peer_renamed",
+            FfiEvent::TopicJoined { .. } => "topic_joined",
+            FfiEvent::DirectMessage { .. } => "direct_message",
+            FfiEvent::PermissionRequested { .. } => "permission_requested",
+            FfiEvent::PermissionSettled { .. } => "permission_settled",
+            FfiEvent::Stream { .. } => "stream",
+            FfiEvent::KeyEntryRequested { .. } => "key_entry_requested",
+            FfiEvent::QuitRequested => "quit_requested",
+            FfiEvent::Fatal { .. } => "fatal",
+        }
+        .to_string()
+    }
+
+    fn temp_db(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "llung-ffi-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("node.db")
+    }
+
+    /// Wait until the recorder holds an event tagged `want`.
+    fn wait_for(rec: &Recorder, want: &str) -> bool {
+        for _ in 0..200 {
+            if rec.0.lock().unwrap().iter().any(|t| t == want) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        false
+    }
+
+    #[test]
+    fn boots_unregistered_then_registers_and_serves_snapshots() {
+        let db_path = temp_db("register");
+        let rec = Arc::new(Recorder::default());
+        let client = Client::create(
+            ClientConfig {
+                db_path: db_path.to_str().unwrap().to_string(),
+                topic: Some("#lab".to_string()),
+                relays: Vec::new(),
+                restore_agents: false,
+            },
+            rec.clone(),
+        )
+        .expect("client creates");
+
+        // A fresh database asks for registration before anything else.
+        assert!(wait_for(&rec, "needs_registration"), "no needs_registration: {:?}", rec.0.lock().unwrap());
+
+        // Input before the network is up is refused, not silently stored.
+        client.submit("hello".into()).expect("submit accepted for delivery");
+        assert!(wait_for(&rec, "notice"), "no refusal notice");
+
+        // Register: a request/reply round trip to the actor thread.
+        client
+            .register("Tester".into(), None)
+            .expect("register succeeds");
+        // Either the swarm came up (ready) or the sandbox has no network
+        // (fatal) — both prove the event path works; nothing may hang.
+        assert!(
+            wait_for(&rec, "ready") || wait_for(&rec, "fatal"),
+            "no terminal event after register: {:?}",
+            rec.0.lock().unwrap()
+        );
+
+        let snap = client.snapshot().expect("snapshot");
+        assert!(snap.registered, "snapshot must report the account");
+        assert_eq!(snap.my_name, "Tester");
+        assert_eq!(snap.current_topic, "lab", "the '#' prefix is trimmed");
+        assert!(!snap.peer_id.is_empty());
+        assert!(snap.agents.is_empty());
+        assert!(snap.prompt.is_none());
+
+        client.shutdown();
+        // After shutdown the actor is gone: commands report Closed
+        // instead of hanging (the channel may still accept briefly, so
+        // only assert that nothing panics).
+        let _ = client.submit("after shutdown".into());
+        std::fs::remove_dir_all(db_path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn create_reports_a_bad_database_path() {
+        let rec = Arc::new(Recorder::default());
+        // `Client` has no Debug impl (uniffi object), so match instead
+        // of expect_err.
+        let err = match Client::create(
+            ClientConfig {
+                db_path: "/nonexistent-dir-xyz/node.db".into(),
+                topic: None,
+                relays: Vec::new(),
+                restore_agents: false,
+            },
+            rec,
+        ) {
+            Ok(_) => panic!("an unwritable database path must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, FfiError::Startup { .. }),
+            "expected a Startup error, got {err:?}"
+        );
+    }
+}

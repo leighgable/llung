@@ -42,7 +42,6 @@ pub struct ThemeStartup {
     pub notices: Vec<String>,
 }
 use std::collections::HashMap;
-use std::error::Error;
 use std::io;
 use std::result::Result;
 // use taffy::{Dimension, Display, FlexDirection, NodeId, Size, TaffyTree};
@@ -1755,7 +1754,7 @@ mod tests {
         assert_eq!(buf[(2, 0)].symbol(), "s");
         assert_eq!(buf[(1, 1)].symbol(), "›");
         assert_eq!(buf[(3, 1)].symbol(), "l"); // "llamacpp"
-        assert!(comp.visible_rows() <= 1 + crate::completion::MAX_VISIBLE);
+        assert!(comp.visible_rows() <= 1 + llung_client::completion::MAX_VISIBLE);
         // Selection movement wraps and stays renderable.
         let mut comp = comp;
         comp.move_selection(1);

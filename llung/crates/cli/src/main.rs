@@ -380,7 +380,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let topic = opts.topic.unwrap_or_else(|| "introductions".to_string());
+    let topic = opts
+        .topic
+        .unwrap_or_else(|| llung_client::DEFAULT_TOPIC.to_string());
     let mut core = ClientCore::new(
         CoreConfig {
             db_path: db_path.clone(),

@@ -1,0 +1,34 @@
+[package]
+name = "llung-ffi"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "llung_ffi"
+# staticlib/cdylib for the Apple XCFramework (scripts/build-xcframework.sh);
+# rlib so `cargo test -p llung-ffi` can run the unit tests.
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[dependencies]
+llung-client = { path = "../llung-client" }
+llung-core = { path = "../llung-core" }
+# Only for the permission/stream/agent-status types that cross the bridge.
+# B3 note: making this (and llung-client's use of it) iOS-conditional is
+# the remaining "iOS never links agent" work — see B3-NOTES.md.
+agent = { path = "../agent" }
+tokio.workspace = true
+futures.workspace = true
+tracing.workspace = true
+thiserror = "2"
+uniffi = "0.28"
+# Only for `src/bin/uniffi-bindgen.rs` (the Swift binding generator).
+# uniffi's own `cli` feature pulls clap, which the nix vendor set does
+# not carry — this is the 40-line stand-in.
+uniffi_bindgen = { version = "0.28", default-features = false }
+camino = "1"
+
+[[bin]]
+# `cargo run --bin uniffi-bindgen -- generate …`: the Swift/Kotlin binding
+# generator, pinned to the same uniffi version as the scaffolding.
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"

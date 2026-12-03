@@ -257,7 +257,7 @@ async fn run_tui(
 
     // The App owns everything from here: splash screen -> account load ->
     // registration (if needed) -> network start -> chat.
-    let config = CoreConfig::new(db_path, "introductions".into())
+    let config = CoreConfig::new(db_path, llung_client::DEFAULT_TOPIC.to_string())
         .with_relays(CoreConfig::relays_from_env());
     let mut app = App::new(term, config, machine, theme);
     app.run(&mut db).await
