@@ -3,6 +3,12 @@ name = "cli"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+# Distinct binary name: the TUI is `llung`, this is `llung-cli` (the old
+# help text already called it that). Package name stays `cli`.
+name = "llung-cli"
+path = "src/main.rs"
+
 [dependencies]
 llung-client = { path = "../llung-client" }
 llung-core = { path = "../llung-core" }

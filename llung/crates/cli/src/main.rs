@@ -7,11 +7,11 @@
 // and collects one line of input at a time.
 //
 // Modes:
-//   llung                 interactive line mode (a chat REPL)
-//   llung --headless      no TTY: hosts the remembered agents so a
+//   llung-cli                 interactive line mode (a chat REPL)
+//   llung-cli --headless      no TTY: hosts the remembered agents so a
 //                         phone or another machine can drive them
-//   llung --json          events as JSON lines (scripting, e2e tests)
-//   llung key <sub>       API-key management, before any account work
+//   llung-cli --json          events as JSON lines (scripting, e2e tests)
+//   llung-cli key <sub>       API-key management, before any account work
 
 use agent::permissions::{PermissionAnswer, PermissionRequest};
 use llung_client::input::FrontendAction;
@@ -25,8 +25,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
 const USAGE: &str = "\
-Usage: llung [OPTIONS]
-       llung key <set|get|delete|list> [provider]
+Usage: llung-cli [OPTIONS]
+       llung-cli key <set|get|delete|list> [provider]
 
 Options:
   --headless         Host agents without a TTY (server / background mode).
@@ -46,13 +46,13 @@ A permission prompt takes over the next line: answer y (once),
 Y (always, when the tier allows it) or n (deny).
 
 Key management (works on a fresh machine, no account needed):
-  echo \"sk-...\" | llung key set kimi
-  llung key get kimi        # prints the key (for scripts)
-  llung key delete kimi
-  llung key list";
+  echo \"sk-...\" | llung-cli key set kimi
+  llung-cli key get kimi        # prints the key (for scripts)
+  llung-cli key delete kimi
+  llung-cli key list";
 
 const KEY_USAGE: &str = "\
-Usage: llung key <set|get|delete|list> [provider]
+Usage: llung-cli key <set|get|delete|list> [provider]
 
 Providers name a model backend's API key (kimi, anthropic). Keys are stored
 in the login keyring (freedesktop Secret Service), encrypted at rest;
@@ -101,7 +101,7 @@ fn parse_args_from(args: &[String]) -> Result<Options, String> {
                 } else if let Some(topic) = other.strip_prefix("--topic=") {
                     opts.topic = Some(topic.to_string());
                 } else {
-                    return Err(format!("unknown argument: {other}\n\n{USAGE}"));
+                    return Err(format!("unknown argument: {other}"));
                 }
             }
         }
@@ -232,7 +232,7 @@ async fn handle_frontend_action(
             // No masked input in a line client: warn, then read one line.
             out.line(format!(
                 "Enter the {provider} API key (it will ECHO on this terminal — \
-                 prefer `llung key set {provider}` piped on stdin):"
+                 prefer `llung-cli key set {provider}` piped on stdin):"
             ));
             let mut key = String::new();
             if std::io::stdin().read_line(&mut key).unwrap_or(0) > 0 {
@@ -281,7 +281,7 @@ async fn run_key_command(args: &[String]) -> Result<bool, Box<dyn std::error::Er
             std::io::stdin().read_line(&mut key)?;
             let key = key.trim();
             if key.is_empty() {
-                return Err("empty key — pipe it on stdin: echo \"sk-...\" | llung key set {provider}".into());
+                return Err("empty key — pipe it on stdin: echo \"sk-...\" | llung-cli key set {provider}".into());
             }
             llung_core::secrets::store_api_key(provider, key).await?;
             println!("Stored {provider} API key in the login keyring.");
@@ -341,9 +341,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if run_key_command(&args).await? {
         return Ok(());
     }
-    let mut opts = match parse_args()? {
-        Some(opts) => opts,
-        None => return Ok(()),
+    let mut opts = match parse_args() {
+        Ok(Some(opts)) => opts,
+        Ok(None) => return Ok(()),
+        // Usage errors go to stderr unescaped (a Debug-printed Box<Error>
+        // would show the help text as one line of \n escapes).
+        Err(e) => {
+            eprintln!("{e}\n\n{USAGE}");
+            std::process::exit(2);
+        }
     };
     let out = if opts.json { Output::Json } else { Output::Plain };
 
@@ -363,7 +369,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(b) => b,
         None if opts.headless => {
             return Err(
-                "no account registered — run `llung` (or the TUI) once interactively first".into(),
+                "no account registered — run `llung-cli` (or the TUI) once interactively first".into(),
             )
         }
         None => {
@@ -392,7 +398,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     core.setup_identity(&being);
     let mut event_rx = core.start_network(being).await?;
     out.line(format!(
-        "llung — {} in #{} ({})",
+        "llung-cli — {} in #{} ({})",
         core.my_name, core.current_topic, core.peer_id
     ));
     drain(out, &mut core);

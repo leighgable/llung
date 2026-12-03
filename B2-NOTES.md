@@ -38,13 +38,19 @@ all byte-identical.
 **3. New CLI** — `crates/cli/src/main.rs` (rewritten, 129 → ~640 lines
 incl. tests)
 ```
-llung                     interactive line mode (chat REPL)
-llung --headless          no TTY; hosts remembered agents
-llung --json              JSON-lines events on stdout, human text on stderr
-llung --grant <effect>    standing grant at startup (repeatable)
-llung --topic <name>      start topic (default: introductions)
-llung key set|get|delete|list [provider]     (kept)
+llung-cli                     interactive line mode (chat REPL)
+llung-cli --headless          no TTY; hosts remembered agents
+llung-cli --json              JSON-lines events on stdout, human text on stderr
+llung-cli --grant <effect>    standing grant at startup (repeatable)
+llung-cli --topic <name>      start topic (default: introductions)
+llung-cli key set|get|delete|list [provider]     (kept)
 ```
+Binary renamed `cli` → `llung-cli` via `[[bin]]` (package name stays
+`cli`, so `-p cli` and the workspace are untouched): its own help text
+already said `llung-cli key set kimi`, and nothing in `flake.nix` or
+`scripts/` referenced the old binary name. Usage errors now print the
+help to stderr unescaped and exit 2 (a `Box<dyn Error>` Debug print
+showed them as one line of `\n` escapes).
 - One `tokio::select!` loop: stdin lines, network events, agent
   streams, permission prompts, relay image results, a 500 ms tick
   (`expire_permission`), Ctrl+C. Same wiring the TUI uses; the core
@@ -118,6 +124,8 @@ llung key set|get|delete|list [provider]     (kept)
 4. **`/branch` and `/theme` are reported as unavailable in the CLI.**
    Branch navigation is TUI view state (B1 §8.2); messages are stored
    either way, so nothing is lost.
-5. Clippy `manual_strip`-style warnings inside moved code
+5. **Binary name** `cli` → `llung-cli` (see above) — flagged because it
+   is user-visible; revert by deleting the `[[bin]]` stanza.
+6. Clippy `manual_strip`-style warnings inside moved code
    (`commandimpls.rs`, `input.rs::parse_attach_args`) are the original
    code's, left verbatim per the B1 no-cleanup rule.
