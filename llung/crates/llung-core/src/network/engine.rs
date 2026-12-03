@@ -61,6 +61,36 @@ struct PendingSync {
 }
 const MAX_SYNC_ATTEMPTS: u32 = 3;
 
+/// Plan C4 reconnect policy: chase a dropped peer with capped backoff.
+/// A phone switching networks reconnects in seconds; a peer that left
+/// for good is given up on after [`MAX_REDIAL_ATTEMPTS`] tries (a later
+/// presence heartbeat or manual dial resets the state).
+const MAX_REDIAL_ATTEMPTS: u32 = 8;
+const REDIAL_BACKOFF: Duration = Duration::from_secs(2);
+const REDIAL_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+struct RedialState {
+    attempts: u32,
+    due: tokio::time::Instant,
+}
+
+impl RedialState {
+    fn fresh(now: tokio::time::Instant) -> Self {
+        Self { attempts: 0, due: now + REDIAL_BACKOFF }
+    }
+    /// Consume the deadline: Some(addr-set to dial) when due, otherwise
+    /// reschedule with exponential backoff.
+    fn take_if_due(&mut self, now: tokio::time::Instant) -> bool {
+        if now < self.due {
+            return false;
+        }
+        self.attempts += 1;
+        let backoff = (REDIAL_BACKOFF * (1u32 << self.attempts.min(4))).min(REDIAL_MAX_BACKOFF);
+        self.due = now + backoff;
+        true
+    }
+}
+
 pub struct NetworkEngine {
     swarm: Swarm<LlungBehaviour>,
     command_rx: mpsc::Receiver<NetworkCommand>,
@@ -98,6 +128,23 @@ pub struct NetworkEngine {
     pending_syncs: HashMap<request_response::OutboundRequestId, PendingSync>,
     /// The presence heartbeat topic (not a chat topic — never synced).
     presence_topic: TopicHash,
+    /// Plan C4 (reconnects): every address we have seen a peer at, from
+    /// successful connections (direct or relay-circuit). When the last
+    /// connection to a peer drops — a circuit reset, an idle-close, a
+    /// Wi-Fi ↔ cellular switch — the redial queue re-dials these.
+    addr_book: HashMap<PeerId, Vec<libp2p::Multiaddr>>,
+    /// Peers awaiting a reconnect, with their attempt count (backoff +
+    /// a cap so a peer that left for good is not chased forever).
+    redials: HashMap<PeerId, RedialState>,
+    /// Live relayed-vs-direct accounting, per machine peer: (direct
+    /// connections, circuit connections). Drives `PeerTransport` events
+    /// (plan C4: measure whether more NAT work is worth it).
+    transports: HashMap<PeerId, (usize, usize)>,
+    /// Active relay-reservation listeners (plan C4): listener id → relay
+    /// peer. A reservation exists exactly while its listener lives; on
+    /// close (relay restart, reservation timeout) the keep-alive tick
+    /// re-requests it.
+    reservation_listeners: HashMap<libp2p::core::transport::ListenerId, PeerId>,
     /// Per-topic symmetric keys (plan C3). A topic present here is
     /// private: payloads are sealed on publish and opened on receipt.
     /// Absent = public/plaintext (the lobby, and older peers).
@@ -138,6 +185,10 @@ impl NetworkEngine {
             pending_syncs: HashMap::new(),
             presence_topic,
             topic_keys: HashMap::new(),
+            addr_book: HashMap::new(),
+            redials: HashMap::new(),
+            transports: HashMap::new(),
+            reservation_listeners: HashMap::new(),
         }
     }
 
@@ -146,6 +197,8 @@ impl NetworkEngine {
         // Re-announce ourselves so peers that join later can still
         // resolve our human_name/avatar.
         let mut presence_tick = tokio::time::interval(Duration::from_secs(15));
+        let mut relay_keepalive = tokio::time::interval(Duration::from_secs(20));
+        let mut redial_tick = tokio::time::interval(Duration::from_secs(1));
         // Stay dialed to the configured relays: they carry gossipsub
         // across NATs, coordinate hole punching, and cache images.
         for addr in self.relay_addrs.clone() {
@@ -153,6 +206,13 @@ impl NetworkEngine {
             if let Err(e) = self.swarm.dial(addr.clone()) {
                 tracing::warn!(%addr, "relay dial failed: {e}");
             }
+            // Plan C4: reservations are requested once the relay
+            // connection is up (see `request_reservation`): asking the
+            // relay-client transport to listen BEFORE the connection
+            // exists makes libp2p drop the reservation listener
+            // immediately (observed: `Listener closed reason=Ok(())`
+            // before ConnectionEstablished, then every inbound circuit
+            // is denied with NO_RESERVATION).
         }
         loop {
             tokio::select! {
@@ -165,7 +225,33 @@ impl NetworkEngine {
                     self.handle_swarm_event(event).await;
                 }
 
-                // 3. Presence heartbeat on every joined topic. Addresses
+                // 3. Plan C4: relay keep-alive. The reservation follows
+                // the relay connection — if it drops, re-dial the relay
+                // and the relay client re-reserves automatically.
+                _ = relay_keepalive.tick() => {
+                    for addr in self.relay_addrs.clone() {
+                        let mut base = addr.clone();
+                        let relay_peer = match base.pop() {
+                            Some(libp2p::multiaddr::Protocol::P2p(p)) => p,
+                            _ => continue,
+                        };
+                        if self.connected.contains(&relay_peer) {
+                            // Connected: make sure a reservation is in
+                            // place (re-requested after listener loss).
+                            self.request_reservation(&addr);
+                        } else if let Err(err) = self.swarm.dial(addr.clone()) {
+                            tracing::debug!(%addr, "relay keep-alive dial failed: {err}");
+                        }
+                    }
+                }
+
+                // 4. Plan C4: reconnect dropped peers (circuit resets,
+                // interface switches) from the address book.
+                _ = redial_tick.tick() => {
+                    self.run_redials();
+                }
+
+                // 5. Presence heartbeat on every joined topic. Addresses
                 // are refreshed every beat: direct listeners plus any
                 // relay-circuit addresses we've been granted — that's how
                 // our other devices find us.
@@ -195,6 +281,95 @@ impl NetworkEngine {
                 }
             }
         }
+    }
+
+    /// Ask a relay for a reservation by listening on
+    /// `<relay>/p2p-circuit` — but ONLY while directly connected to it
+    /// (see the startup note: reserving before the connection exists
+    /// silently drops the listener). Idempotent per relay: the listener
+    /// keeps the reservation renewed until it closes.
+    fn request_reservation(&mut self, relay_addr: &libp2p::Multiaddr) {
+        let mut base = relay_addr.clone();
+        let Some(libp2p::multiaddr::Protocol::P2p(relay_peer)) = base.pop() else {
+            return;
+        };
+        if !self.connected.contains(&relay_peer) {
+            return;
+        }
+        if self.reservation_listeners.values().any(|p| *p == relay_peer) {
+            return;
+        }
+        let circuit = base.with(libp2p::multiaddr::Protocol::P2p(relay_peer))
+            .with(libp2p::multiaddr::Protocol::P2pCircuit);
+        match self.swarm.listen_on(circuit) {
+            Ok(id) => {
+                tracing::info!(%relay_addr, ?id, "requesting relay reservation");
+                self.reservation_listeners.insert(id, relay_peer);
+            }
+            Err(e) => tracing::warn!(%relay_addr, "relay reservation listen failed: {e}"),
+        }
+    }
+
+    /// Is this peer one of our configured relays (by the peer id at the
+    /// end of the relay multiaddr)?
+    fn is_relay_peer(&self, peer: &PeerId) -> bool {
+        self.relay_addrs.iter().any(|addr| {
+            let mut a = addr.clone();
+            matches!(a.pop(), Some(libp2p::multiaddr::Protocol::P2p(p)) if &p == peer)
+        }) || self.relays.contains(peer)
+    }
+
+    /// Dial every due redial candidate (plan C4). Addresses come from
+    /// the address book; a peer last seen through a relay is also given
+    /// a freshly synthesized circuit address for every relay we hold a
+    /// reservation through (the old circuit string dies with the
+    /// circuit — the new one must be rebuilt from the relay base).
+    fn run_redials(&mut self) {
+        let now = tokio::time::Instant::now();
+        let due: Vec<PeerId> = self
+            .redials
+            .iter_mut()
+            .filter_map(|(p, s)| if s.take_if_due(now) { Some(*p) } else { None })
+            .collect();
+        for peer in due {
+            // Relays are not chased through the redial queue: the
+            // keep-alive tick re-dials them, and a synthesized
+            // "circuit to the relay itself" address is meaningless.
+            if self.is_relay_peer(&peer) {
+                self.redials.remove(&peer);
+                continue;
+            }
+            let Some(state) = self.redials.get(&peer) else { continue };
+            if state.attempts > MAX_REDIAL_ATTEMPTS {
+                tracing::info!(%peer, "giving up reconnecting (left the group?)");
+                self.redials.remove(&peer);
+                continue;
+            }
+            let mut addrs: Vec<libp2p::Multiaddr> =
+                self.addr_book.get(&peer).cloned().unwrap_or_default();
+            // Re-synthesize circuit addresses: /…/p2p/<relay>/p2p-circuit/p2p/<peer>.
+            for relay in self.relay_addrs.clone() {
+                let mut base = relay.clone();
+                let Some(libp2p::multiaddr::Protocol::P2p(relay_peer)) = base.pop() else {
+                    continue;
+                };
+                let circuit = base
+                    .with(libp2p::multiaddr::Protocol::P2p(relay_peer))
+                    .with(libp2p::multiaddr::Protocol::P2pCircuit)
+                    .with(libp2p::multiaddr::Protocol::P2p(peer));
+                if !addrs.contains(&circuit) {
+                    addrs.push(circuit);
+                }
+            }
+            let attempts = state.attempts;
+            for addr in addrs {
+                tracing::info!(%peer, %addr, attempt = attempts, "reconnecting peer");
+                if let Err(e) = self.swarm.dial(addr) {
+                    tracing::debug!(%peer, "redial failed: {e}");
+                }
+            }
+        }
+        self.redials.retain(|_, s| s.attempts <= MAX_REDIAL_ATTEMPTS);
     }
 
     /// Seal a payload for a topic if we hold its key (plan C3); otherwise
@@ -482,8 +657,48 @@ impl NetworkEngine {
             SwarmEvent::ConnectionEstablished {
                 peer_id, endpoint, ..
             } => {
-                tracing::info!(%peer_id, ?endpoint, "connection established");
+                // Plan C4 (measure): is this path direct or through a
+                // relay circuit? Logged per connection and pushed up as
+                // a PeerTransport event for the peer list.
+                let dialed_addr = match &endpoint {
+                    libp2p::core::ConnectedPoint::Dialer { address, .. } => Some(address.clone()),
+                    libp2p::core::ConnectedPoint::Listener {
+                        send_back_addr, ..
+                    } => Some(send_back_addr.clone()),
+                };
+                let relayed = dialed_addr
+                    .as_ref()
+                    .is_some_and(|a| a.iter().any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit)));
+                tracing::info!(%peer_id, %relayed, ?endpoint, "connection established ({} path)", if relayed { "relayed" } else { "direct" });
                 self.connected.insert(peer_id);
+                if let Some(addr) = dialed_addr {
+                    let book = self.addr_book.entry(peer_id).or_default();
+                    if !book.contains(&addr) {
+                        book.push(addr);
+                    }
+                }
+                if relayed {
+                    self.transports.entry(peer_id).or_default().1 += 1;
+                } else {
+                    self.transports.entry(peer_id).or_default().0 += 1;
+                }
+                let _ = self.event_tx.send(NetworkEvent::PeerTransport {
+                    peer_id,
+                    connected: true,
+                    relayed: self
+                        .transports
+                        .get(&peer_id)
+                        .is_some_and(|t| t.0 == 0),
+                }).await;
+                // A successful connection ends the reconnect chase.
+                self.redials.remove(&peer_id);
+                // Plan C4: the relay connection is up — now (and only
+                // now) ask it for a reservation.
+                if self.is_relay_peer(&peer_id) {
+                    for addr in self.relay_addrs.clone() {
+                        self.request_reservation(&addr);
+                    }
+                }
                 // History sync happens over DIRECT (or relay-circuit)
                 // connections to chat peers — relays themselves serve no
                 // history. One sync per (peer, topic) per connection.
@@ -492,8 +707,61 @@ impl NetworkEngine {
                 }
                 self.flush_pending_image_publishes(peer_id);
             }
-            SwarmEvent::ConnectionClosed { peer_id, .. } => {
-                self.connected.remove(&peer_id);
+            SwarmEvent::ListenerClosed {
+                listener_id,
+                reason,
+                ..
+            } => {
+                if self.reservation_listeners.remove(&listener_id).is_some() {
+                    match reason {
+                        Ok(()) => tracing::info!(?listener_id, "relay reservation listener closed"),
+                        Err(e) => tracing::warn!(?listener_id, "relay reservation listener failed: {e}"),
+                    }
+                }
+            }
+            SwarmEvent::ConnectionClosed {
+                peer_id,
+                num_established,
+                endpoint,
+                ..
+            } => {
+                if let Some(t) = self.transports.get_mut(&peer_id) {
+                    let via_circuit = match &endpoint {
+                        libp2p::core::ConnectedPoint::Dialer { address, .. } => {
+                            address.iter().any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit))
+                        }
+                        libp2p::core::ConnectedPoint::Listener { .. } => false,
+                    };
+                    if via_circuit {
+                        t.1 = t.1.saturating_sub(1);
+                    } else {
+                        t.0 = t.0.saturating_sub(1);
+                    }
+                }
+                if num_established == 0 {
+                    self.connected.remove(&peer_id);
+                    let relayed = self
+                        .transports
+                        .get(&peer_id)
+                        .is_some_and(|t| t.0 == 0 && t.1 > 0);
+                    let _ = self.event_tx.send(NetworkEvent::PeerTransport {
+                        peer_id,
+                        connected: false,
+                        relayed,
+                    }).await;
+                    // Plan C4: a circuit reset (or any last-connection
+                    // drop) must NOT strand the peer until restart —
+                    // queue a capped, backed-off re-dial of everything
+                    // we know this peer lives at. A phone switching
+                    // Wi-Fi ↔ cellular reconnects in seconds; a peer
+                    // that left for good is abandoned after
+                    // MAX_REDIAL_ATTEMPTS (presence redials it anyway).
+                    if !self.is_relay_peer(&peer_id) && self.addr_book.contains_key(&peer_id) {
+                        self.redials
+                            .entry(peer_id)
+                            .or_insert_with(|| RedialState::fresh(tokio::time::Instant::now()));
+                    }
+                }
                 self.synced.retain(|(p, _)| *p != peer_id);
             }
             // Relay reservations: advertise the circuit address so our

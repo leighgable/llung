@@ -1,0 +1,36 @@
+# Plan C5: persistent agents for the always-on host.
+#
+# Location: ~/.config/llung/agents.toml   (override: LLUNG_AGENTS_FILE)
+# Read by `llung-cli --headless` at startup; entries are spawned in
+# order. Identities ride on the account DB (agent_spawns), so an entry
+# whose name was spawned before comes back with the SAME being, kernel
+# state, watches and inbox.
+#
+# API keys NEVER go here — they live in the login keyring / Keychain
+# (`llung-cli key set <provider>`). A cloud-backend agent whose key is
+# missing fails to spawn with a notice; local backends need no key.
+#
+# This file is written for you by `/agent spawn <name> … --save`
+# (name/backend/model/thinking/topics + the current allowlist and
+# standing grants are captured); edit it freely afterwards.
+
+# ── Example: local model, no key needed ─────────────────────────────
+[[agents]]
+name = "scout"
+backend = "llamacpp"          # llamacpp | lemonade | kimi | kimi-coding | anthropic
+# model = "…"                 # omit → backend default / llama-server discovery
+# thinking = "medium"         # low | medium | high (thinking-model backends)
+topics = ["introductions", "lab"]
+# Plan C1: being ids allowed to drive this agent. The account owner is
+# ALWAYS allowed even when omitted; list colleagues explicitly.
+authorized = []
+# Standing grants (skips the permission prompt — only safe with C1 in
+# place; a headless host denies anything NOT granted here).
+grants = ["gpu:torch", "proc:bash"]
+
+# ── Example: cloud backend (needs `llung-cli key set anthropic`) ────
+# [[agents]]
+# name = "scribe"
+# backend = "anthropic"
+# model = "claude-sonnet-4-5"
+# topics = ["notes"]

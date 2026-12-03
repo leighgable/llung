@@ -43,6 +43,17 @@ pub enum NetworkEvent {
     PeerDiscovered {
         peer_id: PeerId,
     },
+    /// Plan C4 (measure): a machine peer's transport changed. `connected`
+    /// goes false when the LAST connection to the peer closed; `relayed`
+    /// is true when the live connection runs over a `/p2p-circuit`
+    /// (through a relay) rather than directly. The peer list renders
+    /// this — the direct-vs-relayed ratio decides whether more NAT work
+    /// is worth it.
+    PeerTransport {
+        peer_id: PeerId,
+        connected: bool,
+        relayed: bool,
+    },
     ProfileUpdated {
         peer_id: PeerId,
         profile: Being,

@@ -44,12 +44,20 @@ impl ClientCore {
         } else {
             presence.being_id.clone()
         };
+        let machine = presence.machine_id.to_base58();
+        self.machine_beings.insert(machine.clone(), key.clone());
+        let relayed = self
+            .last_transports
+            .get(&machine)
+            .copied()
+            .unwrap_or(None);
         self.known_peers.insert(
             key.clone(),
             PeerRecord {
                 name: presence.human_name.clone(),
                 avatar_cid: presence.avatar_cid,
                 enc_public_key: presence.enc_public_key,
+                relayed,
             },
         );
         // Presence may arrive after the peer's messages did.
@@ -113,6 +121,28 @@ impl ClientCore {
         }
     }
 
+    /// Plan C4 (measure): a machine peer connected/disconnected, and
+    /// whether its live path is a relay circuit. Stamped onto the being
+    /// record the peer list shows (resolving machine → being through
+    /// presence, or C2's cached certs when presence hasn't arrived).
+    pub fn handle_peer_transport(&mut self, peer: PeerId, connected: bool, relayed: bool) {
+        let machine = peer.to_base58();
+        let flag = connected.then_some(relayed);
+        // Remember even without a mapping yet: presence may come later.
+        self.last_transports.insert(machine.clone(), flag);
+        // Machine → being comes from presence when it has arrived;
+        // until then the machine id itself keys the record (the same
+        // fallback handle_presence uses for cert-less peers).
+        let being = self
+            .machine_beings
+            .get(&machine)
+            .cloned()
+            .unwrap_or_else(|| machine.clone());
+        if let Some(info) = self.known_peers.get_mut(&being) {
+            info.relayed = flag;
+        }
+    }
+
     /// Cache a relay-fetched image locally; the frontend re-attaches
     /// thumbnails (load_missing_avatars) and redraws on `ImageCached`.
     pub fn on_image_fetched(&mut self, db: &Database, cid: &str, data: &[u8]) {
@@ -147,6 +177,13 @@ impl ClientCore {
                 self.handle_raw_text(sender, topic, text, db);
             }
 
+            NetworkEvent::PeerTransport {
+                peer_id,
+                connected,
+                relayed,
+            } => {
+                self.handle_peer_transport(peer_id, connected, relayed);
+            }
             NetworkEvent::DirectMessageReceived { sender, payload } => {
                 self.handle_direct_message(sender, payload, db);
             }
@@ -205,6 +242,7 @@ impl ClientCore {
                     name: msg.sender_name.clone(),
                     avatar_cid: None,
                     enc_public_key: None,
+                    relayed: None,
                 },
             );
         }

@@ -263,6 +263,15 @@ impl LlungApp {
 
         swarm.listen_on("/ip4/0.0.0.0/udp/0/quic-v1".parse()?)?;
         swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse()?)?;
+        // Plan C4 (IPv6): cellular networks are largely v6 and DCUtR
+        // over v6 gets through CGNAT more often than v4. Ephemeral
+        // ports, so the v4/v6 binds never collide. A host without IPv6
+        // (containers, some CI) logs and keeps running v4-only.
+        for v6 in ["/ip6/::/udp/0/quic-v1", "/ip6/::/tcp/0"] {
+            if let Err(e) = swarm.listen_on(v6.parse()?) {
+                tracing::debug!("{v6}: listen failed (no IPv6 on this host?): {e}");
+            }
+        }
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<NetworkCommand>(32);
         let (event_tx, event_rx) = mpsc::channel::<NetworkEvent>(32);

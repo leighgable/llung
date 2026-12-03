@@ -1,7 +1,7 @@
 //! Slash-command parsing, usage strings and command output text —
 //! moved verbatim from `tui/src/app.rs`.
 
-pub const SPAWN_USAGE: &str = "Usage: /agent spawn <name> [backend=llamacpp|lemonade|kimi|kimi-coding|anthropic] [model=<id>] [thinking=low|medium|high]";
+pub const SPAWN_USAGE: &str = "Usage: /agent spawn <name> [backend=llamacpp|lemonade|kimi|kimi-coding|anthropic] [model=<id>] [thinking=low|medium|high] [--save]";
 
 /// `/grant` subcommands, parsed for `handle_command`.
 #[derive(Debug, PartialEq)]
@@ -236,6 +236,7 @@ pub fn help_text() -> Vec<String> {
         "  /join #<topic> — switch to a topic (and subscribe)".into(),
         "  /invite <peer> [peer...] [#<topic>] [display name] — invite peers to a topic (default: current chat)".into(),
         "  /agent spawn <name> [backend=llamacpp|lemonade|kimi|kimi-coding|anthropic] [model=<id>] [thinking=low|medium|high] — spawn a local agent, then invite it like any peer".into(),
+        "  /agent spawn … --save — also record the agent in agents.toml so an always-on host (`llung-cli --headless`) restores it".into(),
         "  /key set kimi|anthropic — store a cloud API key in your login keyring from here (hidden input); /key list · /key delete".into(),
         "  /branch — where am I in the chat tree?".into(),
         "  /branch <n> — focus the message n-back; your next message forks the chat there".into(),

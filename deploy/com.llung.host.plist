@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Plan C5: launchd user agent for the llung always-on host (macOS).
+
+  Install:
+    mkdir -p ~/Library/LaunchAgents
+    sed -e "s|@LLUNG_CLI@|$(which llung-cli)|" \
+        -e "s|@LLUNG_RELAY@|/ip4/YOUR_RELAY_IP/tcp/4001/p2p/YOUR_RELAY_PEER_ID|" \
+        deploy/com.llung.host.plist > ~/Library/LaunchAgents/com.llung.host.plist
+    launchctl load ~/Library/LaunchAgents/com.llung.host.plist
+
+  Logs: ~/Library/Logs/llung/host.{out,err}.log
+
+  Keeping the Mac awake: launchd does NOT prevent idle sleep. Either
+  wrap the binary with `caffeinate -i` (uncomment the alternate
+  ProgramArguments below), or disable sleep on power in System
+  Settings. A sleeping laptop is an offline peer.
+
+  The local model server (llama-server) is a SIBLING service, not a
+  child of this one — run scripts/serve-sensenova.sh under its own
+  LaunchAgent/systemd unit so restarting either side is independent.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.llung.host</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <!-- Sleep-safe variant: caffeinate holds an idle-inhibit assertion
+             for the lifetime of the child process.
+        <string>/usr/bin/caffeinate</string>
+        <string>-i</string>
+        -->
+        <string>@LLUNG_CLI@</string>
+        <string>--headless</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <!-- Relay the host stays connected to (comma-separated; ship
+             /ip4 AND /ip6 multiaddrs when the relay has both — plan C4). -->
+        <key>LLUNG_RELAY</key>
+        <string>@LLUNG_RELAY@</string>
+        <!-- Optional: log level (default warn). -->
+        <key>RUST_LOG</key>
+        <string>warn</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>StandardOutPath</key>
+    <string>/tmp/llung-host.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/llung-host.err.log</string>
+</dict>
+</plist>

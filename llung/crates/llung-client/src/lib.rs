@@ -22,6 +22,7 @@ pub mod commandimpls;
 pub mod completion;
 pub mod input;
 pub mod commands;
+pub mod host;
 pub mod network;
 pub mod paths;
 pub mod perm;
@@ -94,6 +95,11 @@ pub struct PeerRecord {
     pub avatar_cid: Option<String>,
     /// X25519 key learned from presence; required to encrypt DMs to them.
     pub enc_public_key: Option<[u8; 32]>,
+    /// Plan C4 (measure): the last connection to this peer arrived
+    /// through a relay circuit rather than directly. None = never
+    /// observed. The direct-vs-relayed ratio decides whether more NAT
+    /// work is worth it, so the peer list shows it.
+    pub relayed: Option<bool>,
 }
 
 /// The app logic extracted from `tui::App`: identity, network
@@ -161,6 +167,14 @@ pub struct ClientCore {
     /// the entire messages table on every keystroke/message — the source
     /// of the research-scale lag.
     pub dag: Option<ChatDag>,
+    /// Machine peer id → last transport flag (connected? relayed?),
+    /// plan C4. Kept even before presence maps the machine to a being,
+    /// so the stamping happens whenever either side arrives first.
+    pub last_transports: HashMap<String, Option<bool>>,
+    /// Machine peer id → being id, learned from presence (the transport
+    /// events speak machine ids; the peer list is keyed by being id).
+    /// Plan C2's cached certs extend this to remote devices.
+    pub machine_beings: HashMap<String, String>,
     /// Core → frontend signals; drained with [`Self::take_events`].
     outbox: Vec<ClientEvent>,
 }
@@ -200,6 +214,8 @@ impl ClientCore {
             perm_tx: None,
             status_line: String::new(),
             dag: None,
+            machine_beings: HashMap::new(),
+            last_transports: HashMap::new(),
             outbox: Vec::new(),
         }
     }
@@ -290,6 +306,7 @@ impl ClientCore {
                 name: being.human_name.clone(),
                 avatar_cid: being.avatar_cid.clone(),
                 enc_public_key: None, // lazy loaded
+                relayed: None,
             },
         );
     }

@@ -1262,11 +1262,20 @@ impl App {
         let completion = &self.completion;
         let screen = self.screen;
         let sidebar_mode = self.sidebar_mode;
-        let peers: Vec<(String, String, Option<crate::avatar::AvatarThumbnail>)> = self
+        // Plan C4 (measure): the relayed flag rides into the peer list;
+        // the direct-vs-relayed ratio is what decides more NAT work.
+        let peers: Vec<(String, String, Option<crate::avatar::AvatarThumbnail>, bool)> = self
             .core
             .known_peers
             .iter()
-            .map(|(id, info)| (id.clone(), info.name.clone(), self.avatars.get(id).cloned()))
+            .map(|(id, info)| {
+                (
+                    id.clone(),
+                    info.name.clone(),
+                    self.avatars.get(id).cloned(),
+                    info.relayed == Some(true),
+                )
+            })
             .collect();
         let chats = &self.core.chats;
         let current_topic = &self.core.current_topic;
@@ -1514,7 +1523,7 @@ impl App {
         buf: &mut ratatui::buffer::Buffer,
         area: Rect,
         mode: SidebarMode,
-        peers: &[(String, String, Option<crate::avatar::AvatarThumbnail>)],
+        peers: &[(String, String, Option<crate::avatar::AvatarThumbnail>, bool)],
         chats: &[String],
         current_topic: &str,
         theme: &Theme,
@@ -1541,7 +1550,7 @@ impl App {
             SidebarMode::Peers => {
                 buf.set_string(x0 + 1, y0, " Peers ", theme.style(Role::PanelTitle));
                 let mut y = y0 + 2;
-                for (peer_id, name, avatar) in peers.iter() {
+                for (peer_id, name, avatar, relayed) in peers.iter() {
                     if y + 2 >= y1 {
                         break;
                     }
@@ -1561,10 +1570,16 @@ impl App {
                         );
                     }
 
-                    let name = if name.is_empty() {
+                    let base = if name.is_empty() {
                         &peer_id[..8.min(peer_id.len())]
                     } else {
                         name.as_str()
+                    };
+                    // Relayed peers get a marker (⛁ = through a relay).
+                    let name = if *relayed {
+                        format!("{base} ⛁")
+                    } else {
+                        base.to_string()
                     };
                     let avail = (x1.saturating_sub(x0 + 1)) as usize;
                     buf.set_stringn(x0 + 1, y + 2, name, avail, theme.style(Role::PeerName));

@@ -318,6 +318,7 @@ impl ClientCore {
                 name: name.clone(),
                 avatar_cid: None,
                 enc_public_key: None,
+                relayed: None,
             }
         );
 
@@ -495,7 +496,13 @@ impl ClientCore {
             self.notice(SPAWN_USAGE);
             return Ok(());
         }
-        let mut terms = terms;
+        // Plan C5: `/agent spawn … --save` also writes the persistent
+        // declaration (agents.toml) so an always-on host restores it.
+        let save = terms.iter().any(|t| t == "--save" || t == "save");
+        let mut terms: Vec<String> = terms
+            .into_iter()
+            .filter(|t| t != "--save" && t != "save")
+            .collect();
         let stored = stored_spawn(db, &name);
         // Bare `/agent spawn <name>` for an agent spawned
         // before: same backend/model/thinking as last time.
@@ -505,13 +512,155 @@ impl ClientCore {
             }
         }
         let mut topics = vec![self.current_topic.clone()];
-        for t in stored.map(|s| s.topics).unwrap_or_default() {
+        for t in stored.map(|s| s.topics).clone().unwrap_or_default() {
             if !topics.contains(&t) {
                 topics.push(t);
             }
         }
-        self.spawn_agent(db, name, terms, topics).await?;
+        let topics_for_save = topics.clone();
+        let terms_for_save = terms.clone();
+        self.spawn_agent(db, name.clone(), terms, topics).await?;
+        if save {
+            self.save_agent_declaration(db, &name, &terms_for_save, &topics_for_save)
+                .await;
+        }
         Ok(())
+    }
+
+    /// Write/update the agents.toml entry for a just-spawned agent
+    /// (plan C5). The current allowlist and grants are captured so the
+    /// host comes back exactly as configured. A failed write is a
+    /// NOTICE, never a spawn failure: the agent runs NOW regardless.
+    async fn save_agent_declaration(
+        &mut self,
+        db: &Database,
+        name: &str,
+        terms: &[String],
+        topics: &[String],
+    ) {
+        let mut backend = None;
+        let mut model = None;
+        let mut thinking = None;
+        for t in terms {
+            if let Some(v) = t.strip_prefix("backend=") {
+                backend = Some(v.to_string());
+            } else if let Some(v) = t.strip_prefix("model=") {
+                model = Some(v.to_string());
+            } else if let Some(v) = t.strip_prefix("thinking=") {
+                thinking = Some(v.to_string());
+            }
+        }
+        // Live allowlist + grants from the running loop (best effort;
+        // short timeouts — the file can always be hand-edited).
+        let being_id = db
+            .agent_spawn_load_all()
+            .ok()
+            .and_then(|all| all.into_iter().find(|(n, _, _)| n == name).map(|(_, b, _)| b));
+        let (authorized, grants) = match (&being_id, self.agent_grant_txs.get(name)) {
+            (Some(_), Some(tx)) => {
+                // Short round trips into the loop (same pattern as
+                // grant_list); a busy loop just yields empty lists —
+                // the file stays hand-editable.
+                let (asend, arecv) = tokio::sync::oneshot::channel();
+                let (gsend, grecv) = tokio::sync::oneshot::channel();
+                let _ = tx.try_send(agent::AgentCommand::ListAuthorized { respond: asend });
+                let _ = tx.try_send(agent::AgentCommand::ListGrants { respond: gsend });
+                let auth = tokio::time::timeout(std::time::Duration::from_millis(500), arecv)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default();
+                let grants = tokio::time::timeout(std::time::Duration::from_millis(500), grecv)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default();
+                (auth, grants)
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
+        let path = crate::host::host_config_path();
+        let mut cfg = crate::host::HostConfig::load(&path).unwrap_or_else(|e| {
+            tracing::warn!("{e}; writing a fresh file");
+            Default::default()
+        });
+        cfg.upsert(crate::host::AgentEntry {
+            name: name.to_string(),
+            backend,
+            model,
+            thinking,
+            topics: topics.to_vec(),
+            authorized,
+            grants,
+        });
+        match cfg.save(&path) {
+            Ok(()) => self.notice(format!("saved to {}", path.display())),
+            Err(e) => self.notice(format!("⚠ could not write {}: {e}", path.display())),
+        }
+    }
+
+    /// Plan C5: spawn every agent declared in `agents.toml`. Called by
+    /// an always-on host (`llung-cli --headless`) after the network is
+    /// up. Idempotent per process (a name already running is skipped)
+    /// and tolerant per entry: one bad entry warns, the rest spawn.
+    /// API keys are NOT in the file — a cloud backend without a keyring
+    /// entry fails to spawn with the usual `/key set` notice.
+    pub async fn spawn_host_agents(&mut self, db: &Database) {
+        let path = crate::host::host_config_path();
+        let cfg = match crate::host::HostConfig::load(&path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                self.notice(format!("⚠ {e}"));
+                return;
+            }
+        };
+        if cfg.agents.is_empty() {
+            return;
+        }
+        // The owner can always drive (see the host.rs note: a typo in
+        // `authorized` must not lock the operator out).
+        let owner = db.owner_being_id().ok().flatten();
+        for entry in cfg.agents {
+            if self.agent_grant_txs.contains_key(&entry.name) {
+                continue;
+            }
+            let mut topics = entry.topics.clone();
+            if topics.is_empty() {
+                topics.push(self.current_topic.clone());
+            }
+            tracing::info!(agent = %entry.name, "spawning persistent agent (agents.toml)");
+            if let Err(e) = self
+                .spawn_agent(db, entry.name.clone(), entry.terms(), topics)
+                .await
+            {
+                self.notice(format!("could not spawn persistent agent '{}': {e}", entry.name));
+                continue;
+            }
+            // C1 allowlist: the entry's ids + the owner.
+            let Some(tx) = self.agent_grant_txs.get(&entry.name) else {
+                continue;
+            };
+            let mut wanted = entry.authorized.clone();
+            if let Some(o) = &owner {
+                if !wanted.iter().any(|b| b == o) {
+                    wanted.push(o.clone());
+                }
+            }
+            for being in &wanted {
+                let _ = tx
+                    .send(agent::AgentCommand::Authorize {
+                        being_id: being.clone(),
+                    })
+                    .await;
+            }
+            for effect in &entry.grants {
+                let _ = tx
+                    .send(agent::AgentCommand::GrantStanding {
+                        effect: effect.clone(),
+                    })
+                    .await;
+            }
+        }
     }
 
     /// `/agent allow <agent> [<being-id>|me]` — with a being: let it

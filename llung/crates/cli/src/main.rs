@@ -30,9 +30,11 @@ Usage: llung-cli [OPTIONS]
 
 Options:
   --headless         Host agents without a TTY (server / background mode).
-                     Remembered agents are restored on start; permission
-                     prompts are answered by standing grants only — anything
-                     else is denied (see --grant).
+                     Spawns the agents declared in agents.toml (plan C5,
+                     see deploy/agents.toml.example), then restores any
+                     other remembered spawn. Permission prompts are
+                     answered by standing grants only — anything else is
+                     denied (see --grant).
   --json             Print events as JSON lines on stdout (implies quiet
                      prompts; human text goes to stderr).
   --grant <effect>   Add a standing grant for every local agent at startup
@@ -409,9 +411,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Agents ──
     if opts.headless {
-        // A headless host must answer @mentions even with nothing
-        // pending, so restore EVERY remembered spawn (the TUI only
-        // resumes the ones with watches or an unanswered inbox).
+        // Plan C5: agents declared in agents.toml are the contract of
+        // the host — spawn those FIRST (fresh provisioning or same
+        // identity via the DB spawn records).
+        core.spawn_host_agents(&db).await;
+        // Then any remembered spawn the file does not mention: a host
+        // must answer @mentions even with nothing pending (the TUI only
+        // resumes agents with watches or an unanswered inbox).
         core.restore_all_agents(&db).await;
     } else {
         core.resume_agents(&db).await;

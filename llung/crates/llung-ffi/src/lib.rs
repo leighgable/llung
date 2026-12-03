@@ -222,6 +222,10 @@ pub struct PeerDto {
     pub avatar_cid: Option<String>,
     /// True when this peer can receive encrypted DMs (invite needs it).
     pub can_dm: bool,
+    /// Plan C4 (measure): last connection arrived through a relay
+    /// circuit. `None` = never observed. The UIs badge these peers so
+    /// the direct-vs-relayed ratio is visible.
+    pub relayed: Option<bool>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -495,6 +499,7 @@ impl Actor {
                 name: info.name.clone(),
                 avatar_cid: info.avatar_cid.clone(),
                 can_dm: info.enc_public_key.is_some(),
+                relayed: info.relayed,
             })
             .collect();
         peers.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));

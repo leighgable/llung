@@ -22,6 +22,27 @@ pub struct RelayConfig {
     /// Circuit relay v2 limits (per server / per peer).
     pub max_reservations: usize,
     pub max_circuits_per_peer: usize,
+    /// TOTAL concurrent circuits across all peers (DoS guard on a small
+    /// VPS; size it for your bandwidth, plan C4).
+    pub max_circuits: usize,
+    /// How long ONE circuit may stay open. libp2p's default is 2 minutes
+    /// — far too short for a relayed phone ↔ laptop session (plan C4):
+    /// the circuit must carry real traffic (plots, history sync) without
+    /// being cut mid-transfer. Default 1 hour; renewals are cheap because
+    /// the client re-establishes (C4 reconnect logic).
+    pub max_circuit_duration: Duration,
+    /// Bytes one circuit may carry before the relay closes it. libp2p's
+    /// default is 128 KiB — one plot image exceeds that. Default 256 MiB.
+    pub max_circuit_bytes: u64,
+    /// Listen on IPv6 as well (cellular networks are largely v6; DCUtR
+    /// over v6 beats CGNAT'd v4, plan C4). Failure to bind v6 (a host
+    /// without v6) is logged, never fatal.
+    pub listen_v6: bool,
+    /// Explicit public addresses (comma-separated multiaddrs, e.g.
+    /// "/ip4/1.2.3.4/tcp/4001,/ip4/1.2.3.4/udp/4001/quic-v1"). Reservations
+    /// are answered with the relay's external addresses; behind NAT the
+    /// identify-learned ones are useless, so declare them here.
+    pub announce_addrs: Vec<String>,
     /// PUT floor: one peer can push at most this many images per
     /// connection minute... kept simple: a per-peer burst cap.
     pub max_puts_per_peer: u32,
@@ -52,6 +73,20 @@ fn env_usize(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(default)
+}
+
 fn env_secs(name: &str, default: u64) -> Duration {
     Duration::from_secs(
         std::env::var(name)
@@ -76,6 +111,18 @@ impl RelayConfig {
             image_ttl: env_secs("LLUNG_RELAY_IMAGE_TTL_SECS", 30 * 24 * 3600),
             max_reservations: env_usize("LLUNG_RELAY_MAX_RESERVATIONS", 512),
             max_circuits_per_peer: env_usize("LLUNG_RELAY_MAX_CIRCUITS_PER_PEER", 8),
+            max_circuits: env_usize("LLUNG_RELAY_MAX_CIRCUITS", 1024),
+            max_circuit_duration: env_secs("LLUNG_RELAY_MAX_CIRCUIT_SECS", 3600),
+            // 256 MiB — a relayed image transfer or history sync must fit.
+            max_circuit_bytes: env_u64("LLUNG_RELAY_MAX_CIRCUIT_BYTES", 256 * 1024 * 1024),
+            listen_v6: env_bool("LLUNG_RELAY_LISTEN_V6", true),
+            announce_addrs: std::env::var("LLUNG_RELAY_ANNOUNCE")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect(),
             max_puts_per_peer: env_u16("LLUNG_RELAY_MAX_PUTS_PER_PEER", 60) as u32,
         }
     }
@@ -94,5 +141,10 @@ mod tests {
         assert!(cfg.max_images > 0);
         assert!(cfg.image_ttl.as_secs() > 0);
         assert!(cfg.max_puts_per_peer > 0);
+        // Plan C4: the defaults must carry a REAL session, not libp2p's
+        // 2-minute / 128-KiB ones.
+        assert_eq!(cfg.max_circuit_duration.as_secs(), 3600);
+        assert_eq!(cfg.max_circuit_bytes, 256 * 1024 * 1024);
+        assert!(cfg.max_circuits >= cfg.max_circuits_per_peer);
     }
 }

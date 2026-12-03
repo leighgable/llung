@@ -50,6 +50,7 @@
 
   outputs =
     {
+      self,
       nixpkgs,
       pyproject-nix,
       uv2nix,
@@ -353,6 +354,10 @@
           cargoBuildFlags = [
             "-p"
             "tui"
+            # The headless host frontend (plan C5): `llung-cli --headless`
+            # serves the same account/agents without a terminal.
+            "-p"
+            "cli"
           ];
           # The suites need bubblewrap, a user systemd, network stubs and
           # model servers; they run in the devShell (`cargo test`).
@@ -464,6 +469,7 @@
           postBuild = ''
             wrapProgram $out/bin/tui ${lib.concatStringsSep " " wrapArgs}
             ln -s tui $out/bin/llung
+            wrapProgram $out/bin/llung-cli ${lib.concatStringsSep " " wrapArgs}
           '';
           passthru = { inherit unwrapped research cad; };
           meta = unwrapped.meta // {
@@ -587,6 +593,70 @@
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit research; }
       );
+
+      # Plan C5: `services.llung-host` — the always-on headless host as a
+      # systemd USER service (Restart=always, optional idle-inhibit so a
+      # laptop keeps serving agents). Linux only; macOS uses the launchd
+      # plist in deploy/. Usage:
+      #   imports = [ llung.homeManagerModules.llung-host ];
+      #   services.llung-host.enable = true;
+      #   services.llung-host.environment.LLUNG_RELAY = "/ip4/…/tcp/4001/p2p/…";
+      homeManagerModules.llung-host = { config, lib, pkgs, ... }:
+        let
+          cfg = config.services.llung-host;
+        in
+        {
+          options.services.llung-host = {
+            enable = lib.mkEnableOption "llung always-on headless host";
+            package = lib.mkOption {
+              type = lib.types.package;
+              default = self.packages.${pkgs.system}.llung;
+              defaultText = "llung (this flake)";
+              description = "Package providing the wrapped `llung-cli` binary.";
+            };
+            extraArgs = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+              example = [ "--json" ];
+              description = "Extra CLI flags after `--headless`.";
+            };
+            environment = lib.mkOption {
+              type = lib.types.attrsOf lib.types.str;
+              default = { };
+              example = {
+                LLUNG_RELAY = "/ip4/203.0.113.7/tcp/4001/p2p/12D3KooW…";
+                LLUNG_LOG_FILE = "%h/.local/state/llung/llung.log";
+              };
+              description = "Environment for the host process.";
+            };
+            inhibitSleep = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Hold a systemd idle-inhibit lock while running: a sleeping laptop is an offline peer (plan C5).";
+            };
+          };
+          config = lib.mkIf cfg.enable {
+            systemd.user.services.llung-host = {
+              Unit = {
+                Description = "llung headless host (p2p chat + agents)";
+                After = [ "network-online.target" ];
+                Wants = [ "network-online.target" ];
+              };
+              Service = {
+                ExecStart =
+                  (lib.optionalString cfg.inhibitSleep
+                    "${pkgs.systemd}/bin/systemd-inhibit --what=idle --why=llung-host-must-stay-reachable --mode=block ")
+                  + "${cfg.package}/bin/llung-cli --headless"
+                  + lib.optionalString (cfg.extraArgs != [ ])
+                    (" " + lib.concatStringsSep " " cfg.extraArgs);
+                Restart = "always";
+                RestartSec = 5;
+                Environment = lib.mapAttrsToList (k: v: "${k}=${v}") cfg.environment;
+              };
+              Install.WantedBy = [ "default.target" ];
+            };
+          };
+        };
 
       packages = forAllSystems (system: {
         # The app (`nix run`, `nix build`, or a flake input's
