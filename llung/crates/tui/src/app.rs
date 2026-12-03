@@ -6,15 +6,14 @@ use agent::config::AgentConfig;
 use agent::history::HistoryCompressor;
 use agent::interface::OpenAiCompatible;
 use agent::AgentLoopContext;
+use llung_client::{ClientCore, ClientEvent, PeerRecord, ViewDisposition};
 use llung_client::commands::{
     SPAWN_USAGE, format_tool_listing, help_text, parse_grant_command, parse_invite_args,
     parse_key_command, parse_places_command, random_hex_key, GrantCommand, KeyCommand,
 };
 use llung_client::paths::{expand_file_mentions, normalize_plot_path};
 use llung_client::spawn::{stored_spawn, SpawnSpec};
-use llung_client::util::{
-    MESH_TARGET, compressed_view_bytes, human_len, should_dial_for_mesh, tier_label,
-};
+use llung_client::util::{MESH_TARGET, should_dial_for_mesh, tier_label};
 use core::option::Option::None;
 use crossterm::{
     ExecutableCommand,
@@ -27,7 +26,7 @@ use llung_core::{
     app::LlungApp,
     config::CoreConfig,
     identity::{
-        being::{Being, BeingKind, PresenceMessage, create_local_being},
+        being::{BeingKind, PresenceMessage, create_local_being},
         crypto::encrypt_to_public_key,
         machine::MachineIdentity,
     },
@@ -35,7 +34,7 @@ use llung_core::{
         NetworkCommand, NetworkEvent,
         message::{Attachment, AttachmentKind, ChatMessage, MessageKind},
     },
-    storage::{dag::ChatDag, db::Database},
+    storage::db::Database,
 };
 use ratatui::{
     Terminal,
@@ -81,14 +80,6 @@ pub enum SidebarMode {
     Media,
 }
 
-#[derive(Clone)]
-pub struct PeerInfo {
-    pub name: String,
-    pub avatar_cid: Option<String>,
-    pub avatar: Option<crate::avatar::AvatarThumbnail>,
-    /// X25519 key learned from presence; required to encrypt DMs to them.
-    pub enc_public_key: Option<[u8; 32]>,
-}
 
 /// Masked buffer for `/key set <provider>` (see `App::key_entry`).
 struct KeyEntryState {
@@ -98,11 +89,10 @@ struct KeyEntryState {
 
 pub struct App {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
-    config: CoreConfig,
-    machine: MachineIdentity,
-    // Created lazily, once an account exists and the network starts.
-    cmd_tx: Option<mpsc::Sender<NetworkCommand>>,
-    my_name: String,
+    /// Headless app logic (B1): topics, peers, agents, permissions, DAG.
+    core: ClientCore,
+    /// UI-side avatar cache: same keys as `core.known_peers`.
+    avatars: HashMap<String, crate::avatar::AvatarThumbnail>,
 
     taffy_ui: TaffyUi,
     theme: Theme,
@@ -125,28 +115,8 @@ pub struct App {
 
     sidebar_mode: SidebarMode,
     peers: Vec<String>,
-    chats: Vec<String>,
     media: Vec<String>,
-    current_topic: String,
 
-    peer_id: String,
-    known_peers: HashMap<String, PeerInfo>,
-    /// Local agents spawned via `/agent spawn`: name -> the command
-    /// channel of the agent's own network stack. Everything else about
-    /// an agent (being_id, avatar, presence) lives in `known_peers`,
-    /// same as any remote peer — this is the only peer-specific extra.
-    agent_cmd_txs: HashMap<String, mpsc::Sender<NetworkCommand>>,
-    /// `/grant` commands into each local agent's orchestrator loop.
-    agent_grant_txs: HashMap<String, mpsc::Sender<agent::AgentCommand>>,
-    /// What each local agent is doing (shared with its loop): `/status`
-    /// and the status row read it, even while the loop is mid-turn.
-    agent_status: HashMap<String, agent::status::StatusHandle>,
-    /// A permission prompt awaiting the operator's y/Y/n (see
-    /// `agent::permissions::PermissionRequest`). While set, keys are
-    /// intercepted by `handle_chat_key` before any editing.
-    pending_perm: Option<agent::permissions::PermissionRequest>,
-    /// Prompts waiting behind `pending_perm` (concurrent agents).
-    perm_queue: std::collections::VecDeque<agent::permissions::PermissionRequest>,
     /// Masked key-entry mode (`/key set <provider>`): typed characters
     /// go into the key buffer instead of the chat input; Enter stores
     /// into the login keyring (gnome-keyring), Esc cancels.
@@ -155,35 +125,6 @@ pub struct App {
     /// (polkit/systemd password prompts for sandboxed tool runs): the
     /// next frame is preceded by a full clear + repaint.
     repaint: bool,
-    /// Our account's being_id — presence from the SAME being on a
-    /// different machine is one of our other devices; dial it so the
-    /// history-exchange protocol can sync the account across devices.
-    self_being_id: String,
-    /// Device addresses already dialed (dedup for presence redials).
-    dialed_self_addrs: std::collections::HashSet<String>,
-    /// Machines already mesh-dialed (general peers, not own devices).
-    mesh_dialed: std::collections::HashSet<String>,
-    /// Image cids already requested from the relays (dedup set).
-    pending_image_fetches: std::collections::HashSet<String>,
-    /// Relay-fetch completions: (cid, Some((mime, bytes)) | None).
-    image_result_tx: mpsc::Sender<(String, Option<(String, Vec<u8>)>)>,
-    /// Receiver half of `image_result_tx`; drained in `run`.
-    image_result_rx: Option<mpsc::Receiver<(String, Option<(String, Vec<u8>)>)>>,
-    /// Per-topic focus in the chat DAG: the message whose ancestor chain
-    /// fills the panel (the "current branch"). Follows live messages
-    /// that extend the chain; `/branch` moves it; the entry is created
-    /// lazily by the first view render (following the topic's tip).
-    branch_cursors: HashMap<String, String>,
-    /// Sender half of the local agents' streaming channel; created in
-    /// `run`, cloned into every spawned agent.
-    stream_tx: Option<mpsc::Sender<agent::AgentStream>>,
-    /// Sender half of the app-wide permission channel; cloned into
-    /// every spawned agent. Requests arrive on the receiver in `run`.
-    perm_tx: Option<mpsc::Sender<agent::permissions::PermissionRequest>>,
-    /// The status row under the input (topic, agents, context length),
-    /// recomputed when something relevant changes. `draw` has no DB
-    /// access, so it is computed here, not in the render path.
-    status_line: String,
     /// Pi-style completion picker: backend/model/thinking pickers for
     /// `/agent spawn`, fuzzy files for `@…` mentions and `/attach`.
     /// Purely derived from the input buffer on every keystroke (`draw`
@@ -194,11 +135,6 @@ pub struct App {
     /// while the buffer is byte-identical, so a second Esc reaches the
     /// app's quit handler instead of reopening the picker.
     completion_dismissed_for: String,
-    /// In-memory chat DAG, built once then kept fresh with `dag_insert`
-    /// as messages arrive. Replaces the old `db.load_dag()` that rescanned
-    /// the entire messages table on every keystroke/message — the source
-    /// of the research-scale lag.
-    dag: Option<ChatDag>,
     /// Linearized ids of the focused branch (the full context chain) —
     /// cheap string handles. The panel only materializes a trailing
     /// window of these; scroll-up pages older ones in.
@@ -207,6 +143,8 @@ pub struct App {
     /// top of the loaded window. `0` means the whole branch is loaded.
     view_start: usize,
 }
+
+
 
 impl App {
     pub fn new(
@@ -219,14 +157,11 @@ impl App {
             .size()
             .unwrap_or(ratatui::layout::Size::new(80, 24));
         let sidebar_mode = SidebarMode::Hidden;
-        let (image_tx, image_rx) = mpsc::channel::<(String, Option<(String, Vec<u8>)>)>(32);
 
         Self {
             terminal,
-            config,
-            machine: machine.clone(),
-            cmd_tx: None,
-            my_name: String::new(),
+            core: ClientCore::new(config, machine.clone()),
+            avatars: HashMap::new(),
             taffy_ui: TaffyUi::new_chat_layout(size.width, size.height, false),
             theme_watch: ThemeWatcher::new(theme.theme.source.as_deref()),
             theme: theme.theme,
@@ -241,31 +176,11 @@ impl App {
             last_size: (0, 0),
             sidebar_mode: sidebar_mode,
             peers: Vec::new(),
-            chats: vec!["introductions".to_string()],
             media: Vec::new(),
-            current_topic: "introductions".to_string(),
-            peer_id: machine.peer_id.to_base58(),
-            known_peers: HashMap::new(),
-            agent_cmd_txs: HashMap::new(),
-            agent_grant_txs: HashMap::new(),
-            agent_status: HashMap::new(),
-            pending_perm: None,
-            perm_queue: std::collections::VecDeque::new(),
             key_entry: None,
             repaint: false,
-            self_being_id: String::new(),
-            dialed_self_addrs: std::collections::HashSet::new(),
-            mesh_dialed: std::collections::HashSet::new(),
-            pending_image_fetches: std::collections::HashSet::new(),
-            image_result_tx: image_tx,
-            image_result_rx: Some(image_rx),
-            branch_cursors: HashMap::new(),
-            stream_tx: None,
-            perm_tx: None,
-            status_line: String::new(),
             completion: None,
             completion_dismissed_for: String::new(),
-            dag: None,
             view_ids: Vec::new(),
             view_start: 0,
         }
@@ -279,31 +194,6 @@ impl App {
     /// Hard cap on live-appended blocks before the window is retrimmed,
     /// so a long research session never rewraps thousands of messages.
     const MAX_PANEL: usize = 400;
-
-    /// Lazily build and cache the global chat DAG. After the first load
-    /// it is kept current by `dag_insert`, so hot paths never rescan.
-    fn ensure_dag(&mut self, db: &Database) {
-        if self.dag.is_none() {
-            self.dag = Some(db.load_dag().unwrap_or_default());
-        }
-    }
-
-    /// Fold a newly saved/received message into the cached DAG. Idempotent
-    /// (re-delivered ids are ignored, matching the DB's INSERT OR IGNORE).
-    /// A no-op until the DAG is first built — the message is already in
-    /// the DB, so the next `ensure_dag` picks it up.
-    fn dag_insert(&mut self, msg: &ChatMessage) {
-        if let Some(dag) = self.dag.as_mut() {
-            if !dag.nodes.contains_key(&msg.id) {
-                dag.insert(msg.clone());
-            }
-        }
-    }
-
-    /// True when the cached DAG already holds this message id.
-    fn dag_has(&self, id: &str) -> bool {
-        self.dag.as_ref().is_some_and(|d| d.nodes.contains_key(id))
-    }
 
     /// Re-derive the completion picker from the input buffer. Selection
     /// survives a recompute while the same token is still being
@@ -345,41 +235,6 @@ impl App {
         self.refresh_completion();
     }
 
-    /// Recompute the status row: current topic, local agents, and the
-    /// context an agent would read on the focused branch — the
-    /// budgeted summary-tree view, not the raw chat bytes. The size is
-    /// a deterministic dry-run with the rule-based summarizer (no model
-    /// calls); the agent's own summaries differ in wording, not in
-    /// shape or budget.
-    fn update_status_line(&mut self, db: &Database) {
-        const CONTEXT_BUDGET: usize = agent::history::DEFAULT_CONTEXT_BUDGET;
-        self.ensure_dag(db);
-        let topic = self.current_topic.clone();
-        let ctx = {
-            let dag = self.dag.as_ref().expect("ensured");
-            self.branch_cursors
-                .get(&topic)
-                .cloned()
-                .or_else(|| dag.tip_of(&topic))
-                .map(|focus| {
-                    let view = dag.context_chain(&focus);
-                    let messages: Vec<llung_core::network::message::ChatMessage> =
-                        view.iter().map(|m| (*m).clone()).collect();
-                    (view.len(), compressed_view_bytes(&messages, CONTEXT_BUDGET))
-                })
-        };
-        // Agents are appended live at draw time (`agents_status`).
-        let mut left = format!("#{}", self.current_topic);
-        left.push_str(&match ctx {
-            Some((0, _)) | None => " · ctx empty".to_string(),
-            Some((n, Some(bytes))) => {
-                format!(" · ctx {n} msgs · view {}/{}", human_len(bytes), human_len(CONTEXT_BUDGET))
-            }
-            Some((n, None)) => format!(" · ctx {n} msgs"),
-        });
-        self.status_line = left;
-    }
-
     pub async fn run(&mut self, db: &mut Database) -> Result<(), Box<dyn std::error::Error>> {
         let (term_tx, mut term_rx) = mpsc::channel::<Event>(32);
         crate::events::spawn_terminal_reader(term_tx);
@@ -391,20 +246,21 @@ impl App {
         // Local agents stream their in-progress replies here; the
         // complete message still arrives over gossipsub afterwards.
         let (stream_tx, mut stream_rx) = mpsc::channel::<agent::AgentStream>(256);
-        self.stream_tx = Some(stream_tx);
+        self.core.stream_tx = Some(stream_tx);
 
         // App-wide permission prompt channel: every spawned agent sends
         // `PermissionRequest`s here; the loop below queues them into
         // `pending_perm` (one prompt at a time on screen).
         let (perm_tx, mut perm_rx) = mpsc::channel::<agent::permissions::PermissionRequest>(32);
-        self.perm_tx = Some(perm_tx);
+        self.core.perm_tx = Some(perm_tx);
 
         // ── Splash: show a frame, then resolve the account ──
         self.draw()?;
         match db.load_being()? {
             Some(being) => {
-                self.setup_identity(&being);
-                event_rx = Some(self.start_network(being).await?);
+                self.core.setup_identity(&being);
+                self.chat_panel = ChatPanel::new(being.human_name.clone());
+                event_rx = Some(self.core.start_network(being).await?);
                 self.screen = AppScreen::Chat;
                 self.render_topic_view(db);
                 // Agents with watches or unanswered messages come back
@@ -416,6 +272,7 @@ impl App {
             }
         }
 
+        self.drain_client_events(db);
         loop {
             tokio::select! {
                 Some(ev) = term_rx.recv() => {
@@ -434,8 +291,9 @@ impl App {
                                     };
                                     match create_local_being(db, result.name, avatar, BeingKind::Human) {
                                         Ok(being) => {
-                                            self.setup_identity(&being);
-                                            match self.start_network(being).await {
+                                            self.core.setup_identity(&being);
+                                            self.chat_panel = ChatPanel::new(being.human_name.clone());
+                                            match self.core.start_network(being).await {
                                                 Ok(rx) => {
                                                     event_rx = Some(rx);
                                                     self.screen = AppScreen::Chat;
@@ -476,7 +334,7 @@ impl App {
                     self.queue_permission(req);
                 }
                 Some((cid, result)) = async {
-                    match self.image_result_rx.as_mut() {
+                    match self.core.image_result_rx.as_mut() {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending().await,
                     }
@@ -496,6 +354,7 @@ impl App {
                     }
                 }
             };
+            self.drain_client_events(db);
             self.poll_theme_file();
             if self.screen == AppScreen::Chat && !self.pending_notices.is_empty() {
                 for notice in std::mem::take(&mut self.pending_notices) {
@@ -512,6 +371,58 @@ impl App {
                 self.repaint = false;
             }
             self.draw()?;
+        }
+    }
+
+    /// Render what [`ClientCore`] queued since the last call. Events
+    /// must be drained after every core call (B1-CLIENT-EXTRACTION §2.2).
+    fn drain_client_events(&mut self, db: &Database) {
+        for ev in self.core.take_events() {
+            match ev {
+                ClientEvent::Notice(text) => {
+                    if self.screen == AppScreen::Chat {
+                        self.system(text);
+                    } else {
+                        self.pending_notices.push(text);
+                    }
+                }
+                ClientEvent::Repaint => self.repaint = true,
+                ClientEvent::StatusDirty => {}
+                ClientEvent::MessageStored { msg, view } => match view {
+                    ViewDisposition::Render => {
+                        self.chat_panel.remove_stream_line(&msg.id);
+                        self.render_message_line(&msg, db);
+                        self.view_ids.push(msg.id.clone());
+                        self.retrim_window_if_needed(db);
+                    }
+                    ViewDisposition::OtherBranch => {
+                        self.chat_panel.push(
+                            "system".into(),
+                            "system".into(),
+                            "new message on another branch — /branch tip for the newest".into(),
+                            None,
+                            None,
+                        );
+                    }
+                    ViewDisposition::OffTopic => {}
+                },
+                ClientEvent::HistoryMerged { new_count } => {
+                    if new_count > 0 {
+                        self.render_topic_view(db);
+                    }
+                }
+                ClientEvent::ImageCached { .. } => {
+                    self.load_missing_avatars(db);
+                    self.chat_panel.invalidate();
+                }
+                ClientEvent::PeerRenamed { being_id, name } => {
+                    self.chat_panel.update_peer_name(&being_id, &name);
+                }
+                ClientEvent::TopicJoined { .. } => self.render_topic_view(db),
+                ClientEvent::DirectMessage { sender_id, name, text } => {
+                    self.chat_panel.push(sender_id, name, text, None, None);
+                }
+            }
         }
     }
 
@@ -537,106 +448,18 @@ impl App {
         }
     }
 
-    /// Adopt an account into the UI (chat panel title, own peer entry).
-    fn setup_identity(&mut self, being: &Being) {
-        self.my_name = being.human_name.clone();
-        self.self_being_id = being.being_id.clone();
-        self.chat_panel = ChatPanel::new(being.human_name.clone());
-        self.known_peers.insert(
-            self.peer_id.clone(),
-            PeerInfo {
-                name: being.human_name.clone(),
-                avatar_cid: being.avatar_cid.clone(),
-                avatar: None, // lazy loaded
-                enc_public_key: None,
-            },
-        );
-    }
-
-    /// Resolve a peer query (exact name, case-insensitive, or a peer-id
-    /// prefix of at least 4 characters) to a PeerId. Self is excluded.
-    fn resolve_peer(&self, query: &str) -> std::result::Result<PeerId, String> {
-        let q = query.trim();
-        if q.is_empty() {
-            return Err("empty peer name".into());
-        }
-
-        let mut matches: Vec<&String> = self
-            .known_peers
-            .iter()
-            .filter(|(id, info)| *id != &self.peer_id && info.name.eq_ignore_ascii_case(q))
-            .map(|(id, _)| id)
-            .collect();
-
-        if matches.is_empty() && q.len() >= 4 {
-            matches = self
-                .known_peers
-                .iter()
-                .filter(|(id, _)| *id != &self.peer_id && id.starts_with(q))
-                .map(|(id, _)| id)
-                .collect();
-        }
-
-        match matches.len() {
-            0 => Err(format!("unknown peer '{q}' — see /peers for who is online")),
-            1 => matches[0]
-                .parse::<PeerId>()
-                .map_err(|e| format!("'{q}' is not a valid peer id: {e}")),
-            _ => Err(format!(
-                "'{q}' is ambiguous — it matches: {}",
-                matches
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
-        }
-    }
-
-    /// Start the network core now that a Being exists.
-    async fn start_network(
-        &mut self,
-        being: Being,
-    ) -> Result<mpsc::Receiver<NetworkEvent>, Box<dyn std::error::Error>> {
-        let (llung_app, event_rx) =
-            LlungApp::init(self.config.clone(), self.machine.clone(), being).await?;
-        self.cmd_tx = Some(llung_app.command_tx());
-        if !llung_app.dns_available {
-            self.pending_notices.push(
-                "No DNS (offline?): local peers only. Restart llung after reconnecting \
-                 to reach peers by DNS name."
-                    .into(),
-            );
-        }
-        Ok(event_rx)
-    }
-
-    /// Join a topic: track it in the chats sidebar, switch to it, and
-    /// subscribe the network. Idempotent — safe to call on every invite.
-    fn join_topic(&mut self, topic_id: &str) {
-        if !self.chats.iter().any(|t| t == topic_id) {
-            self.chats.push(topic_id.to_string());
-        }
-        self.current_topic = topic_id.to_string();
-        if let Some(tx) = &self.cmd_tx {
-            let _ = tx.try_send(NetworkCommand::SubscribeTopic {
-                topic: IdentTopic::new(topic_id),
-            });
-        }
-    }
-
     /// Rebuild the chat panel from the DAG: the ancestor chain of the
     /// focused message IS the current branch. Called at startup, on
     /// topic switches, and after every `/branch` move. When the focus
     /// is not the topic's tip, an indicator line marks the fork point.
     fn render_topic_view(&mut self, db: &Database) {
-        self.ensure_dag(db);
-        let topic = self.current_topic.clone();
+        self.core.ensure_dag(db);
+        let topic = self.core.current_topic.clone();
         // Resolve focus and the full linear id list of its branch (cheap
         // string handles), dropping the DAG borrow before any mutation.
         let resolved = {
-            let dag = self.dag.as_ref().expect("ensured");
-            self.branch_cursors
+            let dag = self.core.dag.as_ref().expect("ensured");
+            self.core.branch_cursors
                 .get(&topic)
                 .cloned()
                 .or_else(|| dag.tip_of(&topic))
@@ -653,10 +476,10 @@ impl App {
             self.chat_panel.clear();
             self.view_ids.clear();
             self.view_start = 0;
-            self.update_status_line(db);
+            self.core.update_status_line(db);
             return;
         };
-        self.branch_cursors.insert(topic, focus);
+        self.core.branch_cursors.insert(topic, focus);
         self.view_ids = ids;
         // Ring buffer: only the trailing window is materialized; older
         // messages page in on scroll-up (see `load_older`).
@@ -670,9 +493,9 @@ impl App {
     /// the viewport after an older page loads; `None` leaves the scroll
     /// position to the caller.
     fn render_window(&mut self, db: &Database, pin_at: Option<usize>) {
-        self.ensure_dag(db);
-        let topic = self.current_topic.clone();
-        let Some(focus) = self.branch_cursors.get(&topic).cloned() else {
+        self.core.ensure_dag(db);
+        let topic = self.core.current_topic.clone();
+        let Some(focus) = self.core.branch_cursors.get(&topic).cloned() else {
             self.chat_panel.clear();
             return;
         };
@@ -680,7 +503,7 @@ impl App {
         // Snapshot the window into owned messages so the DAG borrow ends
         // before render_message_line (which needs &mut self).
         let (window, off_tip, options_len, focus_pos) = {
-            let dag = self.dag.as_ref().expect("dag loaded");
+            let dag = self.core.dag.as_ref().expect("dag loaded");
             let off_tip = dag.tip_of(&topic).as_deref() != Some(focus.as_str());
             let options_len = dag.branch_options(&focus).len();
             let focus_pos = self.view_ids.iter().position(|id| *id == focus);
@@ -729,7 +552,7 @@ impl App {
         if let Some(idx) = pin_panel_index {
             self.chat_panel.pin_to(idx);
         }
-        self.update_status_line(db);
+        self.core.update_status_line(db);
     }
 
     /// Scroll-up reached the top with older history above: page in the
@@ -779,9 +602,8 @@ impl App {
             );
             return;
         };
-        let topic = self.current_topic.clone();
-        let focus = self
-            .branch_cursors
+        let topic = self.core.current_topic.clone();
+        let focus = self.core.branch_cursors
             .get(&topic)
             .cloned()
             .or_else(|| dag.tip_of(&topic));
@@ -828,7 +650,7 @@ impl App {
                 );
             }
             "tip" => {
-                self.branch_cursors.remove(&topic);
+                self.core.branch_cursors.remove(&topic);
                 self.render_topic_view(db);
             }
             "up" => {
@@ -930,8 +752,8 @@ impl App {
     /// invalid (`err` tells the user why).
     fn branch_move(&mut self, db: &Database, new_focus: Option<String>, err: &str) {
         if let Some(f) = new_focus {
-            self.branch_cursors
-                .insert(self.current_topic.clone(), f);
+            self.core.branch_cursors
+                .insert(self.core.current_topic.clone(), f);
             self.render_topic_view(db);
         } else {
             self.chat_panel.push(
@@ -945,60 +767,34 @@ impl App {
     fn load_missing_avatars(&mut self, db: &Database) {
         let mut loaded: Vec<(String, crate::avatar::AvatarThumbnail)> = Vec::new();
         let mut missing: Vec<String> = Vec::new();
-        for (id, info) in self.known_peers.iter_mut() {
-            if info.avatar.is_some() || info.avatar_cid.is_none() {
+        let entries: Vec<(String, Option<String>)> = self
+            .core
+            .known_peers
+            .iter()
+            .map(|(id, info)| (id.clone(), info.avatar_cid.clone()))
+            .collect();
+        for (id, cid) in entries {
+            if self.avatars.contains_key(&id) || cid.is_none() {
                 continue;
             }
-            let cid = info.avatar_cid.as_ref().unwrap();
-            if let Ok(Some(bytes)) = db.get_avatar_cache(cid) {
+            let cid = cid.unwrap();
+            if let Ok(Some(bytes)) = db.get_avatar_cache(&cid) {
                 if let Some(thumb) = decode_avatar_hex(&bytes, 4) {
-                    info.avatar = Some(thumb.clone());
-                    loaded.push((id.clone(), thumb));
+                    self.avatars.insert(id.clone(), thumb.clone());
+                    loaded.push((id, thumb));
                 }
             } else {
                 // Not local: ask the relay cache (after the borrow ends).
-                missing.push(cid.clone());
+                missing.push(cid);
             }
         }
         for cid in missing {
-            self.fetch_image_from_relays(&cid);
+            self.core.fetch_image_from_relays(&cid);
         }
         // Avatars often arrive after the messages did; retro-attach them.
         for (id, thumb) in loaded {
             self.chat_panel.update_peer_avatar(&id, &thumb);
         }
-    }
-
-    /// Fire a `GetImage` at the relays unless one is already inflight
-    /// for this cid. Results are handled where `image_result_rx` is
-    /// drained (see `run`).
-    fn fetch_image_from_relays(&mut self, cid: &str) {
-        if !self.pending_image_fetches.insert(cid.to_string()) {
-            return;
-        }
-        let Some(tx) = &self.cmd_tx else {
-            return;
-        };
-        let (respond, rx) = tokio::sync::oneshot::channel();
-        let cid_owned = cid.to_string();
-        let result_tx = self.image_result_tx.clone();
-        // Send the command, then forward the result (or timeout) onto the
-        // app-wide result channel so the main loop can cache + redraw.
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let _ = tx
-                .send(llung_core::network::command::NetworkCommand::GetImage {
-                    cid: cid_owned.clone(),
-                    responder: respond,
-                })
-                .await;
-            let result = tokio::time::timeout(std::time::Duration::from_secs(35), rx)
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .flatten();
-            let _ = result_tx.send((cid_owned, result)).await;
-        });
     }
 
     /// Cache a relay-fetched image locally; `load_missing_avatars`
@@ -1025,13 +821,12 @@ impl App {
 
         // A pending permission prompt owns the keyboard until it is
         // answered: no typing into the chat while an agent waits.
-        if self.pending_perm.is_some() {
+        if self.core.pending_perm.is_some() {
             use agent::permissions::PermissionAnswer;
             match key.code {
                 KeyCode::Char('y') => self.answer_permission(PermissionAnswer::Once),
                 KeyCode::Char('Y') => {
-                    let allow = self
-                        .pending_perm
+                    let allow = self.core.pending_perm
                         .as_ref()
                         .map(|r| r.allow_standing)
                         .unwrap_or(false);
@@ -1178,25 +973,24 @@ impl App {
                         // The new message extends the focused node: the
                         // topic tip normally, or the `/branch` focus —
                         // which is how a message forks the chat.
-                        self.ensure_dag(db);
-                        let parent_id = self
-                            .branch_cursors
-                            .get(&self.current_topic)
+                        self.core.ensure_dag(db);
+                        let parent_id = self.core.branch_cursors
+                            .get(&self.core.current_topic)
                             .cloned()
                             .or_else(|| {
-                                self.dag
+                                self.core.dag
                                     .as_ref()
-                                    .and_then(|dag| dag.tip_of(&self.current_topic))
+                                    .and_then(|dag| dag.tip_of(&self.core.current_topic))
                             });
                         let msg = ChatMessage {
                             id: generate_cid_from_bytes(
-                                &(self.peer_id.clone() + &text + &timestamp.to_string()).as_bytes(),
+                                &(self.core.peer_id.clone() + &text + &timestamp.to_string()).as_bytes(),
                             )
                             .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string()),
-                            topic: self.current_topic.clone(),
+                            topic: self.core.current_topic.clone(),
                             parent_id,
-                            sender_id: self.peer_id.clone(),
-                            sender_name: self.my_name.clone(),
+                            sender_id: self.core.peer_id.clone(),
+                            sender_name: self.core.my_name.clone(),
                             content: text.clone(),
                             timestamp: timestamp as u64,
                             kind: MessageKind::Human,
@@ -1206,16 +1000,13 @@ impl App {
                         if let Err(e) = db.save_message(&msg) {
                             self.report_error("Failed to save message", e);
                         }
-                        self.dag_insert(&msg);
+                        self.core.dag_insert(&msg);
                         self.view_ids.push(msg.id.clone());
-                        let my_avatar = self
-                            .known_peers
-                            .get(&self.peer_id)
-                            .and_then(|i| i.avatar.clone());
-                        let my_id = self.peer_id.clone();
+                        let my_avatar = self.avatars.get(&self.core.peer_id).cloned();
+                        let my_id = self.core.peer_id.clone();
                         self.chat_panel.push(
                             my_id,
-                            self.my_name.clone(),
+                            self.core.my_name.clone(),
                             text.clone(),
                             my_avatar,
                             None,
@@ -1223,16 +1014,16 @@ impl App {
                         self.retrim_window_if_needed(db);
 
                         let cmd = NetworkCommand::PublishMessage {
-                            topic: IdentTopic::new(&self.current_topic),
+                            topic: IdentTopic::new(&self.core.current_topic),
                             contents: serde_json::to_vec(&msg)?,
                         };
-                        if let Some(tx) = &self.cmd_tx {
+                        if let Some(tx) = &self.core.cmd_tx {
                             tx.send(cmd).await?;
                         }
                         // The view follows the message just sent (the
                         // new tip of this branch).
-                        self.branch_cursors
-                            .insert(self.current_topic.clone(), msg.id.clone());
+                        self.core.branch_cursors
+                            .insert(self.core.current_topic.clone(), msg.id.clone());
                     }
                 }
             }
@@ -1296,12 +1087,12 @@ impl App {
                 // devices of one account converge without conflicts.
                 // Dedup against the cached DAG (O(1)) instead of
                 // rescanning the whole table per message (was O(N²)).
-                self.ensure_dag(db);
+                self.core.ensure_dag(db);
                 let mut new_count = 0usize;
                 for msg in &messages {
-                    let had_it = self.dag_has(&msg.id);
+                    let had_it = self.core.dag_has(&msg.id);
                     if db.save_message(msg).is_ok() && !had_it {
-                        self.dag_insert(msg);
+                        self.core.dag_insert(msg);
                         new_count += 1;
                     }
                 }
@@ -1332,36 +1123,36 @@ impl App {
     /// Queue a permission request: shown one at a time; concurrent
     /// asks from other agents wait their turn.
     fn queue_permission(&mut self, req: agent::permissions::PermissionRequest) {
-        self.perm_queue.push_back(req);
+        self.core.perm_queue.push_back(req);
         self.promote_permission();
     }
 
     /// Move the next queued request onto the screen (if idle).
     fn promote_permission(&mut self) {
-        if self.pending_perm.is_some() {
+        if self.core.pending_perm.is_some() {
             return;
         }
-        if let Some(req) = self.perm_queue.pop_front() {
+        if let Some(req) = self.core.perm_queue.pop_front() {
             let standing = if req.allow_standing { " · Y always" } else { "" };
             self.system(format!(
                 "🔐 {} asks for `{}`{}: {} — [y once{} · n deny]",
                 req.agent_name, req.effect, tier_label(req.tier), req.summary, standing,
             ));
             self.update_status_line_pending();
-            self.pending_perm = Some(req);
+            self.core.pending_perm = Some(req);
         }
     }
 
     /// ` · agents: scout (gpu:torch 4m), helper` for the status row.
     fn agents_status(&self) -> String {
-        if self.agent_cmd_txs.is_empty() {
+        if self.core.agent_cmd_txs.is_empty() {
             return String::new();
         }
-        let mut names: Vec<&String> = self.agent_cmd_txs.keys().collect();
+        let mut names: Vec<&String> = self.core.agent_cmd_txs.keys().collect();
         names.sort();
         let parts: Vec<String> = names
             .into_iter()
-            .map(|n| match self.agent_status.get(n) {
+            .map(|n| match self.core.agent_status.get(n) {
                 Some(h) => agent::status::snapshot(h).short(),
                 None => n.clone(),
             })
@@ -1372,23 +1163,23 @@ impl App {
     /// Drop the on-screen permission prompt if its agent stopped waiting
     /// (the request timed out, or the turn was stopped).
     fn expire_permission(&mut self) {
-        if self.pending_perm.as_ref().is_some_and(|r| r.respond.is_closed()) {
-            if let Some(req) = self.pending_perm.take() {
+        if self.core.pending_perm.as_ref().is_some_and(|r| r.respond.is_closed()) {
+            if let Some(req) = self.core.pending_perm.take() {
                 self.system(format!(
                     "🔐 `{}` for {} expired unanswered (treated as denied)",
                     req.effect, req.agent_name
                 ));
             }
-            self.status_line.clear();
+            self.core.status_line.clear();
         }
-        self.perm_queue.retain(|r| !r.respond.is_closed());
+        self.core.perm_queue.retain(|r| !r.respond.is_closed());
         self.promote_permission();
     }
 
     fn update_status_line_pending(&mut self) {
-        if let Some(req) = &self.pending_perm {
+        if let Some(req) = &self.core.pending_perm {
             let always = if req.allow_standing { " · Y=always" } else { "" };
-            self.status_line = format!(
+            self.core.status_line = format!(
                 "⏳ permission: {} → `{}` — y=once{} · n=deny",
                 req.agent_name, req.effect, always
             );
@@ -1403,7 +1194,7 @@ impl App {
         // gone; this repaint (and the one when the tool result arrives,
         // and Ctrl+L) is cheap insurance against other residue.
         self.repaint = true;
-        if let Some(req) = self.pending_perm.take() {
+        if let Some(req) = self.core.pending_perm.take() {
             let verb = match answer {
                 agent::permissions::PermissionAnswer::Once => "allowed (once)",
                 agent::permissions::PermissionAnswer::Standing => "allowed (always)",
@@ -1415,8 +1206,8 @@ impl App {
         self.promote_permission();
         // Restore the normal status row on the next relevant update;
         // cheap to redo now only when idle.
-        if self.pending_perm.is_none() {
-            self.status_line.clear();
+        if self.core.pending_perm.is_none() {
+            self.core.status_line.clear();
         }
     }
 
@@ -1518,7 +1309,7 @@ impl App {
                     self.system(format!("⚠ {w}"));
                 }
                 if !report.changes.is_empty() {
-                    let n = self.agent_grant_txs.len();
+                    let n = self.core.agent_grant_txs.len();
                     if n > 0 {
                         self.system(format!(
                             "{n} local agent(s) will be told at their next turn; their REPL \
@@ -1637,17 +1428,16 @@ impl App {
             self.report_error("Failed to save message", e);
         }
         // Keep the cached DAG current for every topic (dedup is idempotent).
-        self.ensure_dag(db);
-        self.dag_insert(&msg);
+        self.core.ensure_dag(db);
+        self.core.dag_insert(&msg);
 
         // Learn new peers by their stable being_id
-        if !msg.sender_name.is_empty() && !self.known_peers.contains_key(&msg.sender_id) {
-            self.known_peers.insert(
+        if !msg.sender_name.is_empty() && !self.core.known_peers.contains_key(&msg.sender_id) {
+            self.core.known_peers.insert(
                 msg.sender_id.clone(),
-                PeerInfo {
+                PeerRecord {
                     name: msg.sender_name.clone(),
                     avatar_cid: None,
-                    avatar: None,
                     enc_public_key: None,
                 },
             );
@@ -1660,12 +1450,12 @@ impl App {
             if attachment.kind == AttachmentKind::Image
                 && db.get_avatar_cache(&attachment.cid).ok().flatten().is_none()
             {
-                self.fetch_image_from_relays(&attachment.cid);
+                self.core.fetch_image_from_relays(&attachment.cid);
             }
         }
 
         // Only render if it's the current topic
-        if msg.topic != self.current_topic {
+        if msg.topic != self.core.current_topic {
             return;
         }
 
@@ -1686,11 +1476,11 @@ impl App {
         );
         let extends_focus = match msg.parent_id {
             None => true,
-            Some(ref p) if self.branch_cursors.get(&msg.topic).is_some_and(|f| f == p) => true,
+            Some(ref p) if self.core.branch_cursors.get(&msg.topic).is_some_and(|f| f == p) => true,
             Some(ref p) => {
-                let dag = self.dag.as_ref().expect("ensured above");
+                let dag = self.core.dag.as_ref().expect("ensured above");
                 conversational
-                    && self.branch_cursors.get(&msg.topic).is_some_and(|f| {
+                    && self.core.branch_cursors.get(&msg.topic).is_some_and(|f| {
                         dag.ancestors_of(f).iter().any(|m| m.id == *p)
                     })
             }
@@ -1714,8 +1504,8 @@ impl App {
         // The view follows messages that extend the current branch; keep
         // the window's id list in step so scroll-up paging stays correct.
         self.view_ids.push(msg.id.clone());
-        self.branch_cursors.insert(msg.topic.clone(), msg.id.clone());
-        self.update_status_line(db);
+        self.core.branch_cursors.insert(msg.topic.clone(), msg.id.clone());
+        self.core.update_status_line(db);
         self.retrim_window_if_needed(db);
     }
 
@@ -1729,10 +1519,10 @@ impl App {
                 being_id,
                 sender_name,
             } => {
-                if topic != self.current_topic {
+                if topic != self.core.current_topic {
                     return;
                 }
-                let avatar = self.known_peers.get(&being_id).and_then(|i| i.avatar.clone());
+                let avatar = self.avatars.get(&being_id).cloned();
                 self.chat_panel
                     .push_stream_start(being_id, sender_name, avatar, &message_id);
             }
@@ -1741,7 +1531,7 @@ impl App {
                 message_id,
                 delta,
             } => {
-                if topic != self.current_topic {
+                if topic != self.core.current_topic {
                     return;
                 }
                 self.chat_panel.push_stream_thought(&message_id, &delta);
@@ -1753,15 +1543,15 @@ impl App {
                 sender_name,
                 delta,
             } => {
-                if topic != self.current_topic {
+                if topic != self.core.current_topic {
                     return;
                 }
-                let avatar = self.known_peers.get(&being_id).and_then(|i| i.avatar.clone());
+                let avatar = self.avatars.get(&being_id).cloned();
                 self.chat_panel
                     .push_stream_delta(being_id, sender_name, avatar, &message_id, &delta);
             }
             agent::AgentStream::Retract { topic, message_id } => {
-                if topic != self.current_topic {
+                if topic != self.core.current_topic {
                     return;
                 }
                 self.chat_panel.remove_stream_line(&message_id);
@@ -1772,10 +1562,7 @@ impl App {
     /// Render one chat message into the panel, by kind. Shared by live
     /// delivery and by branch-view rebuilds (render_topic_view).
     fn render_message_line(&mut self, msg: &ChatMessage, db: &Database) {
-        let avatar = self
-            .known_peers
-            .get(&msg.sender_id)
-            .and_then(|i| i.avatar.clone());
+        let avatar = self.avatars.get(&msg.sender_id).cloned();
 
         match msg.kind {
             MessageKind::Human | MessageKind::Agent => {
@@ -1852,12 +1639,11 @@ impl App {
         } else {
             presence.being_id.clone()
         };
-        self.known_peers.insert(
+        self.core.known_peers.insert(
             key.clone(),
-            PeerInfo {
+            PeerRecord {
                 name: presence.human_name.clone(),
                 avatar_cid: presence.avatar_cid,
-                avatar: None,
                 enc_public_key: presence.enc_public_key,
             },
         );
@@ -1869,14 +1655,14 @@ impl App {
         // devices (over direct, hole-punched, or relay-circuit paths).
         // Own devices always get dialed, mesh rules don't apply.
         let their_machine = presence.machine_id.to_base58();
-        let is_own_device = !self.self_being_id.is_empty()
-            && presence.being_id == self.self_being_id
-            && their_machine != self.peer_id;
+        let is_own_device = !self.core.self_being_id.is_empty()
+            && presence.being_id == self.core.self_being_id
+            && their_machine != self.core.peer_id;
         if is_own_device {
             for addr in &presence.listen_addrs {
-                if self.dialed_self_addrs.insert(addr.clone()) {
+                if self.core.dialed_self_addrs.insert(addr.clone()) {
                     tracing::info!(%addr, "dialing own device");
-                    self.dial_addr(addr);
+                    self.core.dial_addr(addr);
                 }
             }
             return;
@@ -1888,42 +1674,23 @@ impl App {
         // (halving connections on a full mesh); the cap bounds outbound
         // connections on big groups.
         if should_dial_for_mesh(
-            &self.peer_id,
+            &self.core.peer_id,
             &their_machine,
-            self.mesh_dialed.len(),
-            self.mesh_dialed.contains(&their_machine),
+            self.core.mesh_dialed.len(),
+            self.core.mesh_dialed.contains(&their_machine),
             MESH_TARGET,
         ) {
-            self.mesh_dialed.insert(their_machine.clone());
+            self.core.mesh_dialed.insert(their_machine.clone());
             for addr in &presence.listen_addrs {
                 tracing::info!(%addr, machine = %their_machine, "mesh dialing peer");
-                self.dial_addr(addr);
+                self.core.dial_addr(addr);
             }
-        }
-    }
-
-    /// Send one Dial command; unparsable addresses are skipped (logged).
-    fn dial_addr(&self, addr: &str) {
-        if let Some(tx) = &self.cmd_tx {
-            let parsed = match addr.parse() {
-                Ok(ma) => ma,
-                Err(_) => {
-                    tracing::warn!(%addr, "unparsable presence address");
-                    return;
-                }
-            };
-            let _ = tx
-                .clone()
-                .try_send(llung_core::network::command::NetworkCommand::Dial {
-                    multiaddr: parsed,
-                });
         }
     }
 
     fn handle_raw_text(&mut self, sender: PeerId, topic: String, text: String, db: &Database) {
         let sender_id = sender.to_base58();
-        let sender_name = self
-            .known_peers
+        let sender_name = self.core.known_peers
             .get(&sender_id)
             .map(|i| i.name.clone())
             .filter(|n| !n.is_empty())
@@ -1950,14 +1717,11 @@ impl App {
         if let Err(e) = db.save_message(&msg) {
             self.report_error("Failed to save message", e);
         }
-        self.dag_insert(&msg);
+        self.core.dag_insert(&msg);
 
-        if topic == self.current_topic {
+        if topic == self.core.current_topic {
             self.view_ids.push(msg.id.clone());
-            let avatar = self
-                .known_peers
-                .get(&sender_id)
-                .and_then(|i| i.avatar.clone());
+            let avatar = self.avatars.get(&sender_id).cloned();
             self.chat_panel
                 .push(sender_id, sender_name, text, avatar, None);
             self.retrim_window_if_needed(db);
@@ -1967,10 +1731,10 @@ impl App {
     pub fn draw(&mut self) -> io::Result<()> {
         // The agents' part is read live from their status handles (cheap
         // mutex reads), so "running gpu:torch 12m" ticks while it runs.
-        let status_owned = if self.pending_perm.is_some() {
-            self.status_line.clone()
+        let status_owned = if self.core.pending_perm.is_some() {
+            self.core.status_line.clone()
         } else {
-            format!("{}{}", self.status_line, self.agents_status())
+            format!("{}{}", self.core.status_line, self.agents_status())
         };
         let taffy_ui = &mut self.taffy_ui;
         let chat_panel = &mut self.chat_panel;
@@ -1981,9 +1745,14 @@ impl App {
         let completion = &self.completion;
         let screen = self.screen;
         let sidebar_mode = self.sidebar_mode;
-        let peers = &self.known_peers;
-        let chats = &self.chats;
-        let current_topic = &self.current_topic;
+        let peers: Vec<(String, String, Option<crate::avatar::AvatarThumbnail>)> = self
+            .core
+            .known_peers
+            .iter()
+            .map(|(id, info)| (id.clone(), info.name.clone(), self.avatars.get(id).cloned()))
+            .collect();
+        let chats = &self.core.chats;
+        let current_topic = &self.core.current_topic;
         let theme = &self.theme;
         // Key-entry mode borrows the input box: the chat buffer stays
         // untouched, the box shows the mask and the prompt.
@@ -2064,7 +1833,7 @@ impl App {
                         buf,
                         sidebar_rect,
                         sidebar_mode,
-                        peers,
+                        &peers,
                         chats,
                         current_topic,
                         theme,
@@ -2131,7 +1900,7 @@ impl App {
 
         let text = String::from_utf8_lossy(&plaintext).into_owned();
         let dm_id = sender.to_base58();
-        let dm_name = format!("[DM] {}", self.resolve_name(&sender));
+        let dm_name = format!("[DM] {}", self.core.resolve_name(&sender));
         self.chat_panel.push(dm_id, dm_name, text, None, None);
     }
 
@@ -2139,9 +1908,9 @@ impl App {
         let topic_id = invite.topic_id;
 
         // Follow the invite into the new topic.
-        self.join_topic(&topic_id);
+        self.core.join_topic(&topic_id);
 
-        let from = self.resolve_name(&sender);
+        let from = self.core.resolve_name(&sender);
         self.chat_panel.push(
             "system".to_string(),
             "system".to_string(),
@@ -2152,15 +1921,6 @@ impl App {
             None,
             None,
         );
-    }
-
-    fn resolve_name(&self, sender: &PeerId) -> String {
-        let id = sender.to_base58();
-        self.known_peers
-            .get(&id)
-            .map(|info| info.name.clone())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| id[..8.min(id.len())].to_string())
     }
 
     /// The input box: top border, wrapped text, bottom border, then the
@@ -2272,7 +2032,7 @@ impl App {
         buf: &mut ratatui::buffer::Buffer,
         area: Rect,
         mode: SidebarMode,
-        peers: &HashMap<String, PeerInfo>,
+        peers: &[(String, String, Option<crate::avatar::AvatarThumbnail>)],
         chats: &[String],
         current_topic: &str,
         theme: &Theme,
@@ -2299,16 +2059,16 @@ impl App {
             SidebarMode::Peers => {
                 buf.set_string(x0 + 1, y0, " Peers ", theme.style(Role::PanelTitle));
                 let mut y = y0 + 2;
-                for (peer_id, info) in peers.iter() {
+                for (peer_id, name, avatar) in peers.iter() {
                     if y + 2 >= y1 {
                         break;
                     }
 
                     // Draw avatar (4x2 cells)
-                    if let Some(ref thumb) = info.avatar {
+                    if let Some(thumb) = avatar {
                         render_avatar(buf, x0 + 1, y, thumb);
                     } else {
-                        let initial = info.name.chars().next().unwrap_or('?');
+                        let initial = name.chars().next().unwrap_or('?');
                         fallback_avatar(
                             buf,
                             x0 + 1,
@@ -2319,10 +2079,10 @@ impl App {
                         );
                     }
 
-                    let name = if info.name.is_empty() {
+                    let name = if name.is_empty() {
                         &peer_id[..8.min(peer_id.len())]
                     } else {
-                        &info.name
+                        name.as_str()
                     };
                     let avail = (x1.saturating_sub(x0 + 1)) as usize;
                     buf.set_stringn(x0 + 1, y + 2, name, avail, theme.style(Role::PeerName));
@@ -2385,7 +2145,7 @@ impl App {
         // the same @mention (e.g. one with a dead backend,
         // one healthy) — confusing at best. Require a fresh
         // name per spawn.
-        if self.agent_cmd_txs.contains_key(&name) {
+        if self.core.agent_cmd_txs.contains_key(&name) {
             self.chat_panel.push(
                 "system".into(), "system".into(),
                 format!("Agent '{name}' already exists. Pick another name (or restart to respawn)."),
@@ -2465,14 +2225,14 @@ impl App {
         let home_topic = topics
             .first()
             .cloned()
-            .unwrap_or_else(|| self.current_topic.clone());
+            .unwrap_or_else(|| self.core.current_topic.clone());
         let restored_watches = db.watch_load(&agent_id.being.being_id).map(|w| w.len()).unwrap_or(0);
         let restored_inbox = db.inbox_load(&agent_id.being.being_id).map(|i| i.len()).unwrap_or(0);
 
         // Start the agent's own network stack
         let (agent_app, agent_event_rx) = LlungApp::init(
             CoreConfig {
-                db_path: self.config.db_path.clone(),
+                db_path: self.core.config.db_path.clone(),
                 chat_topic: home_topic.clone(),
                 relays: CoreConfig::relays_from_env(),
             },
@@ -2498,7 +2258,7 @@ impl App {
         // agent our listen addresses and have it dial us
         // directly. Without this every topic publish dies
         // with NoPeersSubscribedToTopic.
-        if let Some(our_tx) = &self.cmd_tx {
+        if let Some(our_tx) = &self.core.cmd_tx {
             let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
             if our_tx
                 .send(NetworkCommand::GetListenAddrs { responder: resp_tx })
@@ -2531,7 +2291,7 @@ impl App {
         // `Connection` is Send but not Sync.
         let media_lookup = {
             let media_db = Database::open(
-                self.config.db_path.to_str().ok_or("non-UTF8 db path")?,
+                self.core.config.db_path.to_str().ok_or("non-UTF8 db path")?,
             )?;
             let media_db = std::sync::Arc::new(std::sync::Mutex::new(media_db));
             move |cid: &str| media_db.lock().ok()?.get_avatar_cache(cid).ok().flatten()
@@ -2622,12 +2382,10 @@ impl App {
             )
         }
         .with_budget(profile.context_budget);
-        let stream_tx = self
-            .stream_tx
+        let stream_tx = self.core.stream_tx
             .clone()
             .ok_or("streaming channel not initialized")?;
-        let perm_tx = self
-            .perm_tx
+        let perm_tx = self.core.perm_tx
             .clone()
             .ok_or("permission channel not initialized")?;
         let ctx = AgentLoopContext::new(
@@ -2635,7 +2393,7 @@ impl App {
             backend,
             compressor,
             Database::open(
-                self.config.db_path.to_str().ok_or("non-UTF8 db path")?,
+                self.core.config.db_path.to_str().ok_or("non-UTF8 db path")?,
             )?,
             agent_cmd_tx.clone(),
             home_topic.clone(),
@@ -2646,7 +2404,7 @@ impl App {
         );
         // Readable while the loop is busy in a turn: /status, the
         // status row.
-        self.agent_status.insert(name.clone(), ctx.status_handle());
+        self.core.agent_status.insert(name.clone(), ctx.status_handle());
         // Supervised: a panic in the loop is logged and shown in
         // /status instead of the agent silently going deaf.
         agent::spawn_agent_loop(ctx, agent_event_rx, grant_cmd_rx);
@@ -2674,16 +2432,15 @@ impl App {
         // machine + being in the DB, listed in known_peers
         // below). Keep only what /invite needs: a handle
         // to tell its network stack to join a topic.
-        self.agent_cmd_txs.insert(name.clone(), agent_cmd_tx);
+        self.core.agent_cmd_txs.insert(name.clone(), agent_cmd_tx);
 
         // Also add to known_peers so presence rendering works
-        self.agent_grant_txs.insert(name.clone(), grant_tx);
-        self.known_peers.insert(
+        self.core.agent_grant_txs.insert(name.clone(), grant_tx);
+        self.core.known_peers.insert(
             agent_id.being.being_id.clone(),
-            PeerInfo {
+            PeerRecord {
                 name: name.clone(),
                 avatar_cid: None,
-                avatar: None,
                 enc_public_key: None,
             }
         );
@@ -2707,7 +2464,7 @@ impl App {
             ),
             None, None,
         );
-        self.update_status_line(db);
+        self.core.update_status_line(db);
         Ok(())
     }
 
@@ -2748,7 +2505,7 @@ impl App {
                         None,
                     );
                 } else {
-                    self.join_topic(topic_id);
+                    self.core.join_topic(topic_id);
                     self.render_topic_view(db);
                     self.chat_panel.push(
                         "system".to_string(),
@@ -2781,7 +2538,7 @@ impl App {
                                 terms = spec.terms.clone();
                             }
                         }
-                        let mut topics = vec![self.current_topic.clone()];
+                        let mut topics = vec![self.core.current_topic.clone()];
                         for t in stored.map(|s| s.topics).unwrap_or_default() {
                             if !topics.contains(&t) {
                                 topics.push(t);
@@ -2894,12 +2651,12 @@ impl App {
                 }
                 let arguments = map.to_string();
                 let call_id = generate_cid_from_bytes(
-                    &(self.peer_id.clone() + &arguments).as_bytes(),
+                    &(self.core.peer_id.clone() + &arguments).as_bytes(),
                 )
                 .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
                 self.chat_panel.push_tool(
-                    self.peer_id.clone(),
-                    self.my_name.clone(),
+                    self.core.peer_id.clone(),
+                    self.core.my_name.clone(),
                     None,
                     ToolBlock::pending(call_id.clone(), "plot_device".into(), &arguments),
                 );
@@ -2912,8 +2669,8 @@ impl App {
                             false,
                         );
                         self.chat_panel.push_tool_response(
-                            self.peer_id.clone(),
-                            self.my_name.clone(),
+                            self.core.peer_id.clone(),
+                            self.core.my_name.clone(),
                             None,
                             Some(&call_id),
                             block,
@@ -2927,8 +2684,8 @@ impl App {
                             true,
                         );
                         self.chat_panel.push_tool_response(
-                            self.peer_id.clone(),
-                            self.my_name.clone(),
+                            self.core.peer_id.clone(),
+                            self.core.my_name.clone(),
                             None,
                             Some(&call_id),
                             block,
@@ -2948,15 +2705,15 @@ impl App {
                 match parse_grant_command(args) {
                     Err(usage) => self.system(usage),
                     Ok(GrantCommand::Pending) => {
-                        if let Some(req) = &self.pending_perm {
+                        if let Some(req) = &self.core.pending_perm {
                             self.system(format!(
                                 "pending: {} asks `{}`{} — answer with y/Y/n",
                                 req.agent_name,
                                 req.effect,
                                 tier_label(req.tier)
                             ));
-                        } else if !self.perm_queue.is_empty() {
-                            self.system(format!("{} permission request(s) queued", self.perm_queue.len()));
+                        } else if !self.core.perm_queue.is_empty() {
+                            self.system(format!("{} permission request(s) queued", self.core.perm_queue.len()));
                         } else {
                             self.system("no pending permission requests");
                         }
@@ -3027,7 +2784,7 @@ impl App {
         cid: String,
         result: Option<(String, Vec<u8>)>,
     ) {
-        self.pending_image_fetches.remove(&cid);
+        self.core.pending_image_fetches.remove(&cid);
         match result {
             Some((_mime, data)) => self.on_image_fetched(db, &cid, &data),
             None => tracing::debug!(%cid, "image not on any relay (yet)"),
@@ -3038,7 +2795,7 @@ impl App {
     /// local agent. Queued messages and watches stay.
     async fn stop_agents(&mut self, agent: &str) {
         let targets: Vec<String> = if agent.is_empty() {
-            let mut all: Vec<String> = self.agent_grant_txs.keys().cloned().collect();
+            let mut all: Vec<String> = self.core.agent_grant_txs.keys().cloned().collect();
             all.sort();
             all
         } else {
@@ -3049,11 +2806,10 @@ impl App {
             return;
         }
         for name in targets {
-            let busy = self
-                .agent_status
+            let busy = self.core.agent_status
                 .get(&name)
                 .is_some_and(|h| agent::status::snapshot(h).turn_since.is_some());
-            match self.agent_grant_txs.get(&name) {
+            match self.core.agent_grant_txs.get(&name) {
                 None => self.system(format!("no local agent named '{name}'")),
                 Some(_) if !busy => self.system(format!("{name}: not in a turn")),
                 Some(tx) => {
@@ -3069,14 +2825,14 @@ impl App {
 
     /// `/status`: what every local agent is doing, plus its watches.
     fn show_agent_status(&mut self) {
-        if self.agent_status.is_empty() {
+        if self.core.agent_status.is_empty() {
             self.system("no local agents — spawn one with /agent spawn");
             return;
         }
-        let mut names: Vec<String> = self.agent_status.keys().cloned().collect();
+        let mut names: Vec<String> = self.core.agent_status.keys().cloned().collect();
         names.sort();
         for name in names {
-            let st = agent::status::snapshot(&self.agent_status[&name]);
+            let st = agent::status::snapshot(&self.core.agent_status[&name]);
             self.system(st.summary());
             for w in &st.watches {
                 self.system(format!("    ⏰ {w}"));
@@ -3095,12 +2851,12 @@ impl App {
         for (name, being_id, spec) in spawns {
             let watches = db.watch_load(&being_id).map(|w| w.len()).unwrap_or(0);
             let inbox = db.inbox_load(&being_id).map(|i| i.len()).unwrap_or(0);
-            if watches + inbox == 0 || self.agent_grant_txs.contains_key(&name) {
+            if watches + inbox == 0 || self.core.agent_grant_txs.contains_key(&name) {
                 continue;
             }
             let spec: SpawnSpec = serde_json::from_str(&spec).unwrap_or_default();
             let topics = if spec.topics.is_empty() {
-                vec![self.current_topic.clone()]
+                vec![self.core.current_topic.clone()]
             } else {
                 spec.topics.clone()
             };
@@ -3114,14 +2870,14 @@ impl App {
     /// `/grant list`: standing grants per local agent (round-trips into
     /// each agent's orchestrator loop).
     async fn grant_list(&mut self) {
-        if self.agent_grant_txs.is_empty() {
+        if self.core.agent_grant_txs.is_empty() {
             self.system("no local agents — spawn one with /agent spawn");
             return;
         }
-        let mut names: Vec<String> = self.agent_grant_txs.keys().cloned().collect();
+        let mut names: Vec<String> = self.core.agent_grant_txs.keys().cloned().collect();
         names.sort();
         for name in names {
-            let tx = self.agent_grant_txs.get(&name).expect("key from keys");
+            let tx = self.core.agent_grant_txs.get(&name).expect("key from keys");
             let (respond, rx) = tokio::sync::oneshot::channel();
             if tx.send(agent::AgentCommand::ListGrants { respond }).await.is_err() {
                 self.system(format!("{name}: agent loop unreachable"));
@@ -3146,7 +2902,7 @@ impl App {
         let targets: Vec<String> = match &agent {
             Some(a) => vec![a.clone()],
             None => {
-                let mut all: Vec<String> = self.agent_grant_txs.keys().cloned().collect();
+                let mut all: Vec<String> = self.core.agent_grant_txs.keys().cloned().collect();
                 all.sort();
                 all
             }
@@ -3156,7 +2912,7 @@ impl App {
             return;
         }
         for name in targets {
-            let Some(tx) = self.agent_grant_txs.get(&name) else {
+            let Some(tx) = self.core.agent_grant_txs.get(&name) else {
                 self.system(format!("no local agent named '{name}'"));
                 continue;
             };
@@ -3187,7 +2943,7 @@ impl App {
 
         let attachment = Attachment::from_path(path.to_str().unwrap_or("unknown"), cid.clone())?;
 
-        if let Some(tx) = &self.cmd_tx {
+        if let Some(tx) = &self.core.cmd_tx {
             tx.send(NetworkCommand::ProvideMediaCid { cid: cid.clone() })
                 .await?;
             // Lightweight images (avatars, message images ≤512KB) also
@@ -3206,10 +2962,7 @@ impl App {
             }
         }
 
-        let my_avatar = self
-            .known_peers
-            .get(&self.peer_id)
-            .and_then(|info| info.avatar.clone());
+        let my_avatar = self.avatars.get(&self.core.peer_id).cloned();
 
         if attachment.kind == AttachmentKind::Image {
             if let Some(thumb) = decode_attachment(&bytes) {
@@ -3222,13 +2975,13 @@ impl App {
         let timestamp = chrono::Utc::now().timestamp();
         let msg = ChatMessage {
             id: generate_cid_from_bytes(
-                &(self.peer_id.clone() + &cid + &timestamp.to_string()).as_bytes(),
+                &(self.core.peer_id.clone() + &cid + &timestamp.to_string()).as_bytes(),
             )
             .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string()),
-            topic: self.current_topic.clone(),
+            topic: self.core.current_topic.clone(),
             parent_id: None,
-            sender_id: self.peer_id.clone(),
-            sender_name: self.my_name.clone(),
+            sender_id: self.core.peer_id.clone(),
+            sender_name: self.core.my_name.clone(),
             content: caption.clone().unwrap_or_default(),
             timestamp: timestamp as u64,
             kind: MessageKind::Media(attachment.clone()),
@@ -3236,21 +2989,21 @@ impl App {
         };
 
         db.save_message(&msg)?;
-        self.dag_insert(&msg);
+        self.core.dag_insert(&msg);
         self.view_ids.push(msg.id.clone());
 
         self.chat_panel.push(
-            self.peer_id.clone(),
-            self.my_name.clone(),
+            self.core.peer_id.clone(),
+            self.core.my_name.clone(),
             msg.content.clone(),
             my_avatar,
             Some(attachment),
         );
         self.retrim_window_if_needed(db);
 
-        if let Some(tx) = &self.cmd_tx {
+        if let Some(tx) = &self.core.cmd_tx {
             tx.send(NetworkCommand::PublishMessage {
-                topic: IdentTopic::new(&self.current_topic),
+                topic: IdentTopic::new(&self.core.current_topic),
                 contents: serde_json::to_vec(&msg)?,
             })
             .await?;
@@ -3265,7 +3018,7 @@ impl App {
         db: &Database,
     ) -> std::result::Result<(), String> {
         let (peer_queries, topic_id, display_name) =
-            parse_invite_args(args, &self.current_topic)?;
+            parse_invite_args(args, &self.core.current_topic)?;
 
         let mut remote_targets: Vec<PeerId> = Vec::new();
 
@@ -3273,13 +3026,13 @@ impl App {
             // LOCAL AGENT: by name. It is a peer like any other — we just
             // also hold its command channel, so tell it to join directly
             // instead of sending an encrypted DM to itself.
-            if let Some(tx) = self.agent_cmd_txs.get(q) {
+            if let Some(tx) = self.core.agent_cmd_txs.get(q) {
                 let _ = tx.send(NetworkCommand::SubscribeTopic {
                     topic: IdentTopic::new(&topic_id),
                 }).await;
                 // The network now delivers the topic; the agent LOOP
                 // must also stop filtering it out, or it never answers.
-                if let Some(agent_tx) = self.agent_grant_txs.get(q) {
+                if let Some(agent_tx) = self.core.agent_grant_txs.get(q) {
                     let _ = agent_tx
                         .send(agent::AgentCommand::JoinTopic { topic: topic_id.clone() })
                         .await;
@@ -3301,13 +3054,13 @@ impl App {
                 continue;
             }
             // REMOTE PEER: resolve via known_peers / DHT
-            remote_targets.push(self.resolve_peer(q)?);
+            remote_targets.push(self.core.resolve_peer(q)?);
         }
 
         // ── Remote peers: encrypted DM invite ──
         for target in &remote_targets {
             let id = target.to_base58();
-            let info = self.known_peers.get(&id);
+            let info = self.core.known_peers.get(&id);
             let name = info.map(|i| i.name.as_str()).unwrap_or(&id);
             let Some(pk) = info.and_then(|i| i.enc_public_key) else {
                 return Err(format!("no encryption key for '{name}'"));
@@ -3317,13 +3070,13 @@ impl App {
                 topic_id: topic_id.clone(),
                 encryption_key: random_hex_key(),
                 display_name: display_name.clone(),
-                invited_by: self.my_name.clone(),
+                invited_by: self.core.my_name.clone(),
                 timestamp: chrono::Utc::now().timestamp(),
             };
             let json = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
             let encrypted = encrypt_to_public_key(&pk, &json).map_err(|e| e.to_string())?;
 
-            let tx = self.cmd_tx.as_ref().ok_or("network not connected")?;
+            let tx = self.core.cmd_tx.as_ref().ok_or("network not connected")?;
             tx.send(NetworkCommand::SendDirectMessage {
                 target: *target,
                 payload: encrypted,
@@ -3331,7 +3084,7 @@ impl App {
         }
 
         // Join the topic ourselves
-        self.join_topic(&topic_id);
+        self.core.join_topic(&topic_id);
         self.render_topic_view(db);
 
         let invited_names = peer_queries.join(", ");

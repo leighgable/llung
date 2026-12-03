@@ -5,7 +5,388 @@
 //! terminal or UI dependencies here — that is the whole point of B1
 //! (see B1-CLIENT-EXTRACTION.md).
 
+use libp2p::{PeerId, gossipsub::IdentTopic};
+use llung_core::app::LlungApp;
+use llung_core::config::CoreConfig;
+use llung_core::identity::being::Being;
+use llung_core::identity::machine::MachineIdentity;
+use llung_core::network::{NetworkCommand, NetworkEvent};
+use llung_core::network::message::ChatMessage;
+use llung_core::storage::dag::ChatDag;
+use llung_core::storage::db::Database;
+use std::collections::{HashMap, HashSet, VecDeque};
+use tokio::sync::mpsc;
+
 pub mod commands;
 pub mod paths;
 pub mod spawn;
 pub mod util;
+
+/// What a frontend should do with a stored message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewDisposition {
+    /// Extends (or is on) the focused branch: render it.
+    Render,
+    /// Same topic, different branch: show the "other branch" hint.
+    OtherBranch,
+    /// Another topic: stored, not shown.
+    OffTopic,
+}
+
+/// Core → frontend signals, drained after every core call. Order is
+/// the order the old code performed its side effects.
+#[derive(Debug)]
+pub enum ClientEvent {
+    /// A chat-panel system line (was `App::system` / `report_error`).
+    Notice(String),
+    /// The terminal may have been scribbled on: full repaint.
+    Repaint,
+    /// The status row should be considered stale.
+    StatusDirty,
+    /// A message was persisted; how (and whether) to render it.
+    MessageStored {
+        msg: ChatMessage,
+        view: ViewDisposition,
+    },
+    /// History sync merged `new_count` unseen messages.
+    HistoryMerged { new_count: usize },
+    /// An image landed in the media cache (avatars/thumbnails redraw).
+    ImageCached { cid: String },
+    /// A known peer's display name changed (presence after messages).
+    PeerRenamed { being_id: String, name: String },
+    /// We joined a topic: rebuild the view for it.
+    TopicJoined { topic: String },
+    /// A decrypted direct message that is not a protocol payload.
+    DirectMessage {
+        sender_id: String,
+        name: String,
+        text: String,
+    },
+}
+
+/// A peer as the app core knows it. The UI thumbnail cache lives in
+/// the frontend (B1-CLIENT-EXTRACTION.md §2.3).
+#[derive(Clone, Debug)]
+pub struct PeerRecord {
+    pub name: String,
+    pub avatar_cid: Option<String>,
+    /// X25519 key learned from presence; required to encrypt DMs to them.
+    pub enc_public_key: Option<[u8; 32]>,
+}
+
+/// The app logic extracted from `tui::App`: identity, network
+/// startup, topics, peers, agents, permissions and the chat DAG.
+/// Embed it; render its events.
+pub struct ClientCore {
+    pub config: CoreConfig,
+    pub machine: MachineIdentity,
+    // Created lazily, once an account exists and the network starts.
+    pub cmd_tx: Option<mpsc::Sender<NetworkCommand>>,
+    pub my_name: String,
+
+    pub chats: Vec<String>,
+    pub current_topic: String,
+
+    pub peer_id: String,
+    pub known_peers: HashMap<String, PeerRecord>,
+    /// Local agents spawned via `/agent spawn`: name -> the command
+    /// channel of the agent's own network stack. Everything else about
+    /// an agent (being_id, avatar, presence) lives in `known_peers`,
+    /// same as any remote peer — this is the only peer-specific extra.
+    pub agent_cmd_txs: HashMap<String, mpsc::Sender<NetworkCommand>>,
+    /// `/grant` commands into each local agent's orchestrator loop.
+    pub agent_grant_txs: HashMap<String, mpsc::Sender<agent::AgentCommand>>,
+    /// What each local agent is doing (shared with its loop): `/status`
+    /// and the status row read it, even while the loop is mid-turn.
+    pub agent_status: HashMap<String, agent::status::StatusHandle>,
+    /// A permission prompt awaiting the operator's y/Y/n (see
+    /// `agent::permissions::PermissionRequest`). While set, keys are
+    /// intercepted by the frontend before any editing.
+    pub pending_perm: Option<agent::permissions::PermissionRequest>,
+    /// Prompts waiting behind `pending_perm` (concurrent agents).
+    pub perm_queue: VecDeque<agent::permissions::PermissionRequest>,
+    /// Our account's being_id — presence from the SAME being on a
+    /// different machine is one of our other devices; dial it so the
+    /// history-exchange protocol can sync the account across devices.
+    pub self_being_id: String,
+    /// Device addresses already dialed (dedup for presence redials).
+    pub dialed_self_addrs: HashSet<String>,
+    /// Machines already mesh-dialed (general peers, not own devices).
+    pub mesh_dialed: HashSet<String>,
+    /// Image cids already requested from the relays (dedup set).
+    pub pending_image_fetches: HashSet<String>,
+    /// Relay-fetch completions: (cid, Some((mime, bytes)) | None).
+    pub image_result_tx: mpsc::Sender<(String, Option<(String, Vec<u8>)>)>,
+    /// Receiver half of `image_result_tx`; drained by the frontend.
+    pub image_result_rx: Option<mpsc::Receiver<(String, Option<(String, Vec<u8>)>)>>,
+    /// Per-topic focus in the chat DAG: the message whose ancestor chain
+    /// fills the panel (the "current branch"). Follows live messages
+    /// that extend the chain; `/branch` moves it; the entry is created
+    /// lazily by the first view render (following the topic's tip).
+    pub branch_cursors: HashMap<String, String>,
+    /// Sender half of the local agents' streaming channel; created by
+    /// the frontend loop, cloned into every spawned agent.
+    pub stream_tx: Option<mpsc::Sender<agent::AgentStream>>,
+    /// Sender half of the app-wide permission channel; cloned into
+    /// every spawned agent. Requests arrive on the receiver in the
+    /// frontend loop.
+    pub perm_tx: Option<mpsc::Sender<agent::permissions::PermissionRequest>>,
+    /// The status row under the input (topic, agents, context length),
+    /// recomputed when something relevant changes.
+    pub status_line: String,
+    /// In-memory chat DAG, built once then kept fresh with `dag_insert`
+    /// as messages arrive. Replaces the old `db.load_dag()` that rescanned
+    /// the entire messages table on every keystroke/message — the source
+    /// of the research-scale lag.
+    pub dag: Option<ChatDag>,
+    /// Core → frontend signals; drained with [`Self::take_events`].
+    outbox: Vec<ClientEvent>,
+}
+
+impl ClientCore {
+    pub fn new(config: CoreConfig, machine: MachineIdentity) -> Self {
+        let (image_tx, image_rx) = mpsc::channel::<(String, Option<(String, Vec<u8>)>)>(32);
+        Self {
+            config,
+            peer_id: machine.peer_id.to_base58(),
+            machine,
+            cmd_tx: None,
+            my_name: String::new(),
+            chats: vec!["introductions".to_string()],
+            current_topic: "introductions".to_string(),
+            known_peers: HashMap::new(),
+            agent_cmd_txs: HashMap::new(),
+            agent_grant_txs: HashMap::new(),
+            agent_status: HashMap::new(),
+            pending_perm: None,
+            perm_queue: VecDeque::new(),
+            self_being_id: String::new(),
+            dialed_self_addrs: HashSet::new(),
+            mesh_dialed: HashSet::new(),
+            pending_image_fetches: HashSet::new(),
+            image_result_tx: image_tx,
+            image_result_rx: Some(image_rx),
+            branch_cursors: HashMap::new(),
+            stream_tx: None,
+            perm_tx: None,
+            status_line: String::new(),
+            dag: None,
+            outbox: Vec::new(),
+        }
+    }
+
+    /// Queue a system message for the frontend (was `App::system`).
+    pub fn notice(&mut self, text: impl Into<String>) {
+        self.outbox.push(ClientEvent::Notice(text.into()));
+    }
+
+    /// Take the pending events; the frontend renders them in order.
+    pub fn take_events(&mut self) -> Vec<ClientEvent> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// Lazily build and cache the global chat DAG. After the first load
+    /// it is kept current by `dag_insert`, so hot paths never rescan.
+    pub fn ensure_dag(&mut self, db: &Database) {
+        if self.dag.is_none() {
+            self.dag = Some(db.load_dag().unwrap_or_default());
+        }
+    }
+
+    /// Fold a newly saved/received message into the cached DAG. Idempotent
+    /// (re-delivered ids are ignored, matching the DB's INSERT OR IGNORE).
+    /// A no-op until the DAG is first built — the message is already in
+    /// the DB, so the next `ensure_dag` picks it up.
+    pub fn dag_insert(&mut self, msg: &ChatMessage) {
+        if let Some(dag) = self.dag.as_mut() {
+            if !dag.nodes.contains_key(&msg.id) {
+                dag.insert(msg.clone());
+            }
+        }
+    }
+
+    /// True when the cached DAG already holds this message id.
+    pub fn dag_has(&self, id: &str) -> bool {
+        self.dag.as_ref().is_some_and(|d| d.nodes.contains_key(id))
+    }
+
+    /// Recompute the status row: current topic, local agents, and the
+    /// context an agent would read on the focused branch — the
+    /// budgeted summary-tree view, not the raw chat bytes. The size is
+    /// a deterministic dry-run with the rule-based summarizer (no model
+    /// calls); the agent's own summaries differ in wording, not in
+    /// shape or budget.
+    pub fn update_status_line(&mut self, db: &Database) {
+        const CONTEXT_BUDGET: usize = agent::history::DEFAULT_CONTEXT_BUDGET;
+        self.ensure_dag(db);
+        let topic = self.current_topic.clone();
+        let ctx = {
+            let dag = self.dag.as_ref().expect("ensured");
+            self.branch_cursors
+                .get(&topic)
+                .cloned()
+                .or_else(|| dag.tip_of(&topic))
+                .map(|focus| {
+                    let view = dag.context_chain(&focus);
+                    let messages: Vec<llung_core::network::message::ChatMessage> =
+                        view.iter().map(|m| (*m).clone()).collect();
+                    (view.len(), util::compressed_view_bytes(&messages, CONTEXT_BUDGET))
+                })
+        };
+        // Agents are appended live at draw time (`agents_status`).
+        let mut left = format!("#{}", self.current_topic);
+        left.push_str(&match ctx {
+            Some((0, _)) | None => " · ctx empty".to_string(),
+            Some((n, Some(bytes))) => {
+                format!(" · ctx {n} msgs · view {}/{}", util::human_len(bytes), util::human_len(CONTEXT_BUDGET))
+            }
+            Some((n, None)) => format!(" · ctx {n} msgs"),
+        });
+        self.status_line = left;
+    }
+
+    /// Adopt an account into the core (display name, own peer entry).
+    /// The frontend re-creates its chat panel at the call site.
+    pub fn setup_identity(&mut self, being: &Being) {
+        self.my_name = being.human_name.clone();
+        self.self_being_id = being.being_id.clone();
+        self.known_peers.insert(
+            self.peer_id.clone(),
+            PeerRecord {
+                name: being.human_name.clone(),
+                avatar_cid: being.avatar_cid.clone(),
+                enc_public_key: None, // lazy loaded
+            },
+        );
+    }
+
+    /// Start the network core now that a Being exists.
+    pub async fn start_network(
+        &mut self,
+        being: Being,
+    ) -> Result<mpsc::Receiver<NetworkEvent>, Box<dyn std::error::Error>> {
+        let (llung_app, event_rx) =
+            LlungApp::init(self.config.clone(), self.machine.clone(), being).await?;
+        self.cmd_tx = Some(llung_app.command_tx());
+        if !llung_app.dns_available {
+            self.notice(
+                "No DNS (offline?): local peers only. Restart llung after reconnecting \
+                 to reach peers by DNS name.",
+            );
+        }
+        Ok(event_rx)
+    }
+
+    /// Join a topic: track it in the chats sidebar, switch to it, and
+    /// subscribe the network. Idempotent — safe to call on every invite.
+    pub fn join_topic(&mut self, topic_id: &str) {
+        if !self.chats.iter().any(|t| t == topic_id) {
+            self.chats.push(topic_id.to_string());
+        }
+        self.current_topic = topic_id.to_string();
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.try_send(NetworkCommand::SubscribeTopic {
+                topic: IdentTopic::new(topic_id),
+            });
+        }
+    }
+
+    /// Resolve a peer query (exact name, case-insensitive, or a peer-id
+    /// prefix of at least 4 characters) to a PeerId. Self is excluded.
+    pub fn resolve_peer(&self, query: &str) -> std::result::Result<PeerId, String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Err("empty peer name".into());
+        }
+
+        let mut matches: Vec<&String> = self
+            .known_peers
+            .iter()
+            .filter(|(id, info)| *id != &self.peer_id && info.name.eq_ignore_ascii_case(q))
+            .map(|(id, _)| id)
+            .collect();
+
+        if matches.is_empty() && q.len() >= 4 {
+            matches = self
+                .known_peers
+                .iter()
+                .filter(|(id, _)| *id != &self.peer_id && id.starts_with(q))
+                .map(|(id, _)| id)
+                .collect();
+        }
+
+        match matches.len() {
+            0 => Err(format!("unknown peer '{q}' — see /peers for who is online")),
+            1 => matches[0]
+                .parse::<PeerId>()
+                .map_err(|e| format!("'{q}' is not a valid peer id: {e}")),
+            _ => Err(format!(
+                "'{q}' is ambiguous — it matches: {}",
+                matches
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+
+    pub fn resolve_name(&self, sender: &PeerId) -> String {
+        let id = sender.to_base58();
+        self.known_peers
+            .get(&id)
+            .map(|info| info.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| id[..8.min(id.len())].to_string())
+    }
+
+    /// Send one Dial command; unparsable addresses are skipped (logged).
+    pub fn dial_addr(&self, addr: &str) {
+        if let Some(tx) = &self.cmd_tx {
+            let parsed = match addr.parse() {
+                Ok(ma) => ma,
+                Err(_) => {
+                    tracing::warn!(%addr, "unparsable presence address");
+                    return;
+                }
+            };
+            let _ = tx
+                .clone()
+                .try_send(llung_core::network::command::NetworkCommand::Dial {
+                    multiaddr: parsed,
+                });
+        }
+    }
+
+    /// Fire a `GetImage` at the relays unless one is already inflight
+    /// for this cid. Results are handled where `image_result_rx` is
+    /// drained (see the frontend loop).
+    pub fn fetch_image_from_relays(&mut self, cid: &str) {
+        if !self.pending_image_fetches.insert(cid.to_string()) {
+            return;
+        }
+        let Some(tx) = &self.cmd_tx else {
+            return;
+        };
+        let (respond, rx) = tokio::sync::oneshot::channel();
+        let cid_owned = cid.to_string();
+        let result_tx = self.image_result_tx.clone();
+        // Send the command, then forward the result (or timeout) onto the
+        // app-wide result channel so the main loop can cache + redraw.
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let _ = tx
+                .send(llung_core::network::command::NetworkCommand::GetImage {
+                    cid: cid_owned.clone(),
+                    responder: respond,
+                })
+                .await;
+            let result = tokio::time::timeout(std::time::Duration::from_secs(35), rx)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten();
+            let _ = result_tx.send((cid_owned, result)).await;
+        });
+    }
+}

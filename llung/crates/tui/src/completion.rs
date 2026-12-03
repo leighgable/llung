@@ -289,7 +289,7 @@ fn split_path(raw: &str) -> Option<(String, String, &str)> {
 /// `.`, `..`, `./…`, `../…`: a path explicitly relative to the
 /// launch directory (pi-style `@./src/main.rs`).
 /// (Moved to `llung_client::paths` in B1; re-exported for the picker.)
-pub use llung_client::paths::{absolutize_cwd, is_cwd_relative};
+pub use llung_client::paths::is_cwd_relative;
 
 /// 950 → "950B", 3456 → "3.5kB", 1_234_567 → "1.2MB".
 fn human_size(n: u64) -> String {
@@ -564,6 +564,7 @@ pub fn render_picker(buf: &mut Buffer, area: Rect, comp: &Completion, theme: &Th
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llung_client::paths::absolutize_cwd;
 
     fn labels(c: &Completion) -> Vec<&str> {
         c.items.iter().map(|i| i.label.as_str()).collect()
