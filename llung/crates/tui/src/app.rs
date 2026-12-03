@@ -2,17 +2,13 @@ use crate::avatar::{decode_attachment, decode_avatar_hex, fallback_avatar, rende
 use crate::prefix_text::PrefixText;
 use crate::registration_panel::RegistrationPanel;
 use crate::{chat_panel::ChatPanel, taffy_ui::TaffyUi};
-use agent::config::AgentConfig;
-use agent::history::HistoryCompressor;
-use agent::interface::OpenAiCompatible;
-use agent::AgentLoopContext;
 use llung_client::{ClientCore, ClientEvent, PeerRecord, ViewDisposition};
 use llung_client::commands::{
     SPAWN_USAGE, format_tool_listing, help_text, parse_grant_command, parse_invite_args,
     parse_key_command, parse_places_command, random_hex_key, GrantCommand, KeyCommand,
 };
 use llung_client::paths::{expand_file_mentions, normalize_plot_path};
-use llung_client::spawn::{stored_spawn, SpawnSpec};
+use llung_client::spawn::stored_spawn;
 use llung_client::util::tier_label;
 use core::option::Option::None;
 use crossterm::{
@@ -23,7 +19,6 @@ use libp2p::{PeerId, gossipsub::IdentTopic};
 use llung_core::protocol::invite::InvitePayload;
 use llung_core::utils::generate_cid_from_bytes;
 use llung_core::{
-    app::LlungApp,
     config::CoreConfig,
     identity::{
         being::{BeingKind, PresenceMessage, create_local_being},
@@ -79,7 +74,6 @@ pub enum SidebarMode {
     Chats,
     Media,
 }
-
 
 /// Masked buffer for `/key set <provider>` (see `App::key_entry`).
 struct KeyEntryState {
@@ -143,8 +137,6 @@ pub struct App {
     /// top of the loaded window. `0` means the whole branch is loaded.
     view_start: usize,
 }
-
-
 
 impl App {
     pub fn new(
@@ -265,7 +257,7 @@ impl App {
                 self.render_topic_view(db);
                 // Agents with watches or unanswered messages come back
                 // on their own.
-                self.resume_agents(db).await;
+                self.core.resume_agents(db).await;
             }
             None => {
                 self.screen = AppScreen::Registration;
@@ -1972,344 +1964,6 @@ impl App {
         }
     }
 
-    /// Spawn (or resume) a local agent: its own network stack, model
-    /// backend, history compressor and supervised loop. `terms` are the
-    /// `/agent spawn` options (backend=, model=, thinking=); `topics`
-    /// the topics it answers on, the first being its home.
-    async fn spawn_agent(
-        &mut self,
-        db: &Database,
-        name: String,
-        terms: Vec<String>,
-        topics: Vec<String>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        // A name collision leaves two agent loops answering
-        // the same @mention (e.g. one with a dead backend,
-        // one healthy) — confusing at best. Require a fresh
-        // name per spawn.
-        if self.core.agent_cmd_txs.contains_key(&name) {
-            self.chat_panel.push(
-                "system".into(), "system".into(),
-                format!("Agent '{name}' already exists. Pick another name (or restart to respawn)."),
-                None, None,
-            );
-            return Ok(());
-        }
-
-        // Optional terms after the name, e.g.
-        // `/agent spawn helper backend=lemonade` or
-        // `/agent spawn scout backend=kimi model=kimi-k2-thinking thinking=high`.
-        let mut backend_kind = agent::config::BackendKind::default();
-        let mut model: Option<String> = None;
-        let mut thinking: Option<agent::config::ThinkingLevel> = None;
-        for term in terms.iter().map(String::as_str) {
-            if let Some(value) = term.strip_prefix("backend=") {
-                match agent::config::BackendKind::parse(value) {
-                    Some(kind) => backend_kind = kind,
-                    None => {
-                        self.chat_panel.push(
-                            "system".into(), "system".into(),
-                            format!("Unknown backend '{value}'. Try: llamacpp, lemonade, kimi, kimi-coding, anthropic"),
-                            None, None,
-                        );
-                        return Ok(());
-                    }
-                }
-            } else if let Some(value) = term.strip_prefix("model=") {
-                model = Some(value.to_string());
-            } else if let Some(value) = term.strip_prefix("thinking=") {
-                match agent::config::ThinkingLevel::parse(value) {
-                    Some(level) => thinking = Some(level),
-                    None => {
-                        self.chat_panel.push(
-                            "system".into(), "system".into(),
-                            format!("Unknown thinking level '{value}'. Try: low, medium, high"),
-                            None, None,
-                        );
-                        return Ok(());
-                    }
-                }
-            } else {
-                self.chat_panel.push(
-                    "system".into(), "system".into(),
-                    format!("Unknown term '{term}'. {SPAWN_USAGE}"),
-                    None, None,
-                );
-                return Ok(());
-            }
-        }
-
-        // Cloud backends need an API key BEFORE we
-        // provision anything — resolving it late would
-        // leave an orphan Being in the DB.
-        let api_key = match backend_kind.key_provider() {
-            Some(provider) => match llung_core::secrets::load_api_key(provider).await {
-                Ok(key) => Some(key),
-                Err(e) => {
-                    self.chat_panel.push(
-                        "system".into(), "system".into(),
-                        format!(
-                            "{backend_kind:?} backend needs an API key: {e} \
-                             (`/key set {provider}`)"
-                        ),
-                        None, None,
-                    );
-                    return Ok(());
-                }
-            },
-            None => None,
-        };
-
-        // Provision in DB: new Being + new Machine — or, for a name
-        // spawned before, the SAME identity: its kernel state, standing
-        // grants, watches and unanswered messages come back with it.
-        let (agent_id, resumed) = agent::provision_or_resume_agent(db, &name)?;
-        let home_topic = topics
-            .first()
-            .cloned()
-            .unwrap_or_else(|| self.core.current_topic.clone());
-        let restored_watches = db.watch_load(&agent_id.being.being_id).map(|w| w.len()).unwrap_or(0);
-        let restored_inbox = db.inbox_load(&agent_id.being.being_id).map(|i| i.len()).unwrap_or(0);
-
-        // Start the agent's own network stack
-        let (agent_app, agent_event_rx) = LlungApp::init(
-            CoreConfig {
-                db_path: self.core.config.db_path.clone(),
-                chat_topic: home_topic.clone(),
-                relays: CoreConfig::relays_from_env(),
-            },
-            agent_id.machine,
-            agent_id.being.clone(),
-        ).await?;
-
-        // Spawn the agent loop. The Aukora kernel and the
-        // wasm tool worker are wired up inside `new`; the
-        // history compressor shares the agent's model
-        // backend (with a compressor system prompt).
-        let agent_cmd_tx = agent_app.command_tx();
-
-        // Permission prompts arrive on the app-wide
-        // `perm_tx` (created in `run`); our answer goes
-        // back on the request's oneshot. `/grant`
-        // commands travel the parallel cmd channel.
-        let (grant_tx, grant_cmd_rx) = mpsc::channel::<agent::AgentCommand>(8);
-
-        // Same-process wiring: our node and the agent's
-        // node never discover each other when the host
-        // filters multicast (broken mDNS), so hand the
-        // agent our listen addresses and have it dial us
-        // directly. Without this every topic publish dies
-        // with NoPeersSubscribedToTopic.
-        if let Some(our_tx) = &self.core.cmd_tx {
-            let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
-            if our_tx
-                .send(NetworkCommand::GetListenAddrs { responder: resp_tx })
-                .await
-                .is_ok()
-            {
-                if let Ok(addrs) = resp_rx.await {
-                    for addr in addrs {
-                        let _ = agent_cmd_tx
-                            .send(NetworkCommand::Dial { multiaddr: addr })
-                            .await;
-                    }
-                }
-            }
-        }
-        // Model default is backend-specific: a Kimi
-        // spawn without model= gets the Kimi default.
-        let agent_config = AgentConfig {
-            name: name.clone(),
-            model: model.clone().unwrap_or_else(|| backend_kind.default_model()),
-            backend: backend_kind,
-            thinking,
-            ..Default::default()
-        };
-        // Multimodal input: resolve attachment cids
-        // against the media cache so a vision backend
-        // (SenseNova + mmproj, Claude) can SEE images the
-        // chat carries — the agent's own published plots
-        // included. A dedicated connection: rusqlite
-        // `Connection` is Send but not Sync.
-        let media_lookup = {
-            let media_db = Database::open(
-                self.core.config.db_path.to_str().ok_or("non-UTF8 db path")?,
-            )?;
-            let media_db = std::sync::Arc::new(std::sync::Mutex::new(media_db));
-            move |cid: &str| media_db.lock().ok()?.get_avatar_cache(cid).ok().flatten()
-        };
-        // The agent's model, plus (Anthropic) a cheaper
-        // model for history compression.
-        let (backend, cheap_compressor): (
-            Box<dyn agent::interface::Backend>,
-            Option<(Box<dyn agent::interface::Backend>, String)>,
-        ) = match agent_config.backend {
-            agent::config::BackendKind::Anthropic => {
-                let mut claude = agent::interface::Anthropic::from_config(&agent_config)
-                    .with_media_lookup(media_lookup);
-                if let Some(key) = api_key {
-                    claude = claude.with_api_key(key);
-                }
-                let compressor = claude.compressor();
-                let label = compressor.model().to_string();
-                (Box::new(claude), Some((Box::new(compressor), label)))
-            }
-            _ => {
-                let mut backend = OpenAiCompatible::from_config(&agent_config)
-                    .with_media_lookup(media_lookup);
-                if let Some(key) = api_key {
-                    backend = backend.with_api_key(key);
-                }
-                // llama-server identifies models by their
-                // full GGUF path — ask which model it
-                // serves instead of guessing a friendly
-                // name. Failure keeps the configured
-                // fallback; probe() reports the outage
-                // right below when the server is down.
-                if agent_config.backend == agent::config::BackendKind::LlamaCpp {
-                    backend.discover_model().await;
-                }
-                (Box::new(backend), None)
-            }
-        };
-
-        // Warn early when the model server isn't there —
-        // otherwise the agent simply never answers and it
-        // looks like a hang.
-        let backend_up = match backend.probe().await {
-            Ok(()) => true,
-            Err(e) => {
-                self.chat_panel.push(
-                    "system".into(), "system".into(),
-                    format!(
-                        "Warning: model backend {backend_kind:?} unreachable ({e}). \
-                         The agent will fail until it is up — or respawn with backend=..."
-                    ),
-                    None, None,
-                );
-                false
-            }
-        };
-
-        // History compression: on the local llamacpp
-        // backend SmolVLM does it (same llama-server,
-        // router mode); on Anthropic the cheap model;
-        // elsewhere the agent's own model.
-        // The profile sizes the history view: a frontier
-        // model sees ~400 KB verbatim before any compression.
-        let profile = agent::config::ModelProfile::for_backend(agent_config.backend);
-        // LLUNG_COMPRESSOR=rules: plain truncation, never a
-        // model call (explicit; not upgraded to the agent's model).
-        let rules_only = std::env::var("LLUNG_COMPRESSOR")
-            .is_ok_and(|v| v.eq_ignore_ascii_case("rules"));
-        let compressor = if rules_only {
-            HistoryCompressor::rules_only(profile.context_budget)
-        } else if let Some((model, label)) = cheap_compressor {
-            HistoryCompressor::with_model(model).with_label(label)
-        } else if agent::history::uses_smolvlm(&agent_config) {
-            let mut smol = OpenAiCompatible::smolvlm(9931);
-            if !smol.discover_smolvlm().await && backend_up {
-                self.chat_panel.push(
-                    "system".into(), "system".into(),
-                    "Warning: llama-server lists no SmolVLM model (router mode, \
-                     see scripts/serve-sensenova.sh). History compression falls \
-                     back to truncation.".into(),
-                    None, None,
-                );
-            }
-            HistoryCompressor::with_model(Box::new(smol)).with_label("SmolVLM")
-        } else {
-            HistoryCompressor::with_model(
-                backend.try_duplicate().ok_or("model backend cannot be duplicated")?,
-            )
-        }
-        .with_budget(profile.context_budget);
-        let stream_tx = self.core.stream_tx
-            .clone()
-            .ok_or("streaming channel not initialized")?;
-        let perm_tx = self.core.perm_tx
-            .clone()
-            .ok_or("permission channel not initialized")?;
-        let ctx = AgentLoopContext::new(
-            agent_config.clone(),
-            backend,
-            compressor,
-            Database::open(
-                self.core.config.db_path.to_str().ok_or("non-UTF8 db path")?,
-            )?,
-            agent_cmd_tx.clone(),
-            home_topic.clone(),
-            agent_id.being.being_id.clone(),
-            name.clone(),
-            stream_tx,
-            perm_tx,
-        );
-        // Readable while the loop is busy in a turn: /status, the
-        // status row.
-        self.core.agent_status.insert(name.clone(), ctx.status_handle());
-        // Supervised: a panic in the loop is logged and shown in
-        // /status instead of the agent silently going deaf.
-        agent::spawn_agent_loop(ctx, agent_event_rx, grant_cmd_rx);
-        // Every topic it answered on before, not just the first.
-        for topic in topics.iter().skip(1) {
-            let _ = agent_cmd_tx
-                .send(NetworkCommand::SubscribeTopic {
-                    topic: IdentTopic::new(topic),
-                })
-                .await;
-            let _ = grant_tx
-                .send(agent::AgentCommand::JoinTopic { topic: topic.clone() })
-                .await;
-        }
-        // Remember how it was spawned: `/agent spawn <name>` without
-        // terms and the startup resume reuse this.
-        let spec = SpawnSpec { terms: terms.clone(), topics: topics.clone() };
-        if let Ok(json) = serde_json::to_string(&spec) {
-            if let Err(e) = db.agent_spawn_save(&name, &agent_id.being.being_id, &json) {
-                tracing::warn!("agent spawn not remembered: {e}");
-            }
-        }
-
-        // The agent's Being is already a peer (its own
-        // machine + being in the DB, listed in known_peers
-        // below). Keep only what /invite needs: a handle
-        // to tell its network stack to join a topic.
-        self.core.agent_cmd_txs.insert(name.clone(), agent_cmd_tx);
-
-        // Also add to known_peers so presence rendering works
-        self.core.agent_grant_txs.insert(name.clone(), grant_tx);
-        self.core.known_peers.insert(
-            agent_id.being.being_id.clone(),
-            PeerRecord {
-                name: name.clone(),
-                avatar_cid: None,
-                enc_public_key: None,
-            }
-        );
-
-        self.chat_panel.push(
-            "system".into(), "system".into(),
-            // Already in this topic: its network joined
-            // #current_topic at init and the loop answers
-            // there — no /invite step needed.
-            format!(
-                "Agent '{name}' is {state} in #{home_topic} (backend: {backend_kind:?}) — talk to it with @{name}. \
-                 To bring it to another topic later: /join #other, then /invite {name}{restored}",
-                state = if resumed { "back (same identity)" } else { "ready" },
-                restored = if restored_watches + restored_inbox > 0 {
-                    format!(
-                        ". Restored: {restored_watches} watch(es), {restored_inbox} unanswered message(s)"
-                    )
-                } else {
-                    String::new()
-                },
-            ),
-            None, None,
-        );
-        self.core.update_status_line(db);
-        Ok(())
-    }
-
     async fn handle_command(
         &mut self,
         cmd: &str,
@@ -2386,7 +2040,7 @@ impl App {
                                 topics.push(t);
                             }
                         }
-                        self.spawn_agent(db, name, terms, topics).await?;
+                        self.core.spawn_from_command(db, name, terms).await?;
                     }
                     _ => {
                         self.chat_panel.push(
@@ -2535,8 +2189,8 @@ impl App {
                     }
                 }
             }
-            "/stop" => self.stop_agents(args.trim()).await,
-            "/status" => self.show_agent_status(),
+            "/stop" => self.core.stop_agents(args.trim()).await,
+            "/status" => { for line in self.core.agent_status_lines() { self.system(line); } },
             "/tools" => {
                 for line in format_tool_listing(args.trim()) {
                     self.chat_panel
@@ -2560,12 +2214,12 @@ impl App {
                             self.system("no pending permission requests");
                         }
                     }
-                    Ok(GrantCommand::List) => self.grant_list().await,
+                    Ok(GrantCommand::List) => self.core.grant_list().await,
                     Ok(GrantCommand::Grant { effect, agent }) => {
-                        self.grant_change(effect, agent, true).await;
+                        self.core.grant_change(effect, agent, true).await;
                     }
                     Ok(GrantCommand::Revoke { effect, agent }) => {
-                        self.grant_change(effect, agent, false).await;
+                        self.core.grant_change(effect, agent, false).await;
                     }
                 }
             }
@@ -2616,145 +2270,6 @@ impl App {
             }
         }
         Ok(())
-    }
-
-    /// `/stop [agent]`: abort the running turn of one agent, or of every
-    /// local agent. Queued messages and watches stay.
-    async fn stop_agents(&mut self, agent: &str) {
-        let targets: Vec<String> = if agent.is_empty() {
-            let mut all: Vec<String> = self.core.agent_grant_txs.keys().cloned().collect();
-            all.sort();
-            all
-        } else {
-            vec![agent.trim_start_matches('@').to_string()]
-        };
-        if targets.is_empty() {
-            self.system("no local agents — spawn one with /agent spawn");
-            return;
-        }
-        for name in targets {
-            let busy = self.core.agent_status
-                .get(&name)
-                .is_some_and(|h| agent::status::snapshot(h).turn_since.is_some());
-            match self.core.agent_grant_txs.get(&name) {
-                None => self.system(format!("no local agent named '{name}'")),
-                Some(_) if !busy => self.system(format!("{name}: not in a turn")),
-                Some(tx) => {
-                    // try_send: never block the UI on a full channel.
-                    match tx.try_send(agent::AgentCommand::Stop) {
-                        Ok(()) => self.system(format!("{name}: stopping the current turn…")),
-                        Err(e) => self.system(format!("{name}: stop not delivered ({e})")),
-                    }
-                }
-            }
-        }
-    }
-
-    /// `/status`: what every local agent is doing, plus its watches.
-    fn show_agent_status(&mut self) {
-        if self.core.agent_status.is_empty() {
-            self.system("no local agents — spawn one with /agent spawn");
-            return;
-        }
-        let mut names: Vec<String> = self.core.agent_status.keys().cloned().collect();
-        names.sort();
-        for name in names {
-            let st = agent::status::snapshot(&self.core.agent_status[&name]);
-            self.system(st.summary());
-            for w in &st.watches {
-                self.system(format!("    ⏰ {w}"));
-            }
-            if let Some(e) = &st.last_error {
-                self.system(format!("    last problem: {e}"));
-            }
-        }
-    }
-
-    /// Bring back, at startup, every remembered agent with unfinished
-    /// business (watches or unanswered messages) — a watch set before a
-    /// restart must still wake its agent.
-    async fn resume_agents(&mut self, db: &Database) {
-        let spawns = db.agent_spawn_load_all().unwrap_or_default();
-        for (name, being_id, spec) in spawns {
-            let watches = db.watch_load(&being_id).map(|w| w.len()).unwrap_or(0);
-            let inbox = db.inbox_load(&being_id).map(|i| i.len()).unwrap_or(0);
-            if watches + inbox == 0 || self.core.agent_grant_txs.contains_key(&name) {
-                continue;
-            }
-            let spec: SpawnSpec = serde_json::from_str(&spec).unwrap_or_default();
-            let topics = if spec.topics.is_empty() {
-                vec![self.core.current_topic.clone()]
-            } else {
-                spec.topics.clone()
-            };
-            tracing::info!(agent = %name, watches, inbox, "resuming agent");
-            if let Err(e) = self.spawn_agent(db, name.clone(), spec.terms, topics).await {
-                self.system(format!("could not resume agent '{name}': {e}"));
-            }
-        }
-    }
-
-    /// `/grant list`: standing grants per local agent (round-trips into
-    /// each agent's orchestrator loop).
-    async fn grant_list(&mut self) {
-        if self.core.agent_grant_txs.is_empty() {
-            self.system("no local agents — spawn one with /agent spawn");
-            return;
-        }
-        let mut names: Vec<String> = self.core.agent_grant_txs.keys().cloned().collect();
-        names.sort();
-        for name in names {
-            let tx = self.core.agent_grant_txs.get(&name).expect("key from keys");
-            let (respond, rx) = tokio::sync::oneshot::channel();
-            if tx.send(agent::AgentCommand::ListGrants { respond }).await.is_err() {
-                self.system(format!("{name}: agent loop unreachable"));
-                continue;
-            }
-            match tokio::time::timeout(std::time::Duration::from_secs(2), rx).await {
-                Ok(Ok(effects)) if effects.is_empty() => {
-                    self.system(format!("{name}: (no standing grants)"));
-                }
-                Ok(Ok(effects)) => {
-                    self.system(format!("{name}: {}", effects.join(", ")));
-                }
-                Ok(Err(_)) => self.system(format!("{name}: grant list dropped")),
-                Err(_) => self.system(format!("{name}: grant list timed out")),
-            }
-        }
-    }
-
-    /// `/grant <effect> perpetual [agent]` / `revoke`: add or remove a
-    /// standing grant. Without `agent`, applies to every local agent.
-    async fn grant_change(&mut self, effect: String, agent: Option<String>, grant: bool) {
-        let targets: Vec<String> = match &agent {
-            Some(a) => vec![a.clone()],
-            None => {
-                let mut all: Vec<String> = self.core.agent_grant_txs.keys().cloned().collect();
-                all.sort();
-                all
-            }
-        };
-        if targets.is_empty() {
-            self.system("no local agents — spawn one with /agent spawn");
-            return;
-        }
-        for name in targets {
-            let Some(tx) = self.core.agent_grant_txs.get(&name) else {
-                self.system(format!("no local agent named '{name}'"));
-                continue;
-            };
-            let cmd = if grant {
-                agent::AgentCommand::GrantStanding { effect: effect.clone() }
-            } else {
-                agent::AgentCommand::Revoke { effect: effect.clone() }
-            };
-            if tx.send(cmd).await.is_err() {
-                self.system(format!("{name}: agent loop unreachable"));
-            } else {
-                let verb = if grant { "granted (perpetual)" } else { "revoked" };
-                self.system(format!("{name}: `{effect}` {verb}"));
-            }
-        }
     }
 
     async fn send_attachment(

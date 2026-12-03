@@ -286,7 +286,7 @@ impl SugiDiagram {
         // Line-drawing chars merge to a cross on overlap; boxes redraw
         // their borders afterwards, so connectors visually pass BEHIND
         // node boxes.
-        let mut put = |grid: &mut Vec<Vec<char>>, x: usize, y: usize, c: char| {
+        let put = |grid: &mut Vec<Vec<char>>, x: usize, y: usize, c: char| {
             if y >= grid.len() || x >= grid[y].len() {
                 return;
             }

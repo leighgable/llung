@@ -17,6 +17,7 @@ use llung_core::storage::db::Database;
 use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::sync::mpsc;
 
+pub mod agents;
 pub mod commands;
 pub mod network;
 pub mod paths;
