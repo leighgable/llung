@@ -30,6 +30,22 @@ pub const LLAMA_FALLBACK_MODEL: &str = "sensenova-9b";
 /// HF-cache name). Override with `LLUNG_SMOLVLM_MODEL`.
 pub const SMOLVLM_FALLBACK_MODEL: &str = "smolvlm";
 
+/// Qwen OpenAI-compatible MaaS endpoint (token plan). Override with
+/// `LLUNG_QWEN_BASE_URL` (e.g. a different region or the DashScope host).
+pub const QWEN_BASE_URL: &str = "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1";
+
+/// Default Qwen model id when a spawn line names none. Override with
+/// `LLUNG_QWEN_MODEL`.
+pub const QWEN_DEFAULT_MODEL: &str = "qwen3-max";
+
+/// The default Qwen model id (`LLUNG_QWEN_MODEL` overrides).
+pub fn qwen_default_model() -> String {
+    std::env::var("LLUNG_QWEN_MODEL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| QWEN_DEFAULT_MODEL.into())
+}
+
 /// True for model ids that name a SmolVLM model.
 fn is_smolvlm_id(id: &str) -> bool {
     id.to_ascii_lowercase().contains("smolvlm")
@@ -426,6 +442,7 @@ impl OpenAiCompatible {
             BackendKind::Lemonade => Self::lemonade(13305),
             BackendKind::Kimi => Self::kimi("kimi-k2-0905-preview", None),
             BackendKind::KimiCoding => Self::kimi_coding("kimi-for-coding", None),
+            BackendKind::Qwen => Self::qwen(qwen_default_model()),
             // Anthropic speaks its own Messages API: use
             // `interface::Anthropic`. This only exists for exhaustiveness
             // (Anthropic's OpenAI-compatibility endpoint).
@@ -467,6 +484,23 @@ impl OpenAiCompatible {
         backend
     }
 
+    /// Qwen models over the OpenAI-compatible MaaS endpoint. Base URL
+    /// overridable with `LLUNG_QWEN_BASE_URL`; the API key is loaded by
+    /// the caller via `llung_core::secrets::load_api_key("qwen")` and
+    /// attached with `with_api_key` (never stored in `AgentConfig`).
+    ///
+    /// Thinking is not wired here: Qwen's compatible mode uses an
+    /// `enable_thinking` flag rather than the budget-token `thinking`
+    /// param this client sends for Kimi, so a `thinking=` spawn term is
+    /// ignored for Qwen (the model answers in its default mode).
+    pub fn qwen(model: impl Into<String>) -> Self {
+        let base = std::env::var("LLUNG_QWEN_BASE_URL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| QWEN_BASE_URL.into());
+        Self::new(base, model)
+    }
+
     /// Build a backend from an agent config: an explicit `model_url`
     /// wins, otherwise the configured `backend` picks the endpoint.
     pub fn from_config(config: &AgentConfig) -> Self {
@@ -475,6 +509,7 @@ impl OpenAiCompatible {
             None => match config.backend {
                 BackendKind::Kimi => Self::kimi(config.model.clone(), config.thinking),
                 BackendKind::KimiCoding => Self::kimi_coding(config.model.clone(), config.thinking),
+                BackendKind::Qwen => Self::qwen(config.model.clone()),
                 BackendKind::LlamaCpp => {
                     let mut backend = Self::llamacpp(9931);
                     // An explicit `model=` on the spawn line overrides
@@ -1254,6 +1289,35 @@ mod tests {
         let _ = default;
         let value = serde_json::to_value(backend.chat_request(&[], false)).unwrap();
         assert_eq!(value["thinking"]["budget_tokens"], 8_192);
+    }
+
+    #[test]
+    fn qwen_backend_uses_the_maas_endpoint_and_omits_thinking() {
+        // Parsing + key provider + profile.
+        assert_eq!(BackendKind::parse("qwen"), Some(BackendKind::Qwen));
+        assert_eq!(BackendKind::parse("Qwen-Cloud"), Some(BackendKind::Qwen));
+        assert_eq!(BackendKind::Qwen.key_provider(), Some("qwen"));
+        assert!(BackendKind::Qwen.needs_api_key());
+        assert_eq!(
+            crate::config::ModelProfile::for_backend(BackendKind::Qwen),
+            crate::config::ModelProfile::frontier()
+        );
+
+        // from_config respects the explicit model and targets the MaaS
+        // compatible-mode endpoint; no key is resolved here.
+        let config = AgentConfig {
+            model: "qwen3-coder-plus".into(),
+            backend: BackendKind::Qwen,
+            thinking: Some(ThinkingLevel::High), // ignored for Qwen
+            ..Default::default()
+        };
+        let backend = OpenAiCompatible::from_config(&config);
+        let req = backend.chat_request(&[], false);
+        assert_eq!(req.model, "qwen3-coder-plus");
+        assert!(backend.base_url.ends_with("/compatible-mode/v1"), "{}", backend.base_url);
+        // Qwen must NOT receive the Kimi-style budget-token thinking param.
+        let value = serde_json::to_value(&req).unwrap();
+        assert!(value.get("thinking").is_none_or(|v| v.is_null()), "{value}");
     }
 
     #[tokio::test]

@@ -62,7 +62,7 @@ impl ClientCore {
                     Some(kind) => backend_kind = kind,
                     None => {
                         self.notice(
-                format!("Unknown backend '{value}'. Try: llamacpp, lemonade, kimi, kimi-coding, anthropic")
+                format!("Unknown backend '{value}'. Try: llamacpp, lemonade, kimi, kimi-coding, anthropic, qwen")
             );
                         return Ok(());
                     }

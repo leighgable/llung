@@ -304,6 +304,7 @@ const BACKENDS: &[(&str, &str)] = &[
     ("kimi", "Moonshot cloud · needs API key"),
     ("kimi-coding", "Kimi for Coding · needs API key"),
     ("anthropic", "Anthropic cloud (Claude) · needs API key"),
+    ("qwen", "Qwen cloud (MaaS) · needs API key"),
 ];
 
 /// Static model catalog per backend. Local servers host exactly one
@@ -325,6 +326,12 @@ fn models_for(kind: BackendKind) -> &'static [(&'static str, &'static str)] {
             ("claude-opus-4-1", "previous Opus"),
             ("claude-opus-5-5", "extra capable Opus"),
             ("claude-haiku-4-5", "fast and cheap"),
+        ],
+        BackendKind::Qwen => &[
+            ("qwen3-max", "default · flagship"),
+            ("qwen3-coder-plus", "coding"),
+            ("qwen-plus", "balanced"),
+            ("qwen-turbo", "fast and cheap"),
         ],
     }
 }

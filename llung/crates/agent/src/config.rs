@@ -22,6 +22,10 @@ pub enum BackendKind {
     /// (api.anthropic.com/v1/messages) — `interface::Anthropic`, not
     /// `OpenAiCompatible`. Keyring provider "anthropic".
     Anthropic,
+    /// Qwen models over the OpenAI-compatible MaaS endpoint
+    /// (token-plan.maas.qwencloudapi.com/compatible-mode/v1). Keyring
+    /// provider "qwen"; base URL overridable with `LLUNG_QWEN_BASE_URL`.
+    Qwen,
 }
 
 impl BackendKind {
@@ -32,6 +36,7 @@ impl BackendKind {
             "kimi" | "moonshot" => Some(Self::Kimi),
             "kimicoding" | "kimiforcoding" | "kfc" => Some(Self::KimiCoding),
             "anthropic" | "claude" => Some(Self::Anthropic),
+            "qwen" | "qwencloud" | "dashscope" | "tongyi" => Some(Self::Qwen),
             _ => None,
         }
     }
@@ -46,13 +51,14 @@ impl BackendKind {
         match self {
             BackendKind::Kimi | BackendKind::KimiCoding => Some("kimi"),
             BackendKind::Anthropic => Some("anthropic"),
+            BackendKind::Qwen => Some("qwen"),
             BackendKind::LlamaCpp | BackendKind::Lemonade => None,
         }
     }
 
     /// Every keyring provider (`/key list`): model backends, plus
     /// `github` (optional token for web_fetch: rate limits, private repos).
-    pub const KEY_PROVIDERS: &'static [&'static str] = &["kimi", "anthropic", "github"];
+    pub const KEY_PROVIDERS: &'static [&'static str] = &["kimi", "anthropic", "qwen", "github"];
 
     /// Model id when a spawn line names none.
     pub fn default_model(&self) -> String {
@@ -60,6 +66,7 @@ impl BackendKind {
             BackendKind::Kimi => "kimi-k2-0905-preview".into(),
             BackendKind::KimiCoding => "kimi-for-coding".into(),
             BackendKind::Anthropic => crate::interface::ANTHROPIC_DEFAULT_MODEL.into(),
+            BackendKind::Qwen => crate::interface::qwen_default_model(),
             BackendKind::LlamaCpp | BackendKind::Lemonade => AgentConfig::default().model,
         }
     }
@@ -163,7 +170,7 @@ impl ModelProfile {
             // shape (latest result + one-line step summaries, 4k results,
             // 32 KB history, 8 steps) made it re-run tools it couldn't
             // see the output of and stop mid-task (cad session, Nov 30).
-            BackendKind::Anthropic | BackendKind::KimiCoding => Self::frontier(),
+            BackendKind::Anthropic | BackendKind::KimiCoding | BackendKind::Qwen => Self::frontier(),
             // The platform Kimi models keep the small-model shape they
             // were tuned with.
             BackendKind::LlamaCpp | BackendKind::Lemonade | BackendKind::Kimi => Self::small_model(),
