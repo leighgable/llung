@@ -111,6 +111,11 @@ pub struct AgentLoopContext {
     view_cache: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
     /// The running background compaction, if any (see [`kick_compaction`]).
     compaction_job: Option<tokio::task::JoinHandle<()>>,
+    /// Durable summarizer-memo connection (a dedicated DB handle), shared
+    /// with the compressor. Set by the embedder at spawn; `None` in tests
+    /// (in-process memo only). Reused when `/compact` rebuilds the
+    /// compressor.
+    pub memo_store: Option<std::sync::Arc<std::sync::Mutex<Database>>>,
     /// The inbound event stream. Lives in the context (not just in
     /// [`run_agent_loop`]) so a running turn can drain messages that
     /// arrive mid-turn at safe points — "steering" (see
@@ -160,6 +165,12 @@ pub enum AgentCommand {
     Deauthorize { being_id: String },
     /// List the beings allowed to drive this agent.
     ListAuthorized { respond: tokio::sync::oneshot::Sender<Vec<String>> },
+    /// Set the history compressor (`/compact`). Rebuilds it, swaps it in
+    /// (a running compactor keeps the old one until it finishes), clears
+    /// the cached view, and persists the choice.
+    SetCompressor { config: crate::history::CompressorConfig },
+    /// Report the persisted compressor choice (`/compact` with no args).
+    GetCompressor { respond: tokio::sync::oneshot::Sender<crate::history::CompressorConfig> },
     /// Abort the running turn (`/stop`). Queued messages and watches
     /// stay; tool output streamed so far stays in the chat.
     Stop,
@@ -381,6 +392,7 @@ impl AgentLoopContext {
             perm_tx,
             view_cache: Default::default(),
             compaction_job: None,
+            memo_store: None,
             events: mpsc::channel(1).1,
             queue: std::collections::VecDeque::new(),
             turn_inbox_ids: Vec::new(),
@@ -937,6 +949,34 @@ async fn handle_agent_command(ctx: &mut AgentLoopContext, cmd: AgentCommand) {
             let mut list = ctx.config.authorized.clone();
             list.sort();
             let _ = respond.send(list);
+        }
+        AgentCommand::SetCompressor { config } => {
+            let budget = ctx.profile.context_budget;
+            match crate::history::build_compressor(&config, budget, ctx.memo_store.clone()).await {
+                Ok(comp) => {
+                    ctx.compressor = std::sync::Arc::new(comp);
+                    // The cached view came from the old model/budget.
+                    if let Ok(mut c) = ctx.view_cache.lock() {
+                        *c = None;
+                    }
+                    let _ = ctx.db.compressor_config_save(
+                        &ctx.self_being_id,
+                        config.backend.as_deref(),
+                        config.model.as_deref(),
+                    );
+                    tracing::info!(agent = %ctx.self_name, compressor = %config.describe(), "compressor set");
+                }
+                Err(e) => {
+                    tracing::warn!(agent = %ctx.self_name, "could not set compressor: {e}");
+                }
+            }
+            sync_status(ctx);
+        }
+        AgentCommand::GetCompressor { respond } => {
+            let cfg = crate::history::CompressorConfig::from_db(
+                ctx.db.compressor_config_load(&ctx.self_being_id).unwrap_or(None),
+            );
+            let _ = respond.send(cfg);
         }
         // No turn running (a running turn handles Stop in `run_turn`).
         AgentCommand::Stop => {}
@@ -4685,6 +4725,41 @@ mod tests {
         assert_eq!(ctx.queue.len(), 1);
         assert_eq!(ctx.queue[0].structured.as_ref().map(|m| m.id.clone()), Some(notice.id.clone()));
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// `/compact` swaps the compressor and persists the choice; rules is
+    /// the default (no model), a configured backend becomes model-backed.
+    #[tokio::test]
+    async fn set_compressor_swaps_and_persists() {
+        let (mut ctx, _backend, _rx) = scripted_ctx(vec![]);
+        let agent = ctx.self_being_id.clone();
+
+        // Configure a local model compressor (no server needed to build;
+        // discover_model fails fast and keeps the fallback).
+        let cfg = crate::history::CompressorConfig {
+            backend: Some("llamacpp".into()),
+            model: Some("inkling-small".into()),
+        };
+        handle_agent_command(&mut ctx, AgentCommand::SetCompressor { config: cfg.clone() }).await;
+        assert!(ctx.compressor.is_model_backed(), "configured compressor is model-backed");
+        assert_eq!(
+            ctx.db.compressor_config_load(&agent).unwrap(),
+            Some((Some("llamacpp".into()), Some("inkling-small".into())))
+        );
+
+        // GetCompressor reports the persisted choice.
+        let (respond, rx) = tokio::sync::oneshot::channel();
+        handle_agent_command(&mut ctx, AgentCommand::GetCompressor { respond }).await;
+        assert_eq!(rx.await.unwrap(), cfg);
+
+        // Back to rules.
+        handle_agent_command(
+            &mut ctx,
+            AgentCommand::SetCompressor { config: crate::history::CompressorConfig::default() },
+        )
+        .await;
+        assert!(!ctx.compressor.is_model_backed());
+        assert_eq!(ctx.db.compressor_config_load(&agent).unwrap(), Some((None, None)));
     }
 
     /// Plan C7: `cli.py launch` drops a request line in the runs dir;

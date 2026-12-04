@@ -6,7 +6,6 @@ use crate::{ClientCore, PeerRecord};
 use tokio::sync::mpsc;
 use crate::spawn::{stored_spawn, SpawnSpec};
 use agent::config::AgentConfig;
-use agent::history::HistoryCompressor;
 use agent::interface::OpenAiCompatible;
 use agent::AgentLoopContext;
 use libp2p::gossipsub::IdentTopic;
@@ -190,21 +189,16 @@ impl ClientCore {
             let media_db = std::sync::Arc::new(std::sync::Mutex::new(media_db));
             move |cid: &str| media_db.lock().ok()?.get_avatar_cache(cid).ok().flatten()
         };
-        // The agent's model, plus (Anthropic) a cheaper
-        // model for history compression.
-        let (backend, cheap_compressor): (
-            Box<dyn agent::interface::Backend>,
-            Option<(Box<dyn agent::interface::Backend>, String)>,
-        ) = match agent_config.backend {
+        // The agent's chat model. History compression is configured
+        // separately (`/compact`); there is no implicit compressor model.
+        let backend: Box<dyn agent::interface::Backend> = match agent_config.backend {
             agent::config::BackendKind::Anthropic => {
                 let mut claude = agent::interface::Anthropic::from_config(&agent_config)
                     .with_media_lookup(media_lookup);
                 if let Some(key) = api_key {
                     claude = claude.with_api_key(key);
                 }
-                let compressor = claude.compressor();
-                let label = compressor.model().to_string();
-                (Box::new(claude), Some((Box::new(compressor), label)))
+                Box::new(claude)
             }
             _ => {
                 let mut backend = OpenAiCompatible::from_config(&agent_config)
@@ -212,23 +206,20 @@ impl ClientCore {
                 if let Some(key) = api_key {
                     backend = backend.with_api_key(key);
                 }
-                // llama-server identifies models by their
-                // full GGUF path — ask which model it
-                // serves instead of guessing a friendly
-                // name. Failure keeps the configured
-                // fallback; probe() reports the outage
-                // right below when the server is down.
+                // llama-server identifies models by their full GGUF path;
+                // ask which it serves. Failure keeps the configured
+                // fallback; probe() reports the outage below.
                 if agent_config.backend == agent::config::BackendKind::LlamaCpp {
                     backend.discover_model().await;
                 }
-                (Box::new(backend), None)
+                Box::new(backend)
             }
         };
 
         // Warn early when the model server isn't there —
         // otherwise the agent simply never answers and it
         // looks like a hang.
-        let backend_up = match backend.probe().await {
+        let _backend_up = match backend.probe().await {
             Ok(()) => true,
             Err(e) => {
                 self.notice(
@@ -241,44 +232,36 @@ impl ClientCore {
             }
         };
 
-        // History compression: on the local llamacpp
-        // backend SmolVLM does it (same llama-server,
-        // router mode); on Anthropic the cheap model;
-        // elsewhere the agent's own model.
-        // The profile sizes the history view: a frontier
-        // model sees ~400 KB verbatim before any compression.
+        // History compression: rules-only by default (no implicit model).
+        // `/compact backend=… model=…` sets a model-backed compressor,
+        // persisted per agent; a durable memo (dedicated DB handle) makes
+        // restarts re-pay only the new right spine of the summary tree.
         let profile = agent::config::ModelProfile::for_backend(agent_config.backend);
-        // LLUNG_COMPRESSOR=rules: plain truncation, never a
-        // model call (explicit; not upgraded to the agent's model).
-        let rules_only = std::env::var("LLUNG_COMPRESSOR")
-            .is_ok_and(|v| v.eq_ignore_ascii_case("rules"));
-        let compressor = if rules_only {
-            HistoryCompressor::rules_only(profile.context_budget)
-        } else if let Some((model, label)) = cheap_compressor {
-            HistoryCompressor::with_model(model).with_label(label)
-        } else if agent::history::uses_smolvlm(&agent_config) {
-            let mut smol = OpenAiCompatible::smolvlm(9931);
-            if !smol.discover_smolvlm().await && backend_up {
-                self.notice(
-                "Warning: llama-server lists no SmolVLM model (router mode, \
-                     see scripts/serve-sensenova.sh). History compression falls \
-                     back to truncation."
-            );
-            }
-            HistoryCompressor::with_model(Box::new(smol)).with_label("SmolVLM")
-        } else {
-            HistoryCompressor::with_model(
-                backend.try_duplicate().ok_or("model backend cannot be duplicated")?,
-            )
+        let memo_store = {
+            let mdb = Database::open(self.config.db_path.to_str().ok_or("non-UTF8 db path")?)?;
+            std::sync::Arc::new(std::sync::Mutex::new(mdb))
+        };
+        let mut comp_cfg = agent::history::CompressorConfig::from_db(
+            db.compressor_config_load(&agent_id.being.being_id)?,
+        );
+        // LLUNG_COMPRESSOR=rules forces truncation regardless of the
+        // persisted choice (an explicit escape hatch).
+        if std::env::var("LLUNG_COMPRESSOR").is_ok_and(|v| v.eq_ignore_ascii_case("rules")) {
+            comp_cfg = agent::history::CompressorConfig::default();
         }
-        .with_budget(profile.context_budget);
+        let compressor = agent::history::build_compressor(
+            &comp_cfg,
+            profile.context_budget,
+            Some(memo_store.clone()),
+        )
+        .await?;
         let stream_tx = self.stream_tx
             .clone()
             .ok_or("streaming channel not initialized")?;
         let perm_tx = self.perm_tx
             .clone()
             .ok_or("permission channel not initialized")?;
-        let ctx = AgentLoopContext::new(
+        let mut ctx = AgentLoopContext::new(
             agent_config.clone(),
             backend,
             compressor,
@@ -292,6 +275,9 @@ impl ClientCore {
             stream_tx,
             perm_tx,
         );
+        // Share the durable memo handle so `/compact` can rebuild the
+        // compressor with the same store.
+        ctx.memo_store = Some(memo_store);
         // Readable while the loop is busy in a turn: /status, the
         // status row.
         self.agent_status.insert(name.clone(), ctx.status_handle());
@@ -601,6 +587,10 @@ impl ClientCore {
             tracing::warn!("{e}; writing a fresh file");
             Default::default()
         });
+        let (compressor_backend, compressor_model) = being_id
+            .as_deref()
+            .and_then(|b| db.compressor_config_load(b).ok().flatten())
+            .unwrap_or((None, None));
         cfg.upsert(crate::host::AgentEntry {
             name: name.to_string(),
             backend,
@@ -610,6 +600,8 @@ impl ClientCore {
             authorized,
             grants,
             wake_on_run_end,
+            compressor_backend,
+            compressor_model,
         });
         match cfg.save(&path) {
             Ok(()) => self.notice(format!("saved to {}", path.display())),
@@ -683,6 +675,108 @@ impl ClientCore {
                         effect: effect.clone(),
                     })
                     .await;
+            }
+            // Declared history compressor (None backend = rules default,
+            // which spawn already applied — only send when configured).
+            if entry.compressor_backend.is_some() {
+                let _ = tx
+                    .send(agent::AgentCommand::SetCompressor {
+                        config: agent::history::CompressorConfig {
+                            backend: entry.compressor_backend.clone(),
+                            model: entry.compressor_model.clone(),
+                        },
+                    })
+                    .await;
+            }
+        }
+    }
+
+    /// `/compact [agent] [backend=… model=… | rules]` — configure the
+    /// history compressor. No args: list each local agent's choice.
+    /// `rules` (or no backend) = truncation only. With no agent named,
+    /// applies to every local agent (like `/grant`).
+    pub async fn compact_command(&mut self, args: &str) {
+        let tokens: Vec<&str> = args.split_whitespace().collect();
+        if tokens.is_empty() {
+            // List each local agent's persisted compressor choice.
+            let names: Vec<String> = {
+                let mut n: Vec<String> = self.agent_grant_txs.keys().cloned().collect();
+                n.sort();
+                n
+            };
+            if names.is_empty() {
+                self.notice("no local agents — spawn one with /agent spawn");
+                return;
+            }
+            for name in names {
+                let Some(tx) = self.agent_grant_txs.get(&name) else { continue };
+                let (respond, rx) = tokio::sync::oneshot::channel();
+                if tx.send(agent::AgentCommand::GetCompressor { respond }).await.is_err() {
+                    self.notice(format!("{name}: agent loop unreachable"));
+                    continue;
+                }
+                match tokio::time::timeout(std::time::Duration::from_secs(2), rx).await {
+                    Ok(Ok(cfg)) => self.notice(format!("{name}: compact {}", cfg.describe())),
+                    _ => self.notice(format!("{name}: compressor query timed out")),
+                }
+            }
+            return;
+        }
+
+        // Target: a leading bare word (not rules / not key=value) names one
+        // agent; otherwise the change applies to all local agents.
+        let first = tokens[0];
+        let (target, rest): (Option<String>, Vec<&str>) =
+            if first == "rules" || first.contains('=') {
+                (None, tokens.clone())
+            } else {
+                (Some(first.trim_start_matches('@').to_string()), tokens[1..].to_vec())
+            };
+
+        // Parse the config from the remaining tokens.
+        let cfg = if rest.contains(&"rules") {
+            agent::history::CompressorConfig::default()
+        } else {
+            let mut backend = None;
+            let mut model = None;
+            for t in &rest {
+                if let Some(v) = t.strip_prefix("backend=") {
+                    backend = Some(v.to_string());
+                } else if let Some(v) = t.strip_prefix("model=") {
+                    model = Some(v.to_string());
+                } else {
+                    self.notice(format!("unknown /compact term '{t}'. Usage: /compact [agent] [backend=… model=… | rules]"));
+                    return;
+                }
+            }
+            if backend.is_none() {
+                self.notice("usage: /compact [agent] backend=<name> [model=<id>] — or /compact [agent] rules");
+                return;
+            }
+            agent::history::CompressorConfig { backend, model }
+        };
+
+        let targets: Vec<String> = match target {
+            Some(a) => vec![a],
+            None => {
+                let mut n: Vec<String> = self.agent_grant_txs.keys().cloned().collect();
+                n.sort();
+                n
+            }
+        };
+        if targets.is_empty() {
+            self.notice("no local agents — spawn one with /agent spawn");
+            return;
+        }
+        for name in targets {
+            let Some(tx) = self.agent_grant_txs.get(&name) else {
+                self.notice(format!("no local agent named '{name}'"));
+                continue;
+            };
+            if tx.send(agent::AgentCommand::SetCompressor { config: cfg.clone() }).await.is_err() {
+                self.notice(format!("{name}: agent loop unreachable"));
+            } else {
+                self.notice(format!("{name}: compact {}", cfg.describe()));
             }
         }
     }

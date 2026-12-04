@@ -204,6 +204,7 @@ impl ClientCore {
                 }
                 Ok(KeyCommand::Delete { provider }) => self.delete_key(provider).await,
             },
+            "/compact" => self.compact_command(args).await,
             // Plan C6 (device side): answer a forwarded prompt, or send a
             // signed kill-switch command to a host machine.
             "/remote" => {

@@ -32,6 +32,11 @@ grants = ["gpu:torch", "proc:bash"]
 # (no tokens). With wake_on_run_end the agent ALSO takes a model turn
 # ("summarize metrics.csv, publish the loss plot") — costs tokens.
 wake_on_run_end = false
+# History compressor (`/compact`). Omitted / no backend = rules-only
+# truncation (the default, no model). Set a backend to summarize with a
+# model; its successful summaries are cached durably across restarts.
+# compressor_backend = "llamacpp"
+# compressor_model = "inkling-small"
 
 # ── Example: cloud backend (needs `llung-cli key set anthropic`) ────
 # [[agents]]

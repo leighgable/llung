@@ -246,6 +246,7 @@ pub fn help_text() -> Vec<String> {
         "  /tools [name] — list tools, or show one tool's description and arguments".into(),
         "  /agent spawn <name> again (no options) — resume an earlier agent: same identity, backend, topics, watches and unanswered messages".into(),
         "  /agent allow <agent> [<being-id>|me] — who may drive an agent (no being: list them); /agent deny <agent> <being-id>|me".into(),
+        "  /compact [agent] [backend=… model=… | rules] — history compressor (default: rules-only truncation; no args lists each agent's choice)".into(),
         "  /remote <request-id> <y|n|always> — answer a permission prompt forwarded from your host (plan C6)".into(),
         "  /remote-stop <host-machine-id> [agent] · /remote-revoke <host-machine-id> <effect> [agent] — signed remote kill switch".into(),
         "  /status — what each local agent is doing (phase, turn time, queue, watches)".into(),

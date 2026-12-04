@@ -27,6 +27,9 @@ use std::future::Future;
 use std::pin::Pin;
 
 use llung_core::network::message::{ChatMessage, MessageKind};
+use llung_core::storage::db::Database;
+use std::sync::{Arc, Mutex};
+use serde::{Deserialize, Serialize};
 
 use crate::config::{AgentConfig, BackendKind};
 use crate::interface::Backend;
@@ -166,11 +169,10 @@ impl HistoryCompressor {
     }
 
     /// Model-backed compressor with the [`DEFAULT_CONTEXT_BUDGET`]
-    /// ceiling. Pick the model with [`uses_smolvlm`]: SmolVLM
-    /// (`OpenAiCompatible::smolvlm`) on the local llamacpp backend, the
-    /// agent's own backend otherwise. If the model is unreachable,
-    /// `ModelSummarizer` falls back to rule-based truncation —
-    /// compression never breaks a turn.
+    /// ceiling. The embedder picks the model (see [`build_compressor`]
+    /// and `/compact`); there is no implicit default. If the model is
+    /// unreachable, `ModelSummarizer` falls back to rule-based truncation
+    /// — compression never breaks a turn.
     pub fn with_model(model: Box<dyn Backend>) -> Self {
         Self::new(
             Box::new(ModelSummarizer::new(model)),
@@ -480,6 +482,96 @@ impl HistoryCompressor {
     }
 }
 
+/// An agent's history-compressor choice (plan: `/compact`). `backend`
+/// `None` = rules-only truncation (the default — no implicit model).
+/// Persisted per agent; `model` `None` = the backend's default model.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompressorConfig {
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+impl CompressorConfig {
+    /// Rules-only (no model): the default and `/compact rules`.
+    pub fn is_rules(&self) -> bool {
+        self.backend.is_none()
+    }
+
+    /// One line for `/compact` display.
+    pub fn describe(&self) -> String {
+        match &self.backend {
+            None => "rules (truncation, no model)".to_string(),
+            Some(b) => format!("{b}/{}", self.model.as_deref().unwrap_or("default")),
+        }
+    }
+
+    /// From the persisted `(backend, model)` row (None row = default).
+    pub fn from_db(row: Option<(Option<String>, Option<String>)>) -> Self {
+        match row {
+            None => Self::default(),
+            Some((backend, model)) => Self { backend, model },
+        }
+    }
+}
+
+/// Build a compressor from a [`CompressorConfig`]. Rules-only by default;
+/// a configured backend/model is constructed exactly like an agent
+/// backend (API key loaded for cloud backends). `store` attaches the
+/// durable memo keyed by model identity. No implicit SmolVLM / cheap
+/// model: the choice is entirely the config's.
+pub async fn build_compressor(
+    cfg: &CompressorConfig,
+    budget: usize,
+    store: Option<Arc<Mutex<Database>>>,
+) -> Result<HistoryCompressor, String> {
+    let Some(backend_name) = &cfg.backend else {
+        return Ok(HistoryCompressor::rules_only(budget));
+    };
+    let kind = BackendKind::parse(backend_name)
+        .ok_or_else(|| format!("unknown compressor backend '{backend_name}'"))?;
+    let model = cfg.model.clone().unwrap_or_else(|| kind.default_model());
+    let acfg = AgentConfig {
+        model: model.clone(),
+        backend: kind,
+        ..Default::default()
+    };
+    let api_key = match kind.key_provider() {
+        Some(provider) => Some(
+            llung_core::secrets::load_api_key(provider)
+                .await
+                .map_err(|e| format!("compressor backend needs an API key: {e}"))?,
+        ),
+        None => None,
+    };
+    let backend: Box<dyn Backend> = match kind {
+        BackendKind::Anthropic => {
+            let mut b = crate::interface::Anthropic::from_config(&acfg);
+            if let Some(k) = api_key {
+                b = b.with_api_key(k);
+            }
+            Box::new(b)
+        }
+        _ => {
+            let mut b = crate::interface::OpenAiCompatible::from_config(&acfg);
+            if let Some(k) = api_key {
+                b = b.with_api_key(k);
+            }
+            if kind == BackendKind::LlamaCpp {
+                b.discover_model().await;
+            }
+            Box::new(b)
+        }
+    };
+    let model_key = format!("{kind:?}/{model}");
+    let mut summarizer = ModelSummarizer::new(backend);
+    if let Some(store) = store {
+        summarizer = summarizer.with_store(store, model_key.clone());
+    }
+    Ok(HistoryCompressor::new(Box::new(summarizer), budget).with_label(model_key))
+}
+
 /// Size of the left half when splitting `len` (>= 2) messages: the
 /// largest power of two strictly below `len`. Complete subtrees stay
 /// complete as the history grows (see `compress_range`).
@@ -487,13 +579,6 @@ pub(crate) fn aligned_split(len: usize) -> usize {
     debug_assert!(len >= 2);
     let p = len.next_power_of_two();
     if p == len { len / 2 } else { p / 2 }
-}
-
-/// True when an agent's history compression should run on SmolVLM
-/// (llama-server router mode) instead of its own model: the local
-/// llamacpp backend without a `model_url` override.
-pub fn uses_smolvlm(config: &AgentConfig) -> bool {
-    config.backend == BackendKind::LlamaCpp && config.model_url.is_none()
 }
 
 /// Zoom every node fully inside `[start, end)` — the agent-side of
@@ -617,6 +702,12 @@ pub struct ModelSummarizer {
     /// Concurrent requests in flight (the tree compresses both halves
     /// at once; this keeps a paid endpoint below its rate limits).
     jobs: tokio::sync::Semaphore,
+    /// Durable memo (a dedicated DB connection), so successful
+    /// compressions survive restarts. `None` = in-process only.
+    store: Option<Arc<Mutex<Database>>>,
+    /// Model identity for the durable memo key — two compressors must
+    /// never read each other's summaries. Empty when there is no store.
+    model_key: String,
 }
 
 /// Memo entries kept before the memo is cleared (bounded memory).
@@ -638,7 +729,19 @@ impl ModelSummarizer {
             budget: NODE_BYTES,
             memo: std::sync::Mutex::new(std::collections::HashMap::new()),
             jobs: tokio::sync::Semaphore::new(compressor_jobs()),
+            store: None,
+            model_key: String::new(),
         }
+    }
+
+    /// Attach a durable memo (a dedicated DB connection) keyed by model
+    /// identity. Successful compressions are then read/written there as
+    /// well as in the in-process memo, so a restart re-pays only the new
+    /// right spine of the summary tree, not the whole history.
+    pub fn with_store(mut self, store: Arc<Mutex<Database>>, model_key: impl Into<String>) -> Self {
+        self.store = Some(store);
+        self.model_key = model_key.into();
+        self
     }
 
     /// One compression request; None means "fall back to rules".
@@ -651,6 +754,14 @@ impl ModelSummarizer {
             h.finish()
         };
         if let Some(hit) = self.memo.lock().ok().and_then(|m| m.get(&key).cloned()) {
+            return Some(hit);
+        }
+        // Durable memo: a restart (or a second agent on the same model)
+        // hits here instead of re-calling the model.
+        if let Some(hit) = self.store_get(key) {
+            if let Ok(mut memo) = self.memo.lock() {
+                memo.insert(key, hit.clone());
+            }
             return Some(hit);
         }
         let prompt = vec![ChatMessage::system(system), ChatMessage::user(user)];
@@ -673,7 +784,24 @@ impl ModelSummarizer {
             }
             memo.insert(key, out.clone());
         }
+        self.store_put(key, &out);
         Some(out)
+    }
+
+    /// Quick synchronous durable-memo read (never held across an await).
+    fn store_get(&self, key: u64) -> Option<String> {
+        let store = self.store.as_ref()?;
+        let db = store.lock().ok()?;
+        db.compressor_memo_get(&self.model_key, key).ok().flatten()
+    }
+
+    /// Quick synchronous durable-memo write (successes only).
+    fn store_put(&self, key: u64, summary: &str) {
+        if let Some(store) = &self.store {
+            if let Ok(db) = store.lock() {
+                let _ = db.compressor_memo_put(&self.model_key, key, summary);
+            }
+        }
     }
 }
 
@@ -1146,5 +1274,63 @@ mod tests {
         assert!(cut.len() <= 101 + 4, "{}", cut.len());
         assert!(cut.contains(" … "));
     }
-}
+    fn temp_db(tag: &str) -> Database {
+        let path = std::env::temp_dir().join(format!(
+            "llung-hist-{tag}-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        Database::open(path.to_str().unwrap()).unwrap()
+    }
 
+    #[test]
+    fn compressor_config_defaults_to_rules_and_describes() {
+        let c = CompressorConfig::default();
+        assert!(c.is_rules());
+        assert!(c.describe().contains("rules"));
+        assert_eq!(CompressorConfig::from_db(None), c);
+        let m = CompressorConfig { backend: Some("llamacpp".into()), model: Some("inkling-small".into()) };
+        assert!(!m.is_rules());
+        assert_eq!(m.describe(), "llamacpp/inkling-small");
+        // Serde round trip (agents.toml / DB).
+        let back: CompressorConfig = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back, m);
+        // A rules row (NULL backend) deserializes to rules.
+        assert_eq!(CompressorConfig::from_db(Some((None, None))), c);
+    }
+
+    #[tokio::test]
+    async fn build_compressor_rules_is_not_model_backed() {
+        let c = build_compressor(&CompressorConfig::default(), 1_000, None).await.unwrap();
+        assert!(!c.is_model_backed(), "default must be rules-only, no model");
+    }
+
+    #[tokio::test]
+    async fn durable_memo_survives_a_new_summarizer() {
+        let store = Arc::new(Mutex::new(temp_db("memo")));
+        let long = "x".repeat(NODE_BYTES * 2);
+
+        // First summarizer: a model call, stored durably.
+        let calls1 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s1 = ModelSummarizer::new(Box::new(CountingChat { calls: calls1.clone() }))
+            .with_store(store.clone(), "llamacpp/inkling-small");
+        let out1 = s1.summarize(&long).await;
+        assert_eq!(calls1.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A brand-new summarizer (fresh process / restart) on the SAME
+        // model + store: the durable memo answers, no model call.
+        let calls2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s2 = ModelSummarizer::new(Box::new(CountingChat { calls: calls2.clone() }))
+            .with_store(store.clone(), "llamacpp/inkling-small");
+        let out2 = s2.summarize(&long).await;
+        assert_eq!(out1, out2);
+        assert_eq!(calls2.load(std::sync::atomic::Ordering::SeqCst), 0, "durable memo hit");
+
+        // A DIFFERENT model key must NOT read the first model's summary.
+        let calls3 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s3 = ModelSummarizer::new(Box::new(CountingChat { calls: calls3.clone() }))
+            .with_store(store.clone(), "anthropic/other");
+        let _ = s3.summarize(&long).await;
+        assert_eq!(calls3.load(std::sync::atomic::Ordering::SeqCst), 1, "model-keyed isolation");
+    }
+}

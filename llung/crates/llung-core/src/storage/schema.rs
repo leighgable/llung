@@ -204,6 +204,32 @@ pub const CREATE_TOPIC_KEYS_TABLE: &str = "
     );
 ";
 
+// Per-agent history-compressor choice (backend/model). A row with a
+// NULL backend means rules-only truncation. Absent row = the default
+// (rules-only). Set by `/compact`, read at spawn.
+pub const CREATE_AGENT_COMPRESSOR_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS agent_compressor (
+        agent_id TEXT PRIMARY KEY,
+        backend TEXT,
+        model TEXT,
+        updated_at INTEGER NOT NULL
+    );
+";
+
+// Durable summarizer memo: successful compression requests keyed by
+// (model identity, request hash). Survives restarts so the aligned left
+// spine of the summary tree is never re-summarized. Model identity is
+// part of the key so two compressors never read each other's summaries.
+pub const CREATE_COMPRESSOR_MEMO_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS compressor_memo (
+        model_key TEXT NOT NULL,
+        req_hash INTEGER NOT NULL,
+        summary TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (model_key, req_hash)
+    );
+";
+
 pub const CREATE_MESSAGE_ATTACHMENTS_TABLE: &str = "
     CREATE TABLE IF NOT EXISTS message_attachments (
         message_id TEXT NOT NULL,
@@ -252,6 +278,8 @@ pub fn run_migrations(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch(CREATE_DEVICE_CERTS_TABLE)?;
     conn.execute_batch(CREATE_DEVICE_REVOCATIONS_TABLE)?;
     conn.execute_batch(CREATE_TOPIC_KEYS_TABLE)?;
+    conn.execute_batch(CREATE_AGENT_COMPRESSOR_TABLE)?;
+    conn.execute_batch(CREATE_COMPRESSOR_MEMO_TABLE)?;
 
     // Older databases have a `beings` table without the `kind` column.
     let mut stmt = conn.prepare("PRAGMA table_info(beings)")?;

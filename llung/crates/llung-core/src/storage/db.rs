@@ -1007,6 +1007,76 @@ impl Database {
         Ok(out)
     }
 
+    // ── history compressor (per-agent choice + durable memo) ──
+
+    /// The persisted compressor choice for an agent: `(backend, model)`,
+    /// each nullable. `None` (no row) = the default (rules-only). A row
+    /// with a NULL backend = explicitly rules-only.
+    pub fn compressor_config_load(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<(Option<String>, Option<String>)>> {
+        self.conn
+            .query_row(
+                "SELECT backend, model FROM agent_compressor WHERE agent_id = ?1",
+                params![agent_id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+    }
+
+    /// Persist an agent's compressor choice (NULL backend = rules-only).
+    pub fn compressor_config_save(
+        &self,
+        agent_id: &str,
+        backend: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<()> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        self.conn.execute(
+            "INSERT INTO agent_compressor (agent_id, backend, model, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(agent_id) DO UPDATE SET backend = excluded.backend,
+               model = excluded.model, updated_at = excluded.updated_at",
+            params![agent_id, backend, model, now],
+        )?;
+        Ok(())
+    }
+
+    /// A durable summarizer memo hit (successful compressions only).
+    pub fn compressor_memo_get(&self, model_key: &str, req_hash: u64) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT summary FROM compressor_memo WHERE model_key = ?1 AND req_hash = ?2",
+                params![model_key, req_hash as i64],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+    }
+
+    /// Record a successful compression. Trims the oldest rows past a cap
+    /// so the table cannot grow without bound on a long-lived host.
+    pub fn compressor_memo_put(&self, model_key: &str, req_hash: u64, summary: &str) -> Result<()> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        self.conn.execute(
+            "INSERT INTO compressor_memo (model_key, req_hash, summary, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(model_key, req_hash) DO UPDATE SET summary = excluded.summary, created_at = excluded.created_at",
+            params![model_key, req_hash as i64, summary, now],
+        )?;
+        const CAP: i64 = 100_000;
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM compressor_memo", [], |r| r.get(0),
+        )?;
+        if count > CAP {
+            self.conn.execute(
+                "DELETE FROM compressor_memo WHERE rowid IN (
+                   SELECT rowid FROM compressor_memo ORDER BY created_at ASC LIMIT ?1
+                 )",
+                params![count - CAP],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn agent_spawn_delete(&self, name: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM agent_spawns WHERE name = ?1", [name])?;
@@ -1233,6 +1303,31 @@ mod tests {
         db.topic_key_save("other", &k).unwrap();
         let all = db.topic_keys_all().unwrap();
         assert_eq!(all.len(), 2);
+        std::fs::remove_file(&path).ok();
+    }
+    #[test]
+    fn compressor_config_and_memo_round_trip() {
+        let path = temp_db_path("compressor");
+        let (db, _m) = Database::new(&path).unwrap();
+        // No row = default.
+        assert_eq!(db.compressor_config_load("a").unwrap(), None);
+        // Rules row (NULL backend).
+        db.compressor_config_save("a", None, None).unwrap();
+        assert_eq!(db.compressor_config_load("a").unwrap(), Some((None, None)));
+        // Model choice, then replace.
+        db.compressor_config_save("a", Some("llamacpp"), Some("inkling-small")).unwrap();
+        assert_eq!(
+            db.compressor_config_load("a").unwrap(),
+            Some((Some("llamacpp".into()), Some("inkling-small".into())))
+        );
+        // Durable memo: put/get, model-keyed isolation.
+        assert_eq!(db.compressor_memo_get("m1", 42).unwrap(), None);
+        db.compressor_memo_put("m1", 42, "summary").unwrap();
+        assert_eq!(db.compressor_memo_get("m1", 42).unwrap().as_deref(), Some("summary"));
+        assert_eq!(db.compressor_memo_get("m2", 42).unwrap(), None);
+        // Overwrite.
+        db.compressor_memo_put("m1", 42, "new").unwrap();
+        assert_eq!(db.compressor_memo_get("m1", 42).unwrap().as_deref(), Some("new"));
         std::fs::remove_file(&path).ok();
     }
 }

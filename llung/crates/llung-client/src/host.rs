@@ -52,6 +52,12 @@ pub struct AgentEntry {
     /// the no-token "run finished" post happens regardless.
     #[serde(default)]
     pub wake_on_run_end: bool,
+    /// History compressor backend (`/compact`). None = rules-only
+    /// truncation (the default). `compressor_model` None = backend default.
+    #[serde(default)]
+    pub compressor_backend: Option<String>,
+    #[serde(default)]
+    pub compressor_model: Option<String>,
 }
 
 impl AgentEntry {
@@ -160,6 +166,8 @@ mod tests {
             authorized: vec!["12D3KooWOwner".into()],
             grants: vec!["gpu:torch".into(), "proc:bash".into()],
             wake_on_run_end: true,
+            compressor_backend: Some("llamacpp".into()),
+            compressor_model: Some("inkling-small".into()),
         });
         cfg.save(&path).unwrap();
         let back = HostConfig::load(&path).unwrap();
