@@ -11,6 +11,8 @@ impl ClientCore {
     /// Queue a permission request: shown one at a time; concurrent
     /// asks from other agents wait their turn.
     pub fn queue_permission(&mut self, req: PermissionRequest) {
+        // Plan C6: make the prompt remotely answerable until it expires.
+        self.register_remote_prompt(&req);
         self.perm_queue.push_back(req);
         self.promote_permission();
     }
@@ -57,10 +59,21 @@ impl ClientCore {
                     "🔐 `{}` for {} expired unanswered (treated as denied)",
                     req.effect, req.agent_name
                 ));
+                // Plan C6: a late remote reply must now be refused.
+                self.remote.settle(&req.request_id);
+                self.remote_timing.remove(&req.request_id);
             }
             self.status_line.clear();
         }
-        self.perm_queue.retain(|r| !r.respond.is_closed());
+        self.perm_queue.retain(|r| {
+            if r.respond.is_closed() {
+                self.remote.settle(&r.request_id);
+                self.remote_timing.remove(&r.request_id);
+                false
+            } else {
+                true
+            }
+        });
         self.promote_permission();
     }
 
@@ -75,27 +88,12 @@ impl ClientCore {
     }
 
     /// Answer the on-screen permission prompt (y/Y/n).
-    pub fn answer_permission(&mut self, answer: PermissionAnswer) {
-        // Anything an approved launch writes straight to the TTY lands
-        // outside ratatui's knowledge. Sandboxes use a user systemd
-        // scope with --no-ask-password, so the old polkit TTY prompt is
-        // gone; this repaint (and the one when the tool result arrives,
-        // and Ctrl+L) is cheap insurance against other residue.
-        self.emit(ClientEvent::Repaint);
-        if let Some(req) = self.pending_perm.take() {
-            let verb = match answer {
-                PermissionAnswer::Once => "allowed (once)",
-                PermissionAnswer::Standing => "allowed (always)",
-                PermissionAnswer::Deny => "denied",
-            };
-            self.notice(format!("🔐 `{}` for {} {}", req.effect, req.agent_name, verb));
-            let _ = req.respond.send(answer);
-        }
-        self.promote_permission();
-        // Restore the normal status row on the next relevant update;
-        // cheap to redo now only when idle.
-        if self.pending_perm.is_none() {
-            self.status_line.clear();
+    pub fn answer_permission(&mut self, db: &llung_core::storage::db::Database, answer: PermissionAnswer) {
+        // Answer the on-screen prompt by its request id (plan C6: this
+        // also settles the remote tracker and tells the owner's devices).
+        if let Some(req) = &self.pending_perm {
+            let id = req.request_id.clone();
+            self.answer_permission_by_id(db, &id, answer);
         }
     }
 }

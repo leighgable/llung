@@ -197,6 +197,26 @@ fn prompt_dto(req: &agent::permissions::PermissionRequest) -> PermissionPromptDt
     }
 }
 
+/// Plan C6: a remote kill-switch action (mirrors
+/// `llung_core::identity::remote::CommandAction`).
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum RemoteActionDto {
+    Revoke { agent: Option<String>, effect: String },
+    StopAgent { agent: Option<String> },
+    StopRun { agent: String, run: String },
+}
+
+impl From<RemoteActionDto> for llung_core::identity::remote::CommandAction {
+    fn from(a: RemoteActionDto) -> Self {
+        use llung_core::identity::remote::CommandAction as C;
+        match a {
+            RemoteActionDto::Revoke { agent, effect } => C::Revoke { agent, effect },
+            RemoteActionDto::StopAgent { agent } => C::StopAgent { agent },
+            RemoteActionDto::StopRun { agent, run } => C::StopRun { agent, run },
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum PermissionAnswerDto {
     Once,
@@ -293,6 +313,21 @@ pub enum FfiEvent {
     QuitRequested,
     /// Unrecoverable: the actor stopped. Create a new client.
     Fatal { message: String },
+    /// Plan C6: a remote permission prompt forwarded from a host this
+    /// device owns. Show the same sheet as a local prompt; answer with
+    /// `answer_remote`.
+    RemotePermissionAsk {
+        request_id: String,
+        agent: String,
+        effect: String,
+        tier: String,
+        summary: String,
+        allow_standing: bool,
+        expires_at: i64,
+        host_machine: String,
+    },
+    /// Plan C6: a remote prompt was settled elsewhere — dismiss the sheet.
+    RemotePermissionSettled { request_id: String },
 }
 
 /// Map one core event to zero or more FFI events (pure function; the
@@ -319,6 +354,14 @@ fn ffi_events(ev: ClientEvent) -> Vec<FfiEvent> {
             name,
             text,
         }],
+        ClientEvent::RemotePermissionAsk {
+            request_id, agent, effect, tier, summary, allow_standing, expires_at, host_machine,
+        } => vec![FfiEvent::RemotePermissionAsk {
+            request_id, agent, effect, tier, summary, allow_standing, expires_at, host_machine,
+        }],
+        ClientEvent::RemotePermissionSettled { request_id } => {
+            vec![FfiEvent::RemotePermissionSettled { request_id }]
+        }
         // Terminal-only.
         ClientEvent::Repaint | ClientEvent::StatusDirty => vec![],
     }
@@ -347,6 +390,8 @@ enum Command {
     Input { line: String },
     Register { name: String, avatar_path: Option<String>, reply: Reply<()> },
     Answer { answer: PermissionAnswerDto },
+    AnswerRemote { request_id: String, answer: PermissionAnswerDto },
+    RemoteCommand { host_machine: String, action: RemoteActionDto },
     Grant { effect: String, agent: Option<String>, allow: bool },
     Spawn { name: String, terms: Vec<String> },
     Stop { agent: Option<String> },
@@ -600,7 +645,19 @@ impl Actor {
                                     text: "no pending permission request".into(),
                                 });
                             } else {
-                                self.core.answer_permission(answer.into());
+                                self.core.answer_permission(&self.db, answer.into());
+                            }
+                            self.drain();
+                        }
+                        Command::AnswerRemote { request_id, answer } => {
+                            if let Err(e) = self.core.answer_remote(&request_id, answer.into()) {
+                                self.emit(FfiEvent::Notice { text: format!("✗ {e}") });
+                            }
+                            self.drain();
+                        }
+                        Command::RemoteCommand { host_machine, action } => {
+                            if let Err(e) = self.core.send_remote_command(&host_machine, action.into()) {
+                                self.emit(FfiEvent::Notice { text: format!("✗ {e}") });
                             }
                             self.drain();
                         }
@@ -681,6 +738,7 @@ impl Actor {
                     // Expired prompts drop out of the core; sync_prompt
                     // turns that into PermissionSettled.
                     self.core.expire_permission();
+                    self.core.tick_remote(&self.db);
                     self.drain();
                 }
             }
@@ -866,6 +924,17 @@ impl Client {
         self.send(Command::Answer { answer })
     }
 
+    /// Plan C6 (device side): answer a forwarded remote prompt. Signs
+    /// with this device's machine key and replies to the host.
+    pub fn answer_remote(&self, request_id: String, answer: PermissionAnswerDto) -> Result<(), FfiError> {
+        self.send(Command::AnswerRemote { request_id, answer })
+    }
+
+    /// Plan C6 (device side): send a signed kill-switch command to a host.
+    pub fn send_remote_command(&self, host_machine: String, action: RemoteActionDto) -> Result<(), FfiError> {
+        self.send(Command::RemoteCommand { host_machine, action })
+    }
+
     /// Standing grant (`/grant <effect> perpetual [agent]` when `allow`,
     /// `/grant revoke …` otherwise).
     pub fn set_grant(
@@ -1046,6 +1115,8 @@ mod tests {
     fn prompts_carry_the_tier_and_standing_flag() {
         let (respond, _rx) = tokio::sync::oneshot::channel();
         let req = agent::permissions::PermissionRequest {
+            request_id: "req-test".into(),
+            expires_at: 1_000_000,
             agent_name: "scout".into(),
             agent_id: "being1".into(),
             effect: "gpu:torch".into(),
@@ -1092,6 +1163,8 @@ mod tests {
             FfiEvent::KeyEntryRequested { .. } => "key_entry_requested",
             FfiEvent::QuitRequested => "quit_requested",
             FfiEvent::Fatal { .. } => "fatal",
+            FfiEvent::RemotePermissionAsk { .. } => "remote_permission_ask",
+            FfiEvent::RemotePermissionSettled { .. } => "remote_permission_settled",
         }
         .to_string()
     }

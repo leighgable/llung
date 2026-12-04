@@ -328,6 +328,7 @@ impl App {
                     // actually spinning, so idle ticks cost nothing.
                     crate::spinner::tick();
                     self.core.expire_permission();
+                    self.core.tick_remote(db);
                     if self.chat_panel.has_running_tools() || self.chat_panel.has_spinning_streams()
                     {
                         self.chat_panel.invalidate();
@@ -401,6 +402,12 @@ impl App {
                 ClientEvent::TopicJoined { .. } => self.render_topic_view(db),
                 ClientEvent::DirectMessage { sender_id, name, text } => {
                     self.chat_panel.push(sender_id, name, text, None, None);
+                }
+                ClientEvent::RemotePermissionAsk { agent, effect, summary, .. } => {
+                    self.system(format!("🔐 remote: {agent} asks `{effect}` ({summary}) — approve from your device"));
+                }
+                ClientEvent::RemotePermissionSettled { request_id } => {
+                    self.system(format!("🔐 remote prompt {request_id} settled"));
                 }
             }
         }
@@ -793,14 +800,14 @@ impl App {
         if self.core.pending_perm.is_some() {
             use agent::permissions::PermissionAnswer;
             match key.code {
-                KeyCode::Char('y') => self.core.answer_permission(PermissionAnswer::Once),
+                KeyCode::Char('y') => self.core.answer_permission(db, PermissionAnswer::Once),
                 KeyCode::Char('Y') => {
                     let allow = self.core.pending_perm
                         .as_ref()
                         .map(|r| r.allow_standing)
                         .unwrap_or(false);
                     if allow {
-                        self.core.answer_permission(PermissionAnswer::Standing);
+                        self.core.answer_permission(db, PermissionAnswer::Standing);
                     } else {
                         self.system(
                             "this tier has no 'always' — use `/grant <effect> perpetual`",
@@ -808,7 +815,7 @@ impl App {
                     }
                 }
                 KeyCode::Char('n') | KeyCode::Esc => {
-                    self.core.answer_permission(PermissionAnswer::Deny)
+                    self.core.answer_permission(db, PermissionAnswer::Deny)
                 }
                 _ => {}
             }

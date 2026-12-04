@@ -170,6 +170,15 @@ fn render_event(out: Output, ev: &ClientEvent) {
         ClientEvent::TopicJoined { topic } => out.json(serde_json::json!({
             "type": "topic", "topic": topic,
         })),
+        ClientEvent::RemotePermissionAsk { request_id, agent, effect, summary, allow_standing, .. } => {
+            let standing = if *allow_standing { " · always" } else { "" };
+            out.line(format!(
+                "🔐 remote: {agent} asks `{effect}` ({summary}) — answer with /remote {request_id} y[once]{standing}|n"
+            ));
+        }
+        ClientEvent::RemotePermissionSettled { request_id } => {
+            out.line(format!("🔐 remote prompt {request_id} settled elsewhere"));
+        }
         // Presentation-only signals: nothing to print outside a terminal.
         ClientEvent::Repaint | ClientEvent::StatusDirty | ClientEvent::ImageCached { .. }
         | ClientEvent::PeerRenamed { .. } => {}
@@ -393,6 +402,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         machine,
     );
+    // Plan C6: a headless host has no local operator, so forward prompts
+    // to the owner's devices immediately (no local grace period).
+    core.remote_forward_immediate = opts.headless;
 
     // Agent streaming + permission prompts arrive on channels the
     // frontend owns (same wiring as the TUI's run loop).
@@ -475,7 +487,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let effect = req.effect.clone();
                             match parse_answer(&line, allow) {
                                 Some(answer) => {
-                                    core.answer_permission(answer);
+                                    core.answer_permission(&db, answer);
                                     out.json(serde_json::json!({
                                         "type": "permission_answered",
                                         "effect": effect,
@@ -560,7 +572,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let agent_name = req.agent_name.clone();
                     core.queue_permission(req);
                     drain(out, &mut core);
-                    core.answer_permission(PermissionAnswer::Deny);
+                    core.answer_permission(&db, PermissionAnswer::Deny);
                     out.line(format!(
                         "headless: `{effect}` for {agent_name} denied — no standing grant \
                          (restart with --grant {effect}, or grant it from a session)"
@@ -593,6 +605,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // ── housekeeping: expired prompts ──
             _ = tick.tick() => {
                 core.expire_permission();
+                core.tick_remote(&db);
                 drain(out, &mut core);
             }
             // ── Ctrl+C ──

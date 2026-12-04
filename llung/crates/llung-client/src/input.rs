@@ -204,6 +204,57 @@ impl ClientCore {
                 }
                 Ok(KeyCommand::Delete { provider }) => self.delete_key(provider).await,
             },
+            // Plan C6 (device side): answer a forwarded prompt, or send a
+            // signed kill-switch command to a host machine.
+            "/remote" => {
+                let mut parts = args.split_whitespace();
+                let (Some(id), Some(ans)) = (parts.next(), parts.next()) else {
+                    self.notice("usage: /remote <request-id> <y|n|always>");
+                    return Ok(None);
+                };
+                let answer = match ans {
+                    "y" | "yes" | "once" => agent::permissions::PermissionAnswer::Once,
+                    "always" | "standing" => agent::permissions::PermissionAnswer::Standing,
+                    "n" | "no" | "deny" => agent::permissions::PermissionAnswer::Deny,
+                    _ => {
+                        self.notice("usage: /remote <request-id> <y|n|always>");
+                        return Ok(None);
+                    }
+                };
+                match self.answer_remote(id, answer) {
+                    Ok(()) => self.notice(format!("🔐 remote answer sent for {id}")),
+                    Err(e) => self.notice(format!("✗ {e}")),
+                }
+            }
+            "/remote-stop" => {
+                let mut parts = args.split_whitespace();
+                let Some(host) = parts.next() else {
+                    self.notice("usage: /remote-stop <host-machine-id> [agent]");
+                    return Ok(None);
+                };
+                let action = llung_core::identity::remote::CommandAction::StopAgent {
+                    agent: parts.next().map(String::from),
+                };
+                match self.send_remote_command(host, action) {
+                    Ok(()) => self.notice("🔐 remote stop sent"),
+                    Err(e) => self.notice(format!("✗ {e}")),
+                }
+            }
+            "/remote-revoke" => {
+                let mut parts = args.split_whitespace();
+                let (Some(host), Some(effect)) = (parts.next(), parts.next()) else {
+                    self.notice("usage: /remote-revoke <host-machine-id> <effect> [agent]");
+                    return Ok(None);
+                };
+                let action = llung_core::identity::remote::CommandAction::Revoke {
+                    agent: parts.next().map(String::from),
+                    effect: effect.to_string(),
+                };
+                match self.send_remote_command(host, action) {
+                    Ok(()) => self.notice("🔐 remote revoke sent"),
+                    Err(e) => self.notice(format!("✗ {e}")),
+                }
+            }
             "/help" | "/h" | "/?" => {
                 for line in help_text() {
                     self.notice(line);

@@ -46,6 +46,11 @@ impl ClientCore {
         };
         let machine = presence.machine_id.to_base58();
         self.machine_beings.insert(machine.clone(), key.clone());
+        // Plan C6: remember this machine's DM key so we can seal
+        // forwarded permission prompts to it (the owner's other devices).
+        if let Some(enc) = presence.enc_public_key {
+            self.machine_enc_keys.insert(machine.clone(), enc);
+        }
         let relayed = self
             .last_transports
             .get(&machine)
@@ -364,6 +369,34 @@ impl ClientCore {
 
         if let Ok(invite) = serde_json::from_slice::<InvitePayload>(&plaintext) {
             self.handle_invite(sender, invite);
+            return;
+        }
+
+        // Plan C6: remote permission approval / kill-switch envelopes.
+        if let Ok(env) = serde_json::from_slice::<llung_core::identity::remote::RemoteEnvelope>(&plaintext) {
+            use llung_core::identity::remote::RemoteEnvelope;
+            match env {
+                RemoteEnvelope::Reply(reply) => self.handle_remote_reply(db, &reply),
+                RemoteEnvelope::Command(cmd) => self.handle_remote_command(db, &cmd),
+                RemoteEnvelope::Ask(ask) => {
+                    // Plan C6: only accept a forwarded prompt from a host
+                    // that is a certified device of OUR being — a stranger
+                    // must not be able to inject approval sheets. (The
+                    // reply is signed + sealed back to that host anyway,
+                    // but gate the UI surface too.)
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let host_being = db.verified_cert_being(&sender.to_base58(), now).unwrap_or(None);
+                    if !self.self_being_id.is_empty() && host_being.as_deref() == Some(self.self_being_id.as_str()) {
+                        self.handle_remote_ask(ask);
+                    } else {
+                        tracing::warn!(%sender, "ignored a remote permission ask from an unverified host");
+                    }
+                }
+                RemoteEnvelope::Settled(s) => self.handle_remote_settled(&s.request_id),
+            }
             return;
         }
 

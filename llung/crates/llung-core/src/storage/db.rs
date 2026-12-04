@@ -925,6 +925,31 @@ impl Database {
     /// non-revoked certificate — the C2 mapping for remote devices the
     /// local `machines` table does not know. `now` is unix seconds.
     /// Returns None when there is no cert, it is expired, or revoked.
+    /// Machine peer ids holding a valid, non-revoked cert for `being_id`
+    /// (plan C6: the owner's verified devices to forward prompts to).
+    /// `now` is unix seconds. Expired/revoked certs are excluded.
+    pub fn certified_machines_for_being(&self, being_id: &str, now: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT machine_peer_id, cert FROM device_certs WHERE being_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![being_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (machine, json) = row?;
+            if self.device_is_revoked(&machine)? {
+                continue;
+            }
+            if let Ok(cert) = serde_json::from_str::<crate::identity::device::DeviceCert>(&json) {
+                if cert.verify(now).is_ok() {
+                    out.push(machine);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn verified_cert_being(&self, machine_peer_id: &str, now: i64) -> Result<Option<String>> {
         if self.device_is_revoked(machine_peer_id)? {
             return Ok(None);

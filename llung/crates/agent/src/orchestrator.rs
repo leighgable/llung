@@ -2586,7 +2586,16 @@ async fn ask_permission(
     arguments: &[u8],
 ) -> Result<PermissionAnswer, Box<dyn std::error::Error + Send + Sync>> {
     let (respond, rx) = tokio::sync::oneshot::channel();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     let request = PermissionRequest {
+        request_id: {
+            let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
+            format!("perm-{:016x}{:016x}", rng.next_u64(), rng.next_u64())
+        },
+        expires_at: now + ctx.permission_timeout.as_secs() as i64,
         agent_name: ctx.self_name.clone(),
         agent_id: ctx.self_being_id.clone(),
         effect: manifest.target_effect.clone(),

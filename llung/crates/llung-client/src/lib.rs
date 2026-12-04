@@ -24,6 +24,7 @@ pub mod input;
 pub mod commands;
 pub mod host;
 pub mod network;
+pub mod remote;
 pub mod paths;
 pub mod perm;
 pub mod spawn;
@@ -74,6 +75,21 @@ pub enum ClientEvent {
         name: String,
         text: String,
     },
+    /// Plan C6: a remote permission prompt forwarded from a host we own
+    /// (this device is a paired device of the owner). The UI shows the
+    /// same sheet as a local prompt; answer with `answer_remote`.
+    RemotePermissionAsk {
+        request_id: String,
+        agent: String,
+        effect: String,
+        tier: String,
+        summary: String,
+        allow_standing: bool,
+        expires_at: i64,
+        host_machine: String,
+    },
+    /// Plan C6: a remote prompt was settled elsewhere — dismiss the sheet.
+    RemotePermissionSettled { request_id: String },
 }
 
 /// Topic names as users write them: `#lab` and ` lab ` both mean `lab`.
@@ -175,6 +191,21 @@ pub struct ClientCore {
     /// events speak machine ids; the peer list is keyed by being id).
     /// Plan C2's cached certs extend this to remote devices.
     pub machine_beings: HashMap<String, String>,
+    /// Plan C6: machine peer id → X25519 DM encryption key (from
+    /// presence), so the host can seal forwarded prompts to the owner's
+    /// other devices.
+    pub machine_enc_keys: HashMap<String, [u8; 32]>,
+    /// Plan C6: the host's approval state machine for forwarded prompts.
+    pub remote: llung_core::identity::remote::RemoteApprovalTracker,
+    /// Plan C6: request_id → (registered_at, forwarded). A prompt is
+    /// forwarded immediately in headless mode, else after a short local
+    /// grace period so a present operator can answer first.
+    pub remote_timing: HashMap<String, (std::time::Instant, bool)>,
+    /// Plan C6: forward without the local grace period (headless host).
+    pub remote_forward_immediate: bool,
+    /// Plan C6 (device side): remote asks awaiting this device's answer,
+    /// request_id → the ask (carries the host machine to reply to).
+    pub remote_asks: HashMap<String, llung_core::identity::remote::PermissionAsk>,
     /// Core → frontend signals; drained with [`Self::take_events`].
     outbox: Vec<ClientEvent>,
 }
@@ -215,6 +246,11 @@ impl ClientCore {
             status_line: String::new(),
             dag: None,
             machine_beings: HashMap::new(),
+            machine_enc_keys: HashMap::new(),
+            remote: llung_core::identity::remote::RemoteApprovalTracker::new(),
+            remote_timing: HashMap::new(),
+            remote_forward_immediate: false,
+            remote_asks: HashMap::new(),
             last_transports: HashMap::new(),
             outbox: Vec::new(),
         }
