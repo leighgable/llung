@@ -197,11 +197,11 @@ pub const BASH_TOOL_SCHEMA: &str = r#"
 pub const REPL_TOOL_SCHEMA: &str = r#"
 {
     "name": "repl",
-    "description": "Evaluate code in a stateful REPL session (python, chibi-scheme, futhark) that persists across calls. Use for multi-step calculations, prototyping, or data exploration.",
+    "description": "Evaluate code in a stateful REPL session (python, chibi-scheme, futhark, torus) that persists across calls. Use for multi-step calculations, prototyping, or data exploration. torus is a chibi-scheme gridworld: navigate a toroidal grid and solve programming challenges with s-expressions — (help) lists commands.",
     "parameters": {
         "type": "object",
         "properties": {
-            "interp": {"type": "string", "description": "python | chibi-scheme | futhark"},
+            "interp": {"type": "string", "description": "python | chibi-scheme | futhark | torus (torus = a chibi-scheme gridworld; (help) for commands)"},
             "input": {"type": "string", "description": "Code to evaluate this turn."},
             "session": {"type": "string", "description": "OPTIONAL session name separating independent states (default: the interpreter name). Use it to keep separate calculations apart."},
             "timeout_secs": {"type": "integer", "description": "OPTIONAL per-evaluation wall-clock limit (default 30, max 120)."},
@@ -478,13 +478,15 @@ pub fn tool_catalog() -> &'static [ToolSpec] {
         },
         ToolSpec {
             name: "repl",
-            description: "Stateful sandboxed REPL sessions (python, chibi-scheme, futhark) that persist across calls",
+            description: "Stateful sandboxed REPL sessions (python, chibi-scheme, futhark, torus gridworld) that persist across calls",
             schema: REPL_TOOL_SCHEMA,
             usage: "repl: evaluate code in a persistent interpreter session — variables and \
-                     definitions survive between calls. args: interp (python|chibi-scheme|futhark), \
+                     definitions survive between calls. args: interp (python|chibi-scheme|futhark|torus), \
                      input (code to run this turn), session (optional name; separate names = \
                      separate state), timeout_secs (default 30), backend (futhark only; c is \
-                     the default — opencl/cuda need approval).",
+                     the default — opencl/cuda need approval). torus is a chibi-scheme gridworld: \
+                     (look) perceives a 5x5 POV, (move dir) walks the torus, (solve dir expr) \
+                     answers an obstacle's programming challenge, (help) lists all commands.",
         },
         ToolSpec {
             name: "gpu:torch",

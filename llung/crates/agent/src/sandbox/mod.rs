@@ -26,6 +26,7 @@ pub mod pdf;
 pub mod process;
 pub mod repl;
 pub mod spec;
+pub mod torus;
 
 #[cfg(target_os = "linux")]
 pub mod bwrap;
@@ -39,10 +40,10 @@ compile_error!(
      and never let a tool run unsandboxed by default)."
 );
 
+pub use process::{MAX_OUTPUT_BYTES, SandboxOutput};
 /// The policy every caller builds; the backend for the host OS supplies
 /// `run` / `spawn_piped`.
 pub use spec::Sandbox;
-pub use process::{SandboxOutput, MAX_OUTPUT_BYTES};
 
 /// Resolve the sandbox runtime ahead of the first tool call. The first
 /// resolution is the slow part of a cold sandboxed call (~2 s on a Nix

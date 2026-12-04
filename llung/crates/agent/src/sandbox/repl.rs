@@ -85,7 +85,6 @@ pub enum Interp {
     Python,
     Chibi,
     Futhark,
-    Grid,
     Torus,
     /// The torch trainer interpreter: python with the fat ROCm torch
     /// closure bound. Always spawned in the GPU-enabled sandbox and
@@ -107,7 +106,6 @@ pub(crate) fn warm_closures() {
         Interp::Python,
         Interp::Chibi,
         Interp::Futhark,
-        Interp::Grid,
         Interp::Torus,
         Interp::Torch,
         Interp::Cad,
@@ -120,6 +118,11 @@ pub(crate) fn warm_closures() {
     }
 }
 
+/// The sh snippet that preloads the torus Scheme world ahead of the
+/// agent's piped stdin and keeps chibi-scheme interactive (see the Torus
+/// config). `$1` is the generated prelude.
+const TORUS_WRAPPER: &str = "{ printf \"%s\\n\" \"$1\"; cat; } | chibi-scheme";
+
 impl Interp {
     pub fn parse(s: &str) -> Result<Interp, String> {
         match s {
@@ -127,11 +130,10 @@ impl Interp {
             "chibi" | "chibi-scheme" => Ok(Interp::Chibi),
             "futhark" => Ok(Interp::Futhark),
             "torch" | "pytorch" | "python-torch" => Ok(Interp::Torch),
-            "grid" => Ok(Interp::Grid),
-            "torus" => Ok(Interp::Torus),
+            "grid" | "torus" => Ok(Interp::Torus),
             "cad" | "build123d" => Ok(Interp::Cad),
             other => Err(format!(
-                "repl: unknown interpreter '{other}' (python | chibi-scheme | futhark | torch | cad)"
+                "repl: unknown interpreter '{other}' (python | chibi-scheme | futhark | torus | torch | cad)"
             )),
         }
     }
@@ -141,7 +143,6 @@ impl Interp {
             Interp::Python => "python",
             Interp::Chibi => "chibi",
             Interp::Futhark => "futhark",
-            Interp::Grid => "grid",
             Interp::Torus => "torus",
             Interp::Torch => "torch",
             Interp::Cad => "cad",
@@ -160,8 +161,7 @@ impl Interp {
             Interp::Python => &["python3"],
             Interp::Chibi => &["chibi-scheme"],
             Interp::Futhark => &["futhark", "cc"],
-            Interp::Grid => &["python3"],
-            Interp::Torus => &["torus-repl", "chibi-scheme"],
+            Interp::Torus => &["chibi-scheme"],
             Interp::Torch => &["torch-python", "gcc"],
             Interp::Cad => &["cad-python"],
         }
@@ -236,20 +236,53 @@ impl Interp {
                 cfg.max_timeout_secs = MAX_TORCH_TIMEOUT_SECS;
                 Ok(cfg)
             }
-            Interp::Grid => Ok(base(
-                SentinelStyle::Print,
-                PromptStyle::None,
-                "python3",
-                vec!["-i".into(), "-q".into(), "-B".into()],
-                false,
-            )),
-            Interp::Torus => Ok(base(
-                SentinelStyle::Display,
-                PromptStyle::Chibi,
-                "torus-repl",
-                vec![],
-                false,
-            )),
+            Interp::Torus => {
+                // The torus gridworld IS a chibi-scheme session: the Rust
+                // host generates a world (sandbox::torus) and a Scheme
+                // runtime, and chibi evaluates the agent's s-expressions
+                // (navigation + programming challenges) in the sandbox.
+                // chibi has no load-then-REPL flag, so `sh` concatenates
+                // the prelude ahead of the piped stdin:
+                //   { printf '%s\n' "$1"; cat; } | chibi-scheme
+                // The prelude rides in as $1 (one argv element — no shell
+                // re-parsing of the Scheme text). sh/cat/printf are in the
+                // baseline runtime closure; only chibi-scheme is bound here.
+                let _ = backend;
+                let seed = std::env::var("LLUNG_TORUS_SEED")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or_else(|| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0)
+                    });
+                // Size/density overrides (tests pin an empty world; the
+                // defaults give a playable 8x8 with ~18% obstacles).
+                let size = std::env::var("LLUNG_TORUS_SIZE")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|n| (2..=64).contains(n))
+                    .unwrap_or(8);
+                let density = std::env::var("LLUNG_TORUS_DENSITY")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|d| (0.0..=0.9).contains(d))
+                    .unwrap_or(0.18);
+                let prelude = crate::sandbox::torus::torus_prelude(size, size, seed, density);
+                Ok(base(
+                    SentinelStyle::Display,
+                    PromptStyle::Chibi,
+                    "sh",
+                    vec![
+                        "-c".into(),
+                        TORUS_WRAPPER.into(),
+                        "sh".into(),
+                        prelude,
+                    ],
+                    false,
+                ))
+            },
             Interp::Cad => {
                 // Python again (same sentinel protocol), the cad closure,
                 // no GPU. Models go to <runs>/cad: required, like torch.
@@ -981,7 +1014,7 @@ fn config_default_session(config: &SessionConfig) -> String {
         "chibi-scheme" => "chibi".into(),
         "futhark" => "futhark".into(),
         "torch-python" => "torch".into(),
-        "torus-repl" => "torus".into(),
+        "sh" if config.args.iter().any(|a| a == TORUS_WRAPPER) => "torus".into(),
         "cad-python" => "cad".into(),
         other => other.into(),
     }
@@ -1370,6 +1403,71 @@ done
             .await
             .kill_session("test-chibi:chibi")
             .await;
+    }
+
+    /// The torus gridworld runs as a sandboxed chibi-scheme session: the
+    /// generated Scheme world + runtime load, the agent navigates with
+    /// s-expressions, and state persists across calls. An empty world
+    /// (density 0) makes movement deterministic.
+    #[tokio::test]
+    async fn torus_gridworld_navigates_and_persists_when_available() {
+        if skip_without_bwrap() || closure::which("chibi-scheme").is_none() {
+            eprintln!("chibi-scheme not on PATH; skipping");
+            return;
+        }
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var("LLUNG_TORUS_SEED", "1");
+            std::env::set_var("LLUNG_TORUS_SIZE", "6");
+            std::env::set_var("LLUNG_TORUS_DENSITY", "0");
+        }
+        let mut args = ReplArgs {
+            interp: "torus".into(),
+            input: "(status)".into(),
+            session: None,
+            timeout_secs: Some(20),
+            backend: None,
+        };
+        let config = SessionConfig::for_interp(Interp::Torus, Backend::C).unwrap();
+        let eval = |input: &str| ReplArgs {
+            interp: "torus".into(),
+            input: input.into(),
+            session: None,
+            timeout_secs: Some(20),
+            backend: None,
+        };
+        let out = manager().lock().await.evaluate("test-torus", &config, &args).await.expect("status");
+        assert!(out.contains("(pos 0 0)"), "start position: {out:?}");
+
+        args = eval("(move east)");
+        let out = manager().lock().await.evaluate("test-torus", &config, &args).await.expect("move");
+        assert!(out.contains("(moved 1 0)"), "move east: {out:?}");
+
+        // Toroidal wrap: west from x=0 lands at x=5 (width 6).
+        args = eval("(move west)");
+        manager().lock().await.evaluate("test-torus", &config, &args).await.expect("back");
+        args = eval("(move west)");
+        let out = manager().lock().await.evaluate("test-torus", &config, &args).await.expect("wrap");
+        assert!(out.contains("(moved 5 0)"), "wrap west: {out:?}");
+
+        // State persists across calls (same chibi process).
+        args = eval("(define z 7)");
+        manager().lock().await.evaluate("test-torus", &config, &args).await.expect("define");
+        args = eval("z");
+        let out = manager().lock().await.evaluate("test-torus", &config, &args).await.expect("read z");
+        assert_eq!(out.trim(), "7", "persisted: {out:?}");
+
+        args = eval("(look)");
+        let out = manager().lock().await.evaluate("test-torus", &config, &args).await.expect("look");
+        assert!(out.contains("perception"), "pov: {out:?}");
+
+        manager().lock().await.kill_session("test-torus:torus").await;
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::remove_var("LLUNG_TORUS_SEED");
+            std::env::remove_var("LLUNG_TORUS_SIZE");
+            std::env::remove_var("LLUNG_TORUS_DENSITY");
+        }
     }
 
     #[tokio::test]
