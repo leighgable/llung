@@ -2,7 +2,7 @@
 //! The prompt queue lives here; the frontend renders the notices and
 //! intercepts y/Y/n keys.
 
-use crate::{ClientCore, ClientEvent};
+use crate::ClientCore;
 use agent::permissions::{PermissionAnswer, PermissionRequest};
 use util::tier_label;
 use crate::util;

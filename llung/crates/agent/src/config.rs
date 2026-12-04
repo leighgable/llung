@@ -201,6 +201,10 @@ pub struct AgentConfig {
     /// again. Failing closed is the point — an agent with sandboxed bash
     /// and a GPU must not answer whoever learns the topic name.
     pub authorized: Vec<String>,
+    /// Plan C7: when a run's notify-watch fires, ALSO take a model turn
+    /// ("run finished; summarize metrics.csv…"). Costs tokens, hence
+    /// opt-in; the no-token notify post happens regardless.
+    pub wake_on_run_end: bool,
 }
 
 impl Default for AgentConfig {
@@ -218,6 +222,7 @@ impl Default for AgentConfig {
             // field doc): a default of "everyone" is exactly the hole
             // plan C1 closes.
             authorized: Vec::new(),
+            wake_on_run_end: false,
         }
     }
 }

@@ -172,6 +172,9 @@ const COMPACT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300
 
 /// How often watches are checked (a few `stat`s each).
 const WATCH_POLL: std::time::Duration = std::time::Duration::from_secs(15);
+/// Runs-dir drop file where sandboxed `cli.py launch` asks the host to
+/// register run notify-watches (plan C7).
+pub const WATCH_REQUESTS_FILE: &str = ".llung-watch-requests.jsonl";
 /// Inbox items whose turn was started this many times without
 /// finishing (the app died mid-turn each time) are dropped on restore.
 const MAX_INBOX_ATTEMPTS: u32 = 3;
@@ -682,6 +685,10 @@ fn sync_status(ctx: &AgentLoopContext) {
 /// line, so everyone sees why the agent speaks up) and queued as a turn
 /// whose trigger is that line.
 async fn check_watches(ctx: &mut AgentLoopContext) {
+    // Plan C7: pick up watch requests written by `cli.py launch` inside
+    // sandboxes (runs-dir drop file) BEFORE polling — even with no
+    // watches yet, a launch must be picked up.
+    poll_watch_requests(ctx);
     if ctx.watches.is_empty() {
         return;
     }
@@ -706,9 +713,11 @@ async fn check_watches(ctx: &mut AgentLoopContext) {
     for wake in wakes {
         tracing::info!(agent = %ctx.self_name, watch = %wake.watch.id, reason = ?wake.reason, "watch fired");
         let topic = wake.watch.topic.clone();
-        let notice = crate::watch::wake_notice(&ctx.self_name, &wake);
-        // Hung off the topic's tip: the wake-up turn's context chain is
-        // the conversation so far, not a lone root message.
+        // Plan C7: a notify-watch posts its templated run-finished line
+        // instead of the generic wake notice — still one System message,
+        // still hung off the topic tip.
+        let notice = crate::watch::notify_text(&wake.watch)
+            .unwrap_or_else(|| crate::watch::wake_notice(&ctx.self_name, &wake));
         let parent = ctx.db.load_dag().ok().and_then(|d| d.tip_of(&topic));
         let structured = match publish_to(ctx, &topic, MessageKind::System, parent, notice, None).await {
             Ok(msg) => Some(msg),
@@ -717,6 +726,11 @@ async fn check_watches(ctx: &mut AgentLoopContext) {
                 None
             }
         };
+        if !wake.watch.wake_turn {
+            // Notify-only: the message is out, no model turn (plan C7 —
+            // the wake turn costs tokens and stays opt-in).
+            continue;
+        }
         let inbox_id = structured.as_ref().map(|m| m.id.clone());
         enqueue(
             ctx,
@@ -729,6 +743,94 @@ async fn check_watches(ctx: &mut AgentLoopContext) {
         );
     }
     sync_status(ctx);
+}
+
+/// Plan C7: consume `<runs>/.llung-watch-requests.jsonl`, written by
+/// `cli.py launch` INSIDE the sandbox (the runs dir is the only place a
+/// sandbox can durably write that the host also reads). Each line asks
+/// for a notify-watch on a run's DONE/FAILED sentinels, so the agent
+/// never has to remember to call `watch` itself.
+///
+/// Processing: read the file, register a watch per unseen run (deduped
+/// by run dir — reprocessing is idempotent), then remove the file. An
+/// append racing the removal lands in the recreated file and is picked
+/// up on the next poll (15 s); a line lost in the rename window is
+/// recoverable because the agent can still `watch` manually.
+fn poll_watch_requests(ctx: &mut AgentLoopContext) {
+    let Ok(runs) = ctx.places.runs_ready() else {
+        return;
+    };
+    let req_path = runs.join(WATCH_REQUESTS_FILE);
+    let content = match std::fs::read_to_string(&req_path) {
+        Ok(c) => c,
+        Err(_) => return, // no file = nothing requested
+    };
+    // Remove first: lines appended after the read but before the remove
+    // are lost, but double-processing a partially-read file is worse
+    // (duplicate watches). The dedup below makes repeats harmless anyway.
+    if let Err(e) = std::fs::remove_file(&req_path) {
+        tracing::debug!("could not remove watch-request file: {e}");
+    }
+    let now = crate::watch::now_secs();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<WatchRequest>(line) else {
+            tracing::warn!("unreadable watch request line skipped: {line}");
+            continue;
+        };
+        let run_dir = std::path::PathBuf::from(&req.dir);
+        // Dedup: a watch for this run dir already exists (or fired and
+        // is gone — then the sentinel post already happened).
+        if ctx.watches.iter().any(|w| {
+            w.notify.as_ref().is_some_and(|n| n.run_dir == run_dir)
+        }) {
+            continue;
+        }
+        let topic = if req.topic.trim().is_empty() {
+            ctx.topic.clone()
+        } else {
+            req.topic.clone()
+        };
+        if !ctx.topics.contains(&topic) {
+            ctx.topics.push(topic.clone());
+        }
+        let id = format!("w{}", ctx.next_watch_id);
+        ctx.next_watch_id += 1;
+        let watch = crate::watch::Watch {
+            id: id.clone(),
+            topic: topic.clone(),
+            note: format!("run {} finished (auto-registered by cli.py launch)", req.run),
+            paths: vec![run_dir.join("DONE"), run_dir.join("FAILED")],
+            every_secs: None,
+            next_at: None,
+            at: None,
+            expires_at: now + crate::watch::DEFAULT_EXPIRE_HOURS * 3600,
+            created_at: now,
+            check_ins: 0,
+            notify: Some(crate::watch::NotifySpec { run_dir }),
+            wake_turn: req.wake,
+        };
+        tracing::info!(agent = %ctx.self_name, run = %req.run, requested_by = %req.agent, wake = req.wake, "notify-watch auto-registered");
+        persist_watch(ctx, &watch);
+        ctx.watches.push(watch);
+    }
+    sync_status(ctx);
+}
+
+/// One line of `.llung-watch-requests.jsonl` (written by cli.py).
+#[derive(serde::Deserialize)]
+struct WatchRequest {
+    run: String,
+    dir: String,
+    #[serde(default)]
+    topic: String,
+    #[serde(default)]
+    agent: String,
+    #[serde(default)]
+    wake: bool,
 }
 
 fn persist_watch(ctx: &AgentLoopContext, w: &crate::watch::Watch) {
@@ -1010,6 +1112,20 @@ async fn take_turn(ctx: &mut AgentLoopContext, admitted: Admitted) {
     ctx.turn_trigger_id = trigger_id.clone();
     let trigger = structured.clone();
     refresh_places(ctx);
+    // Plan C7: sandboxed repl/gpu sessions spawned during this turn
+    // export the agent's name/topic (and the wake preference) so
+    // `cli.py` can register run notify-watches for the right topic.
+    crate::sandbox::repl::set_session_env(
+        &ctx.self_being_id,
+        vec![
+            ("LLUNG_TOPIC".into(), ctx.topic.clone()),
+            ("LLUNG_AGENT".into(), ctx.self_name.clone()),
+            (
+                "LLUNG_WAKE_ON_RUN_END".into(),
+                if ctx.config.wake_on_run_end { "1".into() } else { "0".into() },
+            ),
+        ],
+    );
     resolve_tool_protocol(ctx).await;
     let result = generate_reply(&mut *ctx, &text, trigger_id.as_deref(), trigger.as_ref()).await;
     if result.is_ok() {
@@ -4557,6 +4673,8 @@ mod tests {
             expires_at: u64::MAX,
             created_at: 0,
             check_ins: 0,
+            notify: None,
+            wake_turn: true,
         };
         persist_watch(&ctx, &w);
         ctx.watches.clear();
@@ -4566,6 +4684,83 @@ mod tests {
         assert_eq!(ctx.next_watch_id, 8);
         assert_eq!(ctx.queue.len(), 1);
         assert_eq!(ctx.queue[0].structured.as_ref().map(|m| m.id.clone()), Some(notice.id.clone()));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Plan C7: `cli.py launch` drops a request line in the runs dir;
+    /// the orchestrator registers a notify-watch on the run's sentinels
+    /// without the agent calling `watch`. When the sentinel appears, the
+    /// templated "finished" line is published WITHOUT a model turn
+    /// (wake=false); with wake=true a turn is queued too.
+    #[tokio::test]
+    async fn launch_requests_register_notify_watches() {
+        let base = std::env::temp_dir().join(format!("llung-orch-c7-{}", std::process::id()));
+        let runs = base.join("runs");
+        std::fs::create_dir_all(runs.join("exp07")).unwrap();
+        std::fs::create_dir_all(base.join("ws")).unwrap();
+
+        let (mut ctx, backend, mut cmd_rx) = scripted_ctx(vec!["unused".into()]);
+        ctx.places = std::sync::Arc::new(crate::places::Places::fixed(
+            base.join("ws"),
+            &runs,
+            vec![],
+        ));
+
+        // Two request lines: one notify-only, one that also wakes.
+        let req_file = runs.join(WATCH_REQUESTS_FILE);
+        std::fs::write(
+            &req_file,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"run": "exp07", "dir": runs.join("exp07").display().to_string(), "topic": "lab", "agent": "tester", "wake": false}),
+                serde_json::json!({"run": "exp08", "dir": runs.join("exp08").display().to_string(), "topic": "", "agent": "tester", "wake": true}),
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(runs.join("exp08")).unwrap();
+
+        check_watches(&mut ctx).await;
+        assert!(!req_file.exists(), "the request file is consumed");
+        assert_eq!(ctx.watches.len(), 2);
+        let w7 = ctx.watches.iter().find(|w| w.note.contains("exp07")).unwrap();
+        assert!(!w7.wake_turn);
+        assert_eq!(w7.topic, "lab");
+        assert!(w7.paths.contains(&runs.join("exp07/DONE")));
+        assert!(w7.paths.contains(&runs.join("exp07/FAILED")));
+        assert_eq!(w7.notify.as_ref().unwrap().run_dir, runs.join("exp07"));
+        let w8 = ctx.watches.iter().find(|w| w.note.contains("exp08")).unwrap();
+        assert!(w8.wake_turn);
+        assert_eq!(w8.topic, "t", "empty topic falls back to the agent's current one");
+        // Both persisted (survive a restart).
+        assert_eq!(ctx.db.watch_load(&ctx.self_being_id).unwrap().len(), 2);
+        // The wake topic joined the agent's topics.
+        assert!(ctx.topics.contains(&"lab".to_string()));
+
+        // Idempotent: a second poll with no file does nothing.
+        check_watches(&mut ctx).await;
+        assert_eq!(ctx.watches.len(), 2);
+
+        // exp07 finishes: the templated line is published, NO turn queued.
+        std::fs::write(runs.join("exp07/DONE"), "exit 0\n").unwrap();
+        check_watches(&mut ctx).await;
+        let notice = published(&mut cmd_rx).pop().expect("notify post");
+        assert!(matches!(notice.kind, MessageKind::System));
+        assert_eq!(notice.topic, "lab");
+        assert!(
+            notice.content.contains("exp07 finished: DONE (exit 0)"),
+            "{}",
+            notice.content
+        );
+        assert!(ctx.queue.is_empty(), "notify-only must not queue a model turn");
+        assert!(backend.prompts().is_empty(), "no model call at all");
+
+        // exp08 finishes: notify AND a queued wake turn.
+        std::fs::write(runs.join("exp08/FAILED"), "oom\n").unwrap();
+        check_watches(&mut ctx).await;
+        let msgs = published(&mut cmd_rx);
+        assert!(msgs.iter().any(|m| m.content.contains("exp08 finished: FAILED — oom")));
+        assert_eq!(ctx.queue.len(), 1, "wake=true queues the turn");
+        assert!(ctx.queue[0].text.contains("WAKE-UP"));
         std::fs::remove_dir_all(&base).ok();
     }
 

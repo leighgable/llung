@@ -61,6 +61,29 @@ pub struct Watch {
     /// Check-ins delivered so far.
     #[serde(default)]
     pub check_ins: u32,
+    /// Plan C7: when set, firing posts a templated run-finished message
+    /// to `topic` WITHOUT a model turn (reading only the sentinel files
+    /// and their directory name — Rust still knows nothing about
+    /// training). Auto-registered for runs launched via
+    /// `cli.py launch`; the `watch` tool never sets this.
+    #[serde(default)]
+    pub notify: Option<NotifySpec>,
+    /// Whether firing also enqueues a wake turn. Default true (the
+    /// classic watch behavior); notify-watches set it from the agent's
+    /// `wake_on_run_end` config.
+    #[serde(default = "default_wake_turn")]
+    pub wake_turn: bool,
+}
+
+fn default_wake_turn() -> bool {
+    true
+}
+
+/// What a notify-watch reports on: the run directory whose `DONE` /
+/// `FAILED` sentinel appeared.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NotifySpec {
+    pub run_dir: PathBuf,
 }
 
 /// Why a watch fired.
@@ -229,6 +252,8 @@ pub fn parse_watch(
         expires_at,
         created_at: now,
         check_ins: 0,
+        notify: None,
+        wake_turn: true,
     })
 }
 
@@ -275,6 +300,45 @@ pub fn wake_text(wake: &Wake, now: u64) -> String {
 }
 
 /// The short chat line published when a watch fires.
+/// The templated no-token message for a notify-watch (plan C7):
+/// "🏁 exp07 finished: DONE (exit 0)". Reads ONLY the run directory name
+/// and the sentinel files' first/last line — no training knowledge.
+/// Returns None for watches without a notify spec.
+pub fn notify_text(w: &Watch) -> Option<String> {
+    let spec = w.notify.as_ref()?;
+    let run = spec
+        .run_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| spec.run_dir.display().to_string());
+    let failed = spec.run_dir.join("FAILED");
+    let done = spec.run_dir.join("DONE");
+    let status = if failed.exists() {
+        let last = std::fs::read_to_string(&failed)
+            .ok()
+            .and_then(|t| t.lines().map(str::trim_end).filter(|l| !l.is_empty()).next_back().map(String::from))
+            .unwrap_or_default();
+        if last.is_empty() {
+            "FAILED".to_string()
+        } else {
+            format!("FAILED — {last}")
+        }
+    } else if done.exists() {
+        let first = std::fs::read_to_string(&done)
+            .ok()
+            .and_then(|t| t.lines().next().map(|l| l.trim().to_string()))
+            .filter(|l| !l.is_empty());
+        match first {
+            Some(code) => format!("DONE ({code})"),
+            None => "DONE".to_string(),
+        }
+    } else {
+        // Sentinel vanished between poll and render: report generically.
+        "finished (sentinel no longer readable)".to_string()
+    };
+    Some(format!("🏁 {run} finished: {status}"))
+}
+
 pub fn wake_notice(agent_name: &str, wake: &Wake) -> String {
     let what = match &wake.reason {
         WakeReason::Appeared(p) => format!(
@@ -416,6 +480,8 @@ mod tests {
             expires_at: 100_000,
             created_at: 1000,
             check_ins: 0,
+            notify: None,
+            wake_turn: true,
         }
     }
 
@@ -542,5 +608,50 @@ mod tests {
         assert_eq!(parse_duration("10m"), Some(600.0));
         assert_eq!(parse_duration("1.5h"), Some(5400.0));
         assert_eq!(parse_duration("x"), None);
+    }
+    #[test]
+    fn notify_text_reads_only_the_sentinels() {
+        let dir = std::env::temp_dir().join(format!(
+            "llung-notify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut w = watch(vec![], None, None);
+        w.notify = Some(NotifySpec { run_dir: dir.join("exp07") });
+        // No sentinel yet: generic fallback.
+        std::fs::create_dir_all(dir.join("exp07")).unwrap();
+        assert_eq!(
+            notify_text(&w).unwrap(),
+            "🏁 exp07 finished: finished (sentinel no longer readable)"
+        );
+        // DONE with an exit-code line (monitor.py's format).
+        std::fs::write(dir.join("exp07/DONE"), "exit 0\n").unwrap();
+        assert_eq!(notify_text(&w).unwrap(), "🏁 exp07 finished: DONE (exit 0)");
+        // FAILED wins over DONE and carries its last line.
+        std::fs::write(dir.join("exp07/FAILED"), "traceback...\nkilled by cli.py stop\n").unwrap();
+        assert_eq!(
+            notify_text(&w).unwrap(),
+            "🏁 exp07 finished: FAILED — killed by cli.py stop"
+        );
+        // No notify spec -> None (plain watches keep the wake notice).
+        w.notify = None;
+        assert!(notify_text(&w).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn legacy_watch_json_defaults_to_wake_turn_and_no_notify() {
+        // A watch persisted before C7 has neither field: it must keep
+        // waking the agent (wake_turn default true) and never notify.
+        let json = r#"{"id":"w1","topic":"t","note":"n","paths":["/x/DONE"],
+            "every_secs":null,"next_at":null,"at":null,
+            "expires_at":100,"created_at":0,"check_ins":0}"#;
+        let w: Watch = serde_json::from_str(json).unwrap();
+        assert!(w.wake_turn);
+        assert!(w.notify.is_none());
+        // Round trip keeps both.
+        let back: Watch = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+        assert_eq!(back, w);
     }
 }

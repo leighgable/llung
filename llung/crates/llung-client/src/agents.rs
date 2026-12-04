@@ -45,8 +45,20 @@ impl ClientCore {
         let mut backend_kind = agent::config::BackendKind::default();
         let mut model: Option<String> = None;
         let mut thinking: Option<agent::config::ThinkingLevel> = None;
+        let mut wake_on_run_end: Option<bool> = None;
         for term in terms.iter().map(String::as_str) {
-            if let Some(value) = term.strip_prefix("backend=") {
+            if let Some(value) = term.strip_prefix("wake=") {
+                match value {
+                    "on" | "true" | "1" => wake_on_run_end = Some(true),
+                    "off" | "false" | "0" => wake_on_run_end = Some(false),
+                    _ => {
+                        self.notice(format!(
+                            "Unknown wake value '{value}'. Try: wake=on | wake=off"
+                        ));
+                        return Ok(());
+                    }
+                }
+            } else if let Some(value) = term.strip_prefix("backend=") {
                 match agent::config::BackendKind::parse(value) {
                     Some(kind) => backend_kind = kind,
                     None => {
@@ -161,6 +173,8 @@ impl ClientCore {
             // Plan C1: who may drive this agent. Persisted per agent; the
             // first spawn seeds the owner (see `authorized_for`).
             authorized: authorized_for(db, &agent_id.being.being_id)?,
+            // Plan C7: opt-in model turn when a run's notify-watch fires.
+            wake_on_run_end: wake_on_run_end.unwrap_or(false),
             ..Default::default()
         };
         // Multimodal input: resolve attachment cids
@@ -541,6 +555,7 @@ impl ClientCore {
         let mut backend = None;
         let mut model = None;
         let mut thinking = None;
+        let mut wake_on_run_end = false;
         for t in terms {
             if let Some(v) = t.strip_prefix("backend=") {
                 backend = Some(v.to_string());
@@ -548,6 +563,8 @@ impl ClientCore {
                 model = Some(v.to_string());
             } else if let Some(v) = t.strip_prefix("thinking=") {
                 thinking = Some(v.to_string());
+            } else if let Some(v) = t.strip_prefix("wake=") {
+                wake_on_run_end = matches!(v, "on" | "true" | "1");
             }
         }
         // Live allowlist + grants from the running loop (best effort;
@@ -592,6 +609,7 @@ impl ClientCore {
             topics: topics.to_vec(),
             authorized,
             grants,
+            wake_on_run_end,
         });
         match cfg.save(&path) {
             Ok(()) => self.notice(format!("saved to {}", path.display())),
@@ -629,8 +647,14 @@ impl ClientCore {
                 topics.push(self.current_topic.clone());
             }
             tracing::info!(agent = %entry.name, "spawning persistent agent (agents.toml)");
+            let mut terms = entry.terms();
+            // Plan C7: the declaration's wake flag rides along as a term
+            // unless the terms already carry one.
+            if entry.wake_on_run_end && !terms.iter().any(|t| t.starts_with("wake=")) {
+                terms.push("wake=on".to_string());
+            }
             if let Err(e) = self
-                .spawn_agent(db, entry.name.clone(), entry.terms(), topics)
+                .spawn_agent(db, entry.name.clone(), terms, topics)
                 .await
             {
                 self.notice(format!("could not spawn persistent agent '{}': {e}", entry.name));

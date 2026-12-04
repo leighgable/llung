@@ -27,6 +27,11 @@ authorized = []
 # Standing grants (skips the permission prompt — only safe with C1 in
 # place; a headless host denies anything NOT granted here).
 grants = ["gpu:torch", "proc:bash"]
+# Plan C7: when a launched run's DONE/FAILED sentinel appears, the host
+# ALWAYS posts "🏁 exp07 finished: DONE (exit 0)" to the run's topic
+# (no tokens). With wake_on_run_end the agent ALSO takes a model turn
+# ("summarize metrics.csv, publish the loss plot") — costs tokens.
+wake_on_run_end = false
 
 # ── Example: cloud backend (needs `llung-cli key set anthropic`) ────
 # [[agents]]

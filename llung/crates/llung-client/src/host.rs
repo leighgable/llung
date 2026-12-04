@@ -47,6 +47,11 @@ pub struct AgentEntry {
     /// Standing grants applied after spawn (`gpu:torch`, `proc:bash`, …).
     #[serde(default)]
     pub grants: Vec<String>,
+    /// Plan C7: also take a model turn when a run's notify-watch fires
+    /// ("summarize metrics.csv and publish a loss plot"). Costs tokens;
+    /// the no-token "run finished" post happens regardless.
+    #[serde(default)]
+    pub wake_on_run_end: bool,
 }
 
 impl AgentEntry {
@@ -154,6 +159,7 @@ mod tests {
             topics: vec!["lab".into(), "introductions".into()],
             authorized: vec!["12D3KooWOwner".into()],
             grants: vec!["gpu:torch".into(), "proc:bash".into()],
+            wake_on_run_end: true,
         });
         cfg.save(&path).unwrap();
         let back = HostConfig::load(&path).unwrap();

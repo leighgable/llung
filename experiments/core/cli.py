@@ -156,6 +156,16 @@ def new(
         _set(cfg, assignment)
     run_dir.mkdir(parents=True, exist_ok=True)
     cfg_file.write_text(yaml.safe_dump(cfg, sort_keys=False))
+    # Plan C7: record where this run was asked for, so `launch` can ask
+    # the host to watch it. Both vars are exported into sandboxed repl
+    # sessions by the orchestrator; absent outside them (-> null).
+    meta = {
+        "run": run_dir.name,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "topic": os.environ.get("LLUNG_TOPIC"),
+        "agent": os.environ.get("LLUNG_AGENT"),
+    }
+    (run_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     typer.echo(f"wrote {cfg_file}\nnext: cli.py check {run}   then: cli.py launch {run}")
 
 
@@ -202,7 +212,37 @@ def launch(run: RunArg, mode: ModeOpt = None, device: DeviceOpt = None):
         p = subprocess.Popen(argv, cwd=run_dir, stdout=log, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, start_new_session=True)
     (run_dir / "PID").write_text(f"{p.pid}\n{monitor._pid_namespace()}\n")
+    _request_run_watch(run_dir)
     typer.echo(f"launched {run_dir.name} (pid {p.pid}) -> {run_dir}\npoll with: cli.py status {run}")
+
+
+def _request_run_watch(run_dir: Path) -> None:
+    """Plan C7: ask the host to auto-register a notify-watch on this
+    run's DONE/FAILED sentinels, so the agent doesn't have to remember
+    to call `watch`. The runs dir is the one place a sandbox can durably
+    write that the host polls (`.llung-watch-requests.jsonl`, consumed
+    every ~15 s by the orchestrator). Topic/agent come from meta.json
+    (written by `new` inside the same sandbox session), falling back to
+    the environment. Best effort: a failure here must not fail the launch."""
+    try:
+        meta = {}
+        try:
+            meta = json.loads((run_dir / "meta.json").read_text())
+        except (OSError, ValueError):
+            pass
+        req = {
+            "run": run_dir.name,
+            "dir": str(run_dir),
+            "topic": meta.get("topic") or os.environ.get("LLUNG_TOPIC") or "",
+            "agent": meta.get("agent") or os.environ.get("LLUNG_AGENT") or "",
+            "wake": os.environ.get("LLUNG_WAKE_ON_RUN_END") == "1",
+        }
+        req_file = runs_dir() / ".llung-watch-requests.jsonl"
+        req_file.parent.mkdir(parents=True, exist_ok=True)
+        with req_file.open("a") as f:
+            f.write(json.dumps(req) + "\n")
+    except OSError as e:
+        typer.echo(f"note: could not request a host watch ({e})", err=True)
 
 
 @app.command()

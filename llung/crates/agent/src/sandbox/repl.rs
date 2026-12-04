@@ -578,10 +578,40 @@ pub struct ReplSession {
     generation: u64,
 }
 
+/// Per-agent environment for sandboxed sessions (plan C7): the
+/// orchestrator records the agent's current topic/name here at the start
+/// of every turn, and spawned sessions export them (LLUNG_TOPIC,
+/// LLUNG_AGENT, …) so in-sandbox tools — `cli.py` — know which topic a
+/// run's notify-watch should report to. Keyed by the agent being id
+/// (the same key `repl::run` receives); turns run one at a time per
+/// agent, so a mutex-guarded map is race-free.
+type SessionEnvMap = std::collections::HashMap<String, Vec<(String, String)>>;
+
+fn session_env_map() -> &'static std::sync::Mutex<SessionEnvMap> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<SessionEnvMap>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(SessionEnvMap::new()))
+}
+
+/// Record the env a agent's next spawned sessions should export.
+pub fn set_session_env(agent_id: &str, vars: Vec<(String, String)>) {
+    if let Ok(mut m) = session_env_map().lock() {
+        m.insert(agent_id.to_string(), vars);
+    }
+}
+
+fn session_env(agent_id: &str) -> Vec<(String, String)> {
+    session_env_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(agent_id).cloned())
+        .unwrap_or_default()
+}
+
 impl ReplSession {
     /// Spawn the interpreter inside a fresh bubblewrap sandbox with the
     /// toolchain closure bound and stdout merged with stderr.
     async fn spawn(
+        agent: &str,
         config: &SessionConfig,
         places: &crate::places::Places,
     ) -> Result<ReplSession, String> {
@@ -646,6 +676,10 @@ impl ReplSession {
             }
             Err(e) if config.require_runs => return Err(format!("repl: {e}")),
             Err(e) => tracing::warn!("repl session starts without a runs directory: {e}"),
+        }
+        // Plan C7: per-agent session env (LLUNG_TOPIC, LLUNG_AGENT, …).
+        for (k, v) in session_env(agent) {
+            sb.setenv(k, v);
         }
         if config.gpu {
             sb.enable_gpu();
@@ -954,7 +988,7 @@ impl ReplManager {
             restarted = true;
         }
         if !self.sessions.contains_key(&key) {
-            let session = ReplSession::spawn(config, places).await?;
+            let session = ReplSession::spawn(agent, config, places).await?;
             self.sessions.insert(key.clone(), session);
         }
         let timeout = Duration::from_secs(

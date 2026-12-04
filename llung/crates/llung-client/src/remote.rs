@@ -372,7 +372,6 @@ impl ClientCore {
 mod tests {
     use super::*;
     use llung_core::config::CoreConfig;
-    use llung_core::identity::being::BeingKind;
     use llung_core::identity::device::issue_cert;
     use llung_core::identity::machine::MachineIdentity;
     use llung_core::storage::db::Database;
