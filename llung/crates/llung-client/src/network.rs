@@ -292,9 +292,15 @@ impl ClientCore {
             Some(ref p) if self.branch_cursors.get(&msg.topic).is_some_and(|f| f == p) => true,
             Some(ref p) => {
                 let dag = self.dag.as_ref().expect("ensured above");
+                // Conversational traffic renders when its parent is part
+                // of the focused branch VIEW (ancestor chain + the
+                // conversational sibling subtrees it folds in). An
+                // ancestor-only test mis-flagged interleaved tool/agent
+                // traffic as "another branch" once the cursor followed a
+                // sibling (the turn DAG is a star under the trigger).
                 conversational
                     && self.branch_cursors.get(&msg.topic).is_some_and(|f| {
-                        dag.ancestors_of(f).iter().any(|m| m.id == *p)
+                        dag.is_on_branch(f, p)
                     })
             }
         };
@@ -566,6 +572,72 @@ mod c2_tests {
             db.verified_cert_being(&remote_id.to_base58(), 1000).unwrap().as_deref(),
             Some(being_id.as_str())
         );
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Regression: heavy agent work publishes a STAR under the trigger
+    /// (tool calls siblings of the trigger, responses under their call).
+    /// Once the cursor follows one sibling, a response under another
+    /// sibling must still render — not spam "new message on another
+    /// branch".
+    #[test]
+    fn interleaved_tool_traffic_does_not_spam_other_branch() {
+        let path = std::env::temp_dir().join(format!("llung-branch-{}.db", std::process::id()));
+        let path_str = path.to_str().unwrap().to_string();
+        let (db, _m) = Database::new(&path_str).unwrap();
+        let mut core = core_with_db(&path_str, "owner");
+        core.current_topic = "t".into();
+
+        let m = |id: &str, parent: Option<&str>, kind: MessageKind| ChatMessage {
+            id: id.into(),
+            topic: "t".into(),
+            sender_id: "agent".into(),
+            sender_name: "scout".into(),
+            parent_id: parent.map(Into::into),
+            kind,
+            content: id.into(),
+            attachment: None,
+            timestamp: 0,
+        };
+        let tool = |name: &str| MessageKind::ToolCall {
+            tool_name: name.into(),
+            arguments: "{}".into(),
+        };
+        let resp = |name: &str| MessageKind::ToolResponse {
+            tool_name: name.into(),
+            result_summary: "ok".into(),
+            error: false,
+        };
+
+        // Feed one message, return the view disposition it was given.
+        let feed = |core: &mut ClientCore, msg: ChatMessage| -> ViewDisposition {
+            core.handle_chat_message(msg, &db);
+            let mut view = ViewDisposition::Render;
+            for ev in core.take_events() {
+                if let ClientEvent::MessageStored { view: v, .. } = ev {
+                    view = v;
+                }
+            }
+            view
+        };
+
+        assert_eq!(feed(&mut core, m("h1", None, MessageKind::Human)), ViewDisposition::Render);
+        assert_eq!(feed(&mut core, m("h2", Some("h1"), MessageKind::Human)), ViewDisposition::Render);
+        assert_eq!(feed(&mut core, m("a1", Some("h2"), MessageKind::Agent)), ViewDisposition::Render);
+        assert_eq!(feed(&mut core, m("t1", Some("h2"), tool("bash"))), ViewDisposition::Render);
+        // Cursor now follows sibling a2…
+        assert_eq!(feed(&mut core, m("a2", Some("h2"), MessageKind::Agent)), ViewDisposition::Render);
+        // …so the response under sibling t1 used to be flagged "another
+        // branch". It must render.
+        assert_eq!(
+            feed(&mut core, m("r1", Some("t1"), resp("bash"))),
+            ViewDisposition::Render,
+            "a tool response under a sibling call must stay on the branch"
+        );
+        // A second tool step under the trigger, then its response.
+        assert_eq!(feed(&mut core, m("t2", Some("h2"), tool("repl"))), ViewDisposition::Render);
+        assert_eq!(feed(&mut core, m("r2", Some("t2"), resp("repl"))), ViewDisposition::Render);
 
         std::fs::remove_file(&path).ok();
     }

@@ -202,6 +202,53 @@ impl ChatDag {
         chain
     }
 
+    /// Whether `id` is shown in the branch view focused on `focus` —
+    /// i.e. a member of [`Self::context_chain`]`(focus)`: the focus's
+    /// ancestor chain, plus the conversational sibling subtrees hanging
+    /// off it (the "chatter" the view folds in).
+    ///
+    /// This is the membership test the live view uses to decide whether
+    /// an incoming message extends the focused branch. A plain
+    /// ancestor-only test is too strict: a turn's tool calls hang off the
+    /// trigger as SIBLINGS, and a tool response hangs off its call, so
+    /// once the cursor follows one sibling, traffic under another
+    /// sibling has a parent that is not an ancestor of the cursor and
+    /// would be wrongly flagged as "another branch" (and cascade).
+    pub fn is_on_branch(&self, focus: &str, id: &str) -> bool {
+        let chain = self.ancestors_of(focus);
+        let chain_ids: HashSet<&str> = chain.iter().map(|m| m.id.as_str()).collect();
+        if chain_ids.contains(id) {
+            return true;
+        }
+        // Walk up from `id` to the nearest chain ancestor `X`; the node
+        // `y` just below `X` on the path to `id` must be a chatter root
+        // (a non-chain child of `X` that is not a Human/Media fork) for
+        // `id` to be in the view.
+        let mut cur = id;
+        loop {
+            let Some(node) = self.nodes.get(cur) else {
+                return false;
+            };
+            let Some(pid) = node.message.parent_id.as_deref() else {
+                return false;
+            };
+            if chain_ids.contains(pid) {
+                // `cur` is the child of chain node `pid` toward `id`.
+                let chain_child = chain
+                    .iter()
+                    .position(|m| m.id == pid)
+                    .and_then(|i| chain.get(i + 1))
+                    .map(|m| m.id.as_str());
+                return Some(cur) != chain_child
+                    && !matches!(
+                        node.message.kind,
+                        MessageKind::Human | MessageKind::Media(_)
+                    );
+            }
+            cur = pid;
+        }
+    }
+
     /// Childless tips of one topic — each is the head of a branch.
     pub fn leaves_of(&self, topic: &str) -> Vec<&String> {
         self.nodes
@@ -584,6 +631,53 @@ mod tests {
             .map(|m| m.id.as_str())
             .collect();
         assert_eq!(fctx, vec!["h1", "f1", "fa"]);
+    }
+
+    /// `is_on_branch` must agree with `context_chain` membership — it is
+    /// the live-view test for "does this message extend the branch".
+    #[test]
+    fn is_on_branch_matches_context_chain_membership() {
+        let agent_msg = |id: &str, parent: Option<&str>, ts: u64| {
+            let mut m = msg(id, "t", parent, id);
+            m.kind = MessageKind::Agent;
+            m.timestamp = ts;
+            m
+        };
+        let mut dag = ChatDag::new();
+        dag.insert(msg("h1", "t", None, "hello"));
+        dag.insert(msg("h2", "t", Some("h1"), "go"));
+        dag.insert(agent_msg("a1", Some("h2"), 30));
+        dag.insert(agent_msg("t1", Some("h2"), 31));
+        dag.insert(agent_msg("r1", Some("t1"), 32));
+        dag.insert(agent_msg("a2", Some("h2"), 33));
+        let mut f1 = msg("f1", "t", Some("h1"), "fork");
+        f1.timestamp = 20;
+        dag.insert(f1);
+        dag.insert(agent_msg("fa", Some("f1"), 21));
+
+        let ids = ["h1", "h2", "a1", "t1", "r1", "a2", "f1", "fa"];
+        for focus in ids {
+            let view: HashSet<&str> =
+                dag.context_chain(focus).iter().map(|m| m.id.as_str()).collect();
+            for id in ids {
+                assert_eq!(
+                    dag.is_on_branch(focus, id),
+                    view.contains(id),
+                    "focus={focus} id={id}"
+                );
+            }
+        }
+
+        // The regression: cursor followed sibling a2; a tool response
+        // under sibling t1 must still be on the branch (the old
+        // ancestor-only check flagged it "another branch").
+        assert!(dag.is_on_branch("a2", "r1"));
+        assert!(dag.is_on_branch("a2", "t1"));
+        // Explicit human forks stay off the main branch.
+        assert!(!dag.is_on_branch("h2", "f1"));
+        assert!(!dag.is_on_branch("a2", "fa"));
+        // And the fork does not see the main branch's chatter.
+        assert!(!dag.is_on_branch("fa", "a1"));
     }
 
     #[test]
