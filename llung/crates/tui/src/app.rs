@@ -1469,14 +1469,22 @@ impl App {
         let mut cursor_line = 0usize;
         let mut cursor_col = 0usize; // byte offset within the line
         if !lines.is_empty() {
-            let mut acc = 0usize;
+            // `lines` are subslices of `text`: their real byte offsets
+            // handle soft wraps (no consumed '\n') and multi-byte chars
+            // (the key-entry '•' mask is 3 bytes each). The old running
+            // `acc += len + 1` drifted on soft wraps and could land the
+            // cursor mid-character.
+            // `lines` borrow `pt`'s owned clone, NOT `text` — base must
+            // come from the same allocation or the pointer diff underflows.
+            let base = pt.as_str().as_ptr() as usize;
             for (i, l) in lines.iter().enumerate() {
-                if cursor <= acc + l.len() {
-                    cursor_line = i;
-                    cursor_col = cursor.saturating_sub(acc);
+                let off = l.as_ptr() as usize - base;
+                cursor_line = i;
+                if cursor <= off + l.len() {
+                    cursor_col = cursor.saturating_sub(off);
                     break;
                 }
-                acc += l.len() + 1; // implied '\n'
+                cursor_col = l.len();
             }
         }
         // Keep the cursor visible: if it scrolled out of the tail window,
@@ -1499,7 +1507,12 @@ impl App {
         let (cursor_x, cursor_y) = {
             use unicode_width::UnicodeWidthStr;
             let line = lines.get(cursor_line).copied().unwrap_or("");
-            let col = line[..cursor_col.min(line.len())].width() as u16;
+            // Never slice inside a multi-byte char (panic).
+            let mut end = cursor_col.min(line.len());
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            let col = line[..end].width() as u16;
             (
                 (x0 + 1).saturating_add(col),
                 (y0 + 1).saturating_add(cursor_line.saturating_sub(start) as u16),
@@ -1762,6 +1775,25 @@ mod tests {
         assert!(buf[(0, 2)].symbol() == "─");
         assert!(buf[(39, 2)].symbol() == "─");
         assert!(buf[(1, 3)].symbol() == "#");
+    }
+
+    #[test]
+    fn masked_key_longer_than_box_does_not_panic() {
+        // `/key set` mask: '•' is 3 bytes; a key longer than the box
+        // soft-wraps. The cursor (byte offset = mask.len()) used to land
+        // mid-character and panic (app.rs render_input_buf).
+        let theme = crate::theme::Theme::default();
+        let masked = "•".repeat(60);
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 40, 4));
+        let pos = App::render_input_buf(
+            &mut buf,
+            ratatui::layout::Rect::new(0, 0, 40, 4),
+            &masked,
+            masked.len(),
+            "key entry",
+            &theme,
+        );
+        assert!(pos.is_some());
     }
 
     #[test]

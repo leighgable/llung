@@ -40,7 +40,7 @@ const MAX_DPI: f32 = 220.0;
 /// Below this the text is unreadable anyway; stop shrinking.
 const MIN_DPI: f32 = 30.0;
 /// What a model backend accepts as an image attachment
-/// (llung_core::media::image::MAX_IMAGE_BYTES is 512 KiB).
+/// (llung_core::media::image::MAX_MODEL_IMAGE_BYTES is 512 KiB).
 const DEFAULT_MAX_BYTES: usize = 500_000;
 /// Gap between tiled pages (pixels, mid gray).
 const GAP: usize = 12;

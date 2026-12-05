@@ -12,6 +12,21 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _spectral_norm_power(D: torch.Tensor, iters: int = 10) -> torch.Tensor:
+    """Solver-free estimate of the largest singular value (power iteration).
+    Avoids hipsolver handle allocation (HIPSOLVER_STATUS_ALLOC_FAILED) that
+    torch.linalg.matrix_norm(ord=2) triggers on ROCm."""
+    v = D.new_zeros(D.size(1))
+    v[0] = 1.0
+    for _ in range(iters):
+        u = D @ v
+        n = u.norm()
+        if n < 1e-12:
+            return u.new_zeros(())
+        v = u / n
+    return (D @ v).norm()
+
+
 @dataclass
 class NextLatCfg:
     enabled: bool = False
@@ -102,7 +117,14 @@ class NextLatMuxHead(nn.Module):
         device = h_loops.device
         
         if R < 2:
-            return torch.tensor(0.0, device=device)
+            zero = torch.tensor(0.0, device=device)
+            if return_metrics:
+                return zero, {
+                    "nextlat_pred_err": 0.0,
+                    "nextlat_kl": 0.0,
+                    "nextlat_D_norm": _spectral_norm_power(self.D).item(),
+                }
+            return zero
         
         if slot_weights is None:
             slot_weights = torch.full((B, W), 1.0 / W, device=device, dtype=torch.float32)
@@ -123,8 +145,10 @@ class NextLatMuxHead(nn.Module):
                 z_enc = self.encode(h_f32[:, r], act_f32)
                 g_z = self.grad_U(z_r)
                 
-                # Anisotropic drift step
-                z_next = z_r + self.dt * (-(g_z @ self.D.T) + z_enc)
+                # Anisotropic drift step (clone: the e-prop update mutates self.D in-place;
+                # detach() would still share the version counter)
+                D_local = self.D.clone()
+                z_next = z_r + self.dt * (-(g_z @ D_local.T) + z_enc)
                 h_hat_next = self.readout(z_next)
                 h_target = h_f32[:, r + 1].detach()
                 
@@ -161,7 +185,7 @@ class NextLatMuxHead(nn.Module):
                     self.D.add_(0.5 * (delta_D + delta_D.T))
                     
                     # Spectral norm clipping to prevent drift instability
-                    spec_norm = torch.linalg.matrix_norm(self.D, ord=2)
+                    spec_norm = _spectral_norm_power(self.D)
                     if spec_norm > 1.2:
                         self.D.mul_(1.2 / spec_norm)
                 
@@ -174,7 +198,7 @@ class NextLatMuxHead(nn.Module):
             metrics = {
                 "nextlat_pred_err": (total_latent_loss / (R - 1)).item(),  # pure prediction error
                 "nextlat_kl": (total_kl_loss / (R - 1)).item(),            # slot KL distillation
-                "nextlat_D_norm": torch.linalg.matrix_norm(self.D, ord=2).item(),  # drift stability
+                "nextlat_D_norm": _spectral_norm_power(self.D).item(),  # drift stability
             }
             return loss, metrics
         return loss
@@ -204,7 +228,7 @@ class NextLatMuxHead(nn.Module):
             
             z_enc = self.encode(h_f32, act_f32)
             g_z = self.grad_U(z_r)
-            z_next = z_r + self.dt * (-(g_z @ self.D.T) + z_enc)
+            z_next = z_r + self.dt * (-(g_z @ self.D.T) + z_enc)  # no_grad here
             
             # Relative cortical velocity ||dz/dt|| / ||z||
             rel_velocity = torch.linalg.norm(z_next - z_r, dim=-1) / (

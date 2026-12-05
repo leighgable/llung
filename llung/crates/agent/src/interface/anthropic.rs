@@ -263,7 +263,7 @@ fn convert_messages(
                 // Images go first: Claude reads them before the question.
                 Some(bytes)
                     if role == "user"
-                        && bytes.len() <= llung_core::media::image::MAX_IMAGE_BYTES
+                        && bytes.len() <= llung_core::media::image::MAX_MODEL_IMAGE_BYTES
                         && IMAGE_TYPES.contains(&att.mime_type.as_str()) =>
                 {
                     blocks.push(serde_json::json!({

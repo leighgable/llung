@@ -120,8 +120,8 @@ impl ClientCore {
         if let Some(tx) = &self.cmd_tx {
             tx.send(NetworkCommand::ProvideMediaCid { cid: cid.clone() })
                 .await?;
-            // Lightweight images (avatars, message images ≤512KB) also
-            // go into the relay caches, so peers behind NATs and your
+            // Images within the transfer cap (MAX_IMAGE_BYTES) also go
+            // into the relay caches, so peers behind NATs and your
             // other devices can fetch them later.
             let mime = attachment.mime_type.clone();
             if attachment.kind == AttachmentKind::Image

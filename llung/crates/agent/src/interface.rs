@@ -634,7 +634,7 @@ fn message_to_request(lookup: Option<&MediaLookupFn>, m: &ChatMessage) -> Reques
                 let bytes = lookup.and_then(|f| f(&att.cid));
                 match bytes {
                     Some(bytes)
-                        if bytes.len() <= llung_core::media::image::MAX_IMAGE_BYTES =>
+                        if bytes.len() <= llung_core::media::image::MAX_MODEL_IMAGE_BYTES =>
                     {
                         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                         parts.push(serde_json::json!({
@@ -917,7 +917,7 @@ mod tests {
         let req = message_to_request(Some(&miss), &msg);
         assert!(req.content.as_str().unwrap().contains("[image attached:"));
         // Bytes over the image cap also degrade (never a 5 MB data URL).
-        let big = |_cid: &str| Some(vec![0u8; llung_core::media::image::MAX_IMAGE_BYTES + 1]);
+        let big = |_cid: &str| Some(vec![0u8; llung_core::media::image::MAX_MODEL_IMAGE_BYTES + 1]);
         let req = message_to_request(Some(&big), &msg);
         assert!(req.content.as_str().unwrap().contains("[image attached:"));
     }

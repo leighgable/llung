@@ -64,6 +64,21 @@
       inherit (nixpkgs) lib;
       forAllSystems = lib.genAttrs lib.systems.flakeExposed;
 
+      # GPU backend: "rocm" (AMD) or "cpu" (portable — e.g. an old Intel
+      # ThinkPad). Pure eval can't probe hardware, so packages take an
+      # explicit `backend` arg (see the *-cpu outputs). devShells run
+      # under impure eval (`nix develop`, direnv): LLUNG_GPU wins, else
+      # the amdgpu driver's presence decides. Under pure eval both
+      # probes are empty/false → "cpu".
+      gpuBackendFor =
+        system:
+        let
+          override = builtins.getEnv "LLUNG_GPU";
+        in
+        if override != "" then override
+        else if lib.hasSuffix "linux" system && builtins.pathExists "/sys/module/amdgpu" then "rocm"
+        else "cpu";
+
       workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./.; };
 
       overlay = workspace.mkPyprojectOverlay {
@@ -74,8 +89,10 @@
         root = "$REPO_ROOT";
       };
 
-      pythonSets = forAllSystems (
-        system:
+      # backend: "rocm" → nixpkgs' ROCm torch; "cpu" → plain CPU torch
+      # (Intel / old GPUs: no ROCm stack in the closure).
+      mkPythonSets =
+        system: backend:
         let
           pkgs = import nixpkgs {
             inherit system;
@@ -104,7 +121,7 @@
             };
             torch =
               (hacks.nixpkgsPrebuilt {
-                from = python.pkgs.torchWithRocm;
+                from = if backend == "rocm" then python.pkgs.torchWithRocm else python.pkgs.torch;
                 prev = prev.torch;
               }).overrideAttrs
                 (old: {
@@ -137,8 +154,10 @@
               overlay
               projectOverlay
             ]
-          )
-      );
+          );
+
+      # The ROCm set: existing outputs (python-env, research) keep it.
+      pythonSets = forAllSystems (system: mkPythonSets system "rocm");
 
       # The cad tool's interpreter: build123d (B-rep CAD on OpenCascade),
       # manifold3d + trimesh (mesh booleans for existing STLs) and the
@@ -254,12 +273,12 @@
           );
         };
 
-      # Research harness pieces (Linux + ROCm only). Nix is lazy: nothing
+      # Research harness pieces (Linux; ROCm or CPU torch). Nix is lazy: nothing
       # here — torch, ROCm, triton, prefix — is evaluated or fetched
       # unless a research output (llung-research, the research devShell,
       # torch-python) is actually built.
       researchFor =
-        system:
+        system: backend:
         let
           inherit (sharedFor system) pkgs;
           # Phase 0 research harness: the torch trainer interpreter.
@@ -272,7 +291,7 @@
           # PATH, and `python3` must keep meaning the lean python_tool
           # closure. (A symlink, not a makeWrapper script: the venv
           # finds its pyvenv.cfg via argv[0].)
-          python_torch = pythonSets.${system}.mkVirtualEnv "llung-torch-env" (
+          python_torch = (mkPythonSets system backend).mkVirtualEnv "llung-torch-env" (
             workspace.deps.default // { prefix = [ ]; }
           );
         in
@@ -283,6 +302,7 @@
             ln -s ${python_torch}/bin/python3 $out/bin/torch-python
           '';
           # gfx1150 iGPU; ROCm needs the override to pick its kernels.
+          # Only used when backend == "rocm".
           gfxVersion = "11.5.0";
         };
 
@@ -400,8 +420,9 @@
       #
       #   research = false → lean: no torch, no ROCm in the closure. The
       #     gpu:torch tool reports torch-python missing at call time.
-      #   research = true  → + torch-python (ROCm torch, triton, prefix)
-      #     on the sandbox PATH and the iGPU override in the env.
+      #   research = true  → + torch-python (torch, triton, prefix) on
+      #     the sandbox PATH; backend = "rocm" (default) adds the AMD
+      #     iGPU override, "cpu" keeps the closure ROCm-free (Intel).
       #   cad = true → + cad-python (build123d, ~1 GB); defaults to
       #     `research`. Without it the cad tool reports itself unavailable.
       llungFor =
@@ -409,12 +430,13 @@
         {
           research ? false,
           cad ? research,
+          backend ? "rocm",
         }:
         let
           inherit (sharedFor system) pkgs python_tool;
           inherit (pkgs) lib;
           unwrapped = llungUnwrappedFor system;
-          rs = researchFor system;
+          rs = researchFor system backend;
           # What the agent sandboxes run: resolved from PATH at run time
           # (agent/src/sandbox/closure.rs). Pinning them here makes the
           # sandbox a hermetic store closure even when the app runs
@@ -449,7 +471,7 @@
           wrapArgs = [
             "--prefix PATH : ${lib.makeBinPath sandboxRuntime}"
           ]
-          ++ lib.optionals research [
+          ++ lib.optionals (research && backend == "rocm") [
             # repl.rs forwards this into the GPU sandbox; --set-default
             # so a different GPU can override it from the environment.
             "--set-default HSA_OVERRIDE_GFX_VERSION ${rs.gfxVersion}"
@@ -478,7 +500,7 @@
               + lib.optionalString research " (+ torch research harness)"
               + lib.optionalString cad " (+ cad tool)";
             mainProgram = "llung";
-            platforms = if research then [ "x86_64-linux" ] else lib.platforms.linux;
+            platforms = if research && backend == "rocm" then [ "x86_64-linux" ] else lib.platforms.linux;
           };
         };
     in
@@ -519,10 +541,11 @@
             packages = appPackages;
           };
 
-          research =
+          researchShellFor =
+            backend:
             let
-              rs = researchFor system;
-              pythonSet = pythonSets.${system}.overrideScope editableOverlay;
+              rs = researchFor system backend;
+              pythonSet = (mkPythonSets system backend).overrideScope editableOverlay;
               virtualenv = pythonSet.mkVirtualEnv "llung-dev-env" (workspace.deps.all // { prefix = [ ]; });
               rocmEnv = pkgs.symlinkJoin {
                 name = "rocm-combined";
@@ -534,15 +557,20 @@
                   rocminfo # Useful for verifying ROCm detection
                 ];
               };
+              # ROCm build targets the gfx1150 iGPU; elsewhere plain CPU
+              # llama-cpp (swap for llama-cpp-vulkan on Vulkan-capable
+              # Intel iGPUs — Haswell+).
               llama-cpp-gpu =
-                (llama-cpp.packages.${system}.rocm.override { useWebUi = false; }).overrideAttrs
-                  (old: {
-                    webui = null;
-                    cmakeFlags = (old.cmakeFlags or [ ]) ++ [
-                      "-DAMDGPU_TARGETS=gfx1150"
-                      "-DGPU_TARGETS=gfx1150"
-                    ];
-                  });
+                if backend == "rocm" then
+                  (llama-cpp.packages.${system}.rocm.override { useWebUi = false; }).overrideAttrs
+                    (old: {
+                      webui = null;
+                      cmakeFlags = (old.cmakeFlags or [ ]) ++ [
+                        "-DAMDGPU_TARGETS=gfx1150"
+                        "-DGPU_TARGETS=gfx1150"
+                      ];
+                    })
+                else pkgs.llama-cpp;
               # llama-cpp-gpu = pkgs.llama-cpp.override {
               #   rocmSupport = true;
               #   rocmGpuTargets = [ "gfx1150" ];
@@ -551,11 +579,10 @@
             in
             mkShell {
               buildInputs = appInputs ++ [
-                rocmEnv
                 pkgs.vulkan-tools
                 pkgs.clinfo # Useful for verifying GPU detection
                 pkgs.ocl-icd # OpenCL loader
-              ];
+              ] ++ lib.optionals (backend == "rocm") [ rocmEnv ];
               packages = appPackages ++ [
                 virtualenv
                 rs.torch-interp
@@ -570,28 +597,38 @@
               shellHook = ''
                 unset PYTHONPATH
                 export REPO_ROOT=$(git rev-parse --show-toplevel)
+                export LD_LIBRARY_PATH=${pkgs.ocl-icd}/lib:$LD_LIBRARY_PATH
+                # Triton: persist autotune results (prefix kernels re-tune
+                # for minutes per process otherwise); keep fp fusion on.
+                export TRITON_CACHE_AUTOTUNING=1
+                export TRITON_DEFAULT_FP_FUSION=1
+              ''
+              + lib.optionalString (backend == "rocm") ''
                 # Ensure HIP can find the ROCm path if you use the HIP backend
                 export HIP_PATH=${pkgs.rocmPackages.clr}
                 # Tell the OpenCL loader where to find the AMD ICD
                 export OCL_ICD_VENDORS=${pkgs.rocmPackages.clr.icd}/etc/OpenCL/vendors
                 # Ensure libraries can find OpenCL and ROCm at runtime
-                export LD_LIBRARY_PATH=${pkgs.ocl-icd}/lib:${rocmEnv}/lib:$LD_LIBRARY_PATH
+                export LD_LIBRARY_PATH=${rocmEnv}/lib:$LD_LIBRARY_PATH
                 export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
                 export HSA_OVERRIDE_GFX_VERSION="${rs.gfxVersion}"
-                # Triton: persist autotune results (prefix kernels re-tune
-                # for minutes per process otherwise); keep fp fusion on.
-                export TRITON_CACHE_AUTOTUNING=1
-                export TRITON_DEFAULT_FP_FUSION=1
               '';
             };
+          research = researchShellFor "rocm";
+          research-cpu = researchShellFor "cpu";
         in
         {
           inherit app;
-          # `use flake` (.envrc) picks default: the full research shell
-          # where ROCm exists, the lean app shell elsewhere (macOS).
-          default = if pkgs.stdenv.hostPlatform.isLinux then research else app;
+          # `use flake` (.envrc) picks default: on Linux the research
+          # shell for the detected backend (LLUNG_GPU / amdgpu probe;
+          # impure eval), the lean app shell elsewhere (macOS).
+          default =
+            if pkgs.stdenv.hostPlatform.isLinux then
+              researchShellFor (gpuBackendFor system)
+            else
+              app;
         }
-        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit research; }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit research research-cpu; }
       );
 
       # Plan C5: `services.llung-host` — the always-on headless host as a
@@ -663,11 +700,14 @@
         # packages.${system}.default). Lean: no torch.
         default = llungFor system { };
         llung = llungFor system { };
-        # `nix run .#llung-research`: + the torch research harness.
+        # `nix run .#llung-research`: + the torch research harness (ROCm).
         llung-research = llungFor system { research = true; };
+        # CPU-torch variant: any Linux box (old Intel ThinkPad etc.).
+        llung-research-cpu = llungFor system { research = true; backend = "cpu"; };
         llung-unwrapped = llungUnwrappedFor system;
         # The trainer interpreter on its own (`nix shell .#torch-python`).
-        torch-python = (researchFor system).torch-interp;
+        torch-python = (researchFor system "rocm").torch-interp;
+        torch-python-cpu = (researchFor system "cpu").torch-interp;
         # `nix run .#llung-cad`: lean app + the cad tool (no torch).
         llung-cad = llungFor system { cad = true; };
         # The cad interpreter on its own (`nix shell .#cad-python`).
@@ -676,6 +716,7 @@
         llung-pdf = llungPdfFor system;
         # The python research env that used to be `default`.
         python-env = pythonSets.${system}.mkVirtualEnv "llung-env" workspace.deps.default;
+        python-env-cpu = (mkPythonSets system "cpu").mkVirtualEnv "llung-env" workspace.deps.default;
       });
     };
 }

@@ -1857,8 +1857,8 @@ async fn pdf_view_tool(
     let args: PdfViewArgs = serde_json::from_slice(arguments)
         .map_err(|e| format!("pdf_view: arguments must be JSON with 'path' and 'pages': {e}"))?;
     let places = ctx.places.clone();
-    // Fits a model attachment (MAX_IMAGE_BYTES), with headroom.
-    let budget = llung_core::media::image::MAX_IMAGE_BYTES * 95 / 100;
+    // Fits a model attachment (MAX_MODEL_IMAGE_BYTES), with headroom.
+    let budget = llung_core::media::image::MAX_MODEL_IMAGE_BYTES * 95 / 100;
     let r = crate::sandbox::pdf::render(&args.path, &args.pages, args.dpi, budget, &places).await?;
     let runs = places.runs_ready().map_err(|e| format!("pdf_view: {e}"))?;
     let stem: String = r

@@ -4,8 +4,10 @@
 // protocol shared by every node and the relay. Scope is deliberately
 // narrow — PEER AVATARS and MESSAGE IMAGE ATTACHMENTS:
 //
-// - Blobs are small (MAX_IMAGE_BYTES). Anything bigger travels by other
-//   means later; the relay is a €5 VPS, not a CDN.
+// - Blobs are bounded (MAX_IMAGE_BYTES, 8 MiB — real photos, not just
+//   avatars). Anything bigger travels by other means later; the relay
+//   is a €5 VPS, not a CDN. Model attachments keep the smaller
+//   MAX_MODEL_IMAGE_BYTES cap (vision APIs reject big data URLs).
 // - Puts are validated (size cap, sha256(cid) == data, image/* only) on
 //   BOTH sides, so a junk-spewing peer can't fill the store.
 // - `Put` is an upload to whoever serves it (relay cache, or a peer that
@@ -16,8 +18,27 @@ use sha2::{Digest, Sha256};
 
 /// libp2p stream protocol for image transfer.
 pub const IMAGE_PROTOCOL: &str = "/llung/img/1.0.0";
-/// Hard cap per image (avatars and inline message images only).
-pub const MAX_IMAGE_BYTES: usize = 512 * 1024;
+/// Hard cap per transferred image (attachments + avatars). Shared by
+/// every node AND the relay — both sides validate against it, so it
+/// can only change with a coordinated rebuild.
+pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// What a model backend accepts as an inline image attachment. Kept
+/// separate from the transfer cap: Anthropic et al. reject multi-MB
+/// base64 data URLs even though the p2p transfer carries them fine.
+pub const MAX_MODEL_IMAGE_BYTES: usize = 512 * 1024;
+/// Codec bound for the image protocol: payload + cid/mime/CBOR
+/// headroom. Explicit on BOTH sides — the cbor defaults (1 MiB req /
+/// 10 MiB resp) would silently cut larger puts.
+pub const IMAGE_WIRE_MAX: u64 = MAX_IMAGE_BYTES as u64 + 64 * 1024;
+
+/// The cbor codec every image behaviour (client AND relay) must use,
+/// so request/response size limits match the validated payload cap.
+pub fn image_codec()
+-> libp2p::request_response::cbor::codec::Codec<ImageRequest, ImageResponse> {
+    libp2p::request_response::cbor::codec::Codec::default()
+        .set_request_size_maximum(IMAGE_WIRE_MAX)
+        .set_response_size_maximum(IMAGE_WIRE_MAX)
+}
 /// identify agent_version a relay server advertises; clients use it to
 /// pick whom to cache images on / fetch images from.
 pub const RELAY_AGENT_VERSION: &str = "/llung/relay/1.0.0";

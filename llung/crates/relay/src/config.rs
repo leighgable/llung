@@ -17,6 +17,10 @@ pub struct RelayConfig {
     pub db_path: PathBuf,
     /// Maximum cached images; oldest-expiring evicted past this.
     pub max_images: usize,
+    /// Total image bytes cached; oldest-expiring evicted past this.
+    /// The count cap alone is not a disk guard once images are MiB-scale
+    /// (4096 × 8 MiB = 32 GiB on a €5 VPS). Default 2 GiB.
+    pub max_total_bytes: usize,
     /// How long a cached image lives without being re-put.
     pub image_ttl: Duration,
     /// Circuit relay v2 limits (per server / per peer).
@@ -108,6 +112,7 @@ impl RelayConfig {
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| dir.join("images.db")),
             max_images: env_usize("LLUNG_RELAY_MAX_IMAGES", 4096),
+            max_total_bytes: env_usize("LLUNG_RELAY_MAX_TOTAL_MB", 2048) * 1024 * 1024,
             image_ttl: env_secs("LLUNG_RELAY_IMAGE_TTL_SECS", 30 * 24 * 3600),
             max_reservations: env_usize("LLUNG_RELAY_MAX_RESERVATIONS", 512),
             max_circuits_per_peer: env_usize("LLUNG_RELAY_MAX_CIRCUITS_PER_PEER", 8),
@@ -139,6 +144,7 @@ mod tests {
         let cfg = RelayConfig::from_env();
         assert!(cfg.port > 0);
         assert!(cfg.max_images > 0);
+        assert!(cfg.max_total_bytes > 0);
         assert!(cfg.image_ttl.as_secs() > 0);
         assert!(cfg.max_puts_per_peer > 0);
         // Plan C4: the defaults must carry a REAL session, not libp2p's

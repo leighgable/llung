@@ -147,7 +147,8 @@ pub fn build_swarm_with_agent_version(
                 )],
                 ReqResConfig::default(),
             );
-            let image_transfer = ImageTransferBehaviour::new(
+            let image_transfer = ImageTransferBehaviour::with_codec(
+                crate::media::image::image_codec(),
                 [(
                     StreamProtocol::new(crate::media::image::IMAGE_PROTOCOL),
                     ProtocolSupport::Full,

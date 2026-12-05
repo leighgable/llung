@@ -50,6 +50,21 @@ struct RelayServerBehaviour {
 fn load_or_create_key(path: &std::path::Path) -> Result<Keypair, Box<dyn Error>> {
     if let Ok(bytes) = std::fs::read(path) {
         if let Ok(keypair) = Keypair::from_protobuf_encoding(&bytes) {
+            // Keys written by older versions honor the umask (0644);
+            // tighten them in place.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(path) {
+                    if meta.permissions().mode() & 0o077 != 0 {
+                        tracing::warn!("relay key was group/other-readable; chmod 600");
+                        let _ = std::fs::set_permissions(
+                            path,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
+                }
+            }
             return Ok(keypair);
         }
         tracing::warn!("key file at {} is unreadable; generating a new one", path.display());
@@ -58,9 +73,24 @@ fn load_or_create_key(path: &std::path::Path) -> Result<Keypair, Box<dyn Error>>
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, keypair.to_protobuf_encoding()?)?;
+    write_key_private(path, &keypair.to_protobuf_encoding()?)?;
     tracing::info!("new relay key written to {}", path.display());
     Ok(keypair)
+}
+
+/// The identity key is the relay's PeerId: world-readable (umask 0644)
+/// means any local user can impersonate the relay. Write 0600 via a
+/// temp file + rename so a crash mid-write can't truncate the key.
+fn write_key_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
+    let tmp = path.with_extension("pb.tmp");
+    std::fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 #[tokio::main]
@@ -77,7 +107,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let local_peer_id = PeerId::from(keypair.public());
     tracing::info!(%local_peer_id, port = config.port, "llung relay starting");
 
-    let mut store = ImageStore::open(&config.db_path, config.max_images, config.image_ttl)?;
+    let mut store = ImageStore::open(
+        &config.db_path,
+        config.max_images,
+        config.image_ttl,
+        config.max_total_bytes,
+    )?;
     tracing::info!(images = store.len(), db = %config.db_path.display(), "image cache open");
 
     let mut swarm = SwarmBuilder::with_existing_identity(keypair)
@@ -115,7 +150,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     .with_agent_version(RELAY_AGENT_VERSION.to_string()),
             );
 
-            let image_transfer = ImageBehaviour::new(
+            // Explicit codec limits matched to the validated payload
+            // cap — the cbor defaults (1 MiB req) would cut large puts.
+            let image_transfer = ImageBehaviour::with_codec(
+                llung_core::media::image::image_codec(),
                 [(
                     StreamProtocol::new(llung_core::media::image::IMAGE_PROTOCOL),
                     ProtocolSupport::Full,
@@ -207,10 +245,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     // ours from what peers observe, canonicalized to the
                     // configured port so per-connection source ports
                     // don't pollute the set.
-                    if let Some(addr) = canonicalize_observed(&info.observed_addr, config.port) {
-                        if external_addrs.insert(addr.clone()) {
-                            tracing::info!(%addr, "external address learned via identify");
-                            swarm.add_external_address(addr);
+                    // observed_addr is PEER-ASSERTED: a malicious peer
+                    // can claim any IP and poison the addresses handed
+                    // out in reservations (circuit redirection / DoS).
+                    // Operator-declared announce addrs therefore disable
+                    // learning entirely; learning stays only for the
+                    // zero-config NAT dev case.
+                    if config.announce_addrs.is_empty() {
+                        if let Some(addr) = canonicalize_observed(&info.observed_addr, config.port) {
+                            if external_addrs.insert(addr.clone()) {
+                                tracing::info!(%addr, "external address learned via identify");
+                                swarm.add_external_address(addr);
+                            }
                         }
                     }
                 }
