@@ -37,6 +37,7 @@ class NextLatCfg:
     eprop_lr: float = 2e-4        # e-prop learning rate
     kl_weight: float = 0.5        # KL vs trajectory loss balance
     halt_threshold: float = 0.02  # relative velocity threshold for halting
+    inject: bool = False          # fold NextLat draft into the latent feedback token
 
 
 class NextLatMuxHead(nn.Module):
@@ -101,7 +102,7 @@ class NextLatMuxHead(nn.Module):
     def forward(
         self,
         h_loops: torch.Tensor,       # (B, R, d_model) states across R reasoning loops
-        latent_embeds: torch.Tensor, # (B, d_model) latent action embeddings (mean over steps)
+        latent_embeds: torch.Tensor, # (B, d_model) global action OR (B, R, d_model) per-step latents
         lm_head: nn.Module,          # Shared Transformer unembedding head (d_model -> V)
         slot_weights: torch.Tensor = None,  # Optional (B, W) MUX superposition weights
         return_metrics: bool = False, # Return (loss, metrics_dict) instead of just loss
@@ -134,6 +135,13 @@ class NextLatMuxHead(nn.Module):
         with torch.amp.autocast("cuda", enabled=False):
             h_f32 = h_loops.float()
             act_f32 = latent_embeds.float()
+            act_per_step = act_f32.dim() == 3
+            if act_per_step:
+                if act_f32.size(1) < R:
+                    pad = act_f32[:, -1:].repeat(1, R - act_f32.size(1), 1)
+                    act_f32 = torch.cat([act_f32, pad], dim=1)
+                else:
+                    act_f32 = act_f32[:, :R]
             
             z_r = torch.zeros(B, self.k_latent, device=device, dtype=torch.float32)
             elig_trace = torch.zeros(B, self.k_latent, self.k_latent, device=device, dtype=torch.float32)
@@ -142,7 +150,8 @@ class NextLatMuxHead(nn.Module):
             total_kl_loss = 0.0
             
             for r in range(R - 1):
-                z_enc = self.encode(h_f32[:, r], act_f32)
+                act_r = act_f32[:, r] if act_per_step else act_f32
+                z_enc = self.encode(h_f32[:, r], act_r)
                 g_z = self.grad_U(z_r)
                 
                 # Anisotropic drift step (clone: the e-prop update mutates self.D in-place;
@@ -203,6 +212,51 @@ class NextLatMuxHead(nn.Module):
             return loss, metrics
         return loss
     
+    def predict_next(
+        self,
+        h_r: torch.Tensor,          # (B, d_model) current loop hidden state
+        latent_emb: torch.Tensor,   # (B, d_model) latent feedback token
+        z_r: torch.Tensor = None,   # (B, k_latent) previous cortical state
+    ):
+        """One drift-diffusion step; returns (z_next, h_hat_next)."""
+        with torch.amp.autocast("cuda", enabled=False):
+            h_f32 = h_r.float()
+            act_f32 = latent_emb.float()
+            if z_r is None:
+                z_prev = torch.zeros(h_f32.shape[0], self.k_latent, device=h_r.device, dtype=torch.float32)
+            else:
+                z_prev = z_r.float()
+
+            z_enc = self.encode(h_f32, act_f32)
+            g_z = self.grad_U(z_prev)
+            D_local = self.D.clone()
+            z_next = z_prev + self.dt * (-(g_z @ D_local.T) + z_enc)
+            h_hat_next = self.readout(z_next)
+
+        return z_next, h_hat_next
+
+    def step(
+        self,
+        h_r: torch.Tensor,
+        latent_emb: torch.Tensor,
+        z_r: torch.Tensor = None,
+        halt_threshold: float = 0.02,
+    ):
+        """predict_next plus relative velocity / halt flag."""
+        with torch.amp.autocast("cuda", enabled=False):
+            h_f32 = h_r.float()
+            if z_r is None:
+                z_prev = torch.zeros(h_f32.shape[0], self.k_latent, device=h_r.device, dtype=torch.float32)
+            else:
+                z_prev = z_r.float()
+
+        z_next, h_hat_next = self.predict_next(h_r, latent_emb, z_prev)
+        rel_velocity = (z_next - z_prev).norm(dim=-1) / (
+            self.dt * (z_prev.norm(dim=-1) + 1e-5)
+        )
+        should_halt = (rel_velocity < halt_threshold).all().item()
+        return z_next, h_hat_next, rel_velocity, should_halt
+
     @torch.no_grad()
     def check_halt(
         self,

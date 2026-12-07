@@ -63,6 +63,19 @@ from residual import Residual, make_residual  # SWAP: residual stream designs
 from next_latent_mux import NextLatCfg, make_nextlat_head  # NextLat auxiliary head
 
 
+class RMSNorm(nn.Module):
+    """RMS normalization used on the NextLat inject path (scale-free draft)."""
+
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms = x.float().pow(2).mean(-1, keepdim=True).add(self.eps).rsqrt()
+        return (x.float() * rms).to(x.dtype) * self.weight
+
+
 @dataclass
 class Cfg:
     vocab_size: int = 32000
@@ -391,6 +404,15 @@ class LatentLM(nn.Module):
         )
         # NextLat auxiliary head for loop dynamics supervision + early halting
         self.nextlat_head = make_nextlat_head(cfg.d_model, cfg.nextlat)
+        # NextLat predictive residual injection: zero-init so the warm start is
+        # exactly the backbone behaviour (feedback scale is fragile, see feedback.py)
+        self.nextlat_inject = None
+        if self.nextlat_head is not None and cfg.nextlat.inject:
+            # RMS-norm the draft before the zero-init gate so the injected
+            # direction, not the draft's raw norm, drives the latent step.
+            self.nextlat_inject_norm = RMSNorm(cfg.d_model)
+            self.nextlat_inject = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+            nn.init.zeros_(self.nextlat_inject.weight)
 
     def prefix_length(self, q_ids: torch.Tensor) -> int:
         """The always-visible prefix: ``cfg.prefix_length`` or the question."""
@@ -518,6 +540,7 @@ class LatentLM(nn.Module):
         q_emb = self.tok_emb(q_ids)
         tail = torch.cat([self._eot(q_ids), self.tok_emb(answer_ids)[:, :-1]], dim=1)
         latents, sources = [], []
+        z_nl = None  # NextLat cortical state for predictive injection
         if use_cache:
             from transformers import DynamicCache
 
@@ -528,6 +551,10 @@ class LatentLM(nn.Module):
                 with torch.set_grad_enabled(grad_on and k >= first_grad):  # LOOP: truncation
                     sources.append(h[:, -1])
                     x = self.to_latent(h[:, -1])               # new latent token
+                    if self.nextlat_inject is not None:        # predictive residual injection
+                        z_nl, h_hat = self.nextlat_head.predict_next(h[:, -1], x, z_nl)
+                        x = x + self.nextlat_inject(self.nextlat_inject_norm(h_hat.to(x.dtype)))
+                        z_nl = z_nl.detach()
                     # Phase 2: normalize then inject step embedding to break fixed-point
                     if self.cfg.step_emb_scale > 0:
                         x = F.normalize(x, p=2, dim=-1) * x.norm(dim=-1, keepdim=True).mean()
@@ -543,6 +570,10 @@ class LatentLM(nn.Module):
                 h = self.trunk(embeds, P)                  # recurrently applied
                 sources.append(h[:, -1])
                 x = self.to_latent(h[:, -1])               # new latent token
+                if self.nextlat_inject is not None:        # predictive residual injection
+                    z_nl, h_hat = self.nextlat_head.predict_next(h[:, -1], x, z_nl)
+                    x = x + self.nextlat_inject(self.nextlat_inject_norm(h_hat.to(x.dtype)))
+                    z_nl = z_nl.detach()
                 # Phase 2: normalize then inject step embedding to break fixed-point
                 if self.cfg.step_emb_scale > 0:
                     x = F.normalize(x, p=2, dim=-1) * x.norm(dim=-1, keepdim=True).mean()
@@ -646,12 +677,11 @@ class LatentLM(nn.Module):
         nextlat_metrics = {}
         if self.nextlat_head is not None and self.training:
             # sources: [B, K, D] - hidden states that produced each latent
-            # latents: [B, K, D] - the latent embeddings fed back
-            # Use mean latent as the "action" signal (mux superposition)
-            mean_latent = latents.mean(dim=1)  # [B, D]
+            # latents: [B, K, D] - per-step action signal (honest conditioning:
+            # the mean over all K steps is the same blur at every r)
             l_nextlat, nextlat_metrics = self.nextlat_head(
                 h_loops=sources,
-                latent_embeds=mean_latent,
+                latent_embeds=latents,
                 lm_head=self.lm_head,
                 return_metrics=True,
             )
@@ -688,16 +718,19 @@ class LatentLM(nn.Module):
                 cache = DynamicCache()
         h = self.trunk(self.tok_emb(q_ids), P, cache)
         K = int(n_latents if n_latents is not None else self.cfg.n_latents)
-        z_r = None  # NextLat cortical state for early halting
+        z_r = None  # NextLat cortical state (early halting + predictive injection)
         for k in range(K):
             x = self.to_latent(h[:, -1])
-            # NextLat early halting: check if latent dynamics have converged
-            if self.nextlat_head is not None and k > 0:
-                z_r, rel_vel, should_halt = self.nextlat_head.check_halt(
+            if self.nextlat_head is not None:
+                z_r, h_hat, rel_vel, should_halt = self.nextlat_head.step(
                     h[:, -1], x, z_r, halt_threshold=self.cfg.nextlat.halt_threshold
                 )
-                if should_halt:
-                    break  # Early exit - reasoning has converged
+                if self.nextlat_inject is not None:  # predictive residual injection
+                    x = x + self.nextlat_inject(self.nextlat_inject_norm(h_hat.to(x.dtype)))
+                if k > 0 and should_halt:
+                    # halt-with-substitution: the converged draft still enters the stream
+                    h = self.trunk(x.unsqueeze(1), P, cache)
+                    break
             h = self.trunk(x.unsqueeze(1), P, cache)
         h = self.trunk(self._eot(q_ids), P, cache)
         out = []

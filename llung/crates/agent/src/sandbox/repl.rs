@@ -45,6 +45,16 @@ const MAX_TORCH_TIMEOUT_SECS: u64 = 900;
 /// matplotlib's font cache.
 const MAX_CAD_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_CAD_TIMEOUT_SECS: u64 = 120;
+/// Abandoned-evaluation watchdog: `/stop` or the turn timeout DROPS
+/// the evaluate future, which takes its per-evaluation timeout down
+/// with it — without the watchdog the orphaned interpreter would spin
+/// at 100% CPU until something called the same session again (maybe
+/// never). Each evaluation spawns a task that sleeps until the same
+/// deadline and, if the evaluation still runs (its `eval_done` flag is
+/// unset), SIGKILLs the process group — idempotent with the in-await
+/// timeout kill — and drops the session from the table. The flag is
+/// set under the manager lock when the evaluation returns, so the
+/// watchdog can never mistake a finished one for an orphan.
 /// Run before the first input of every cad session (`python -i -c`):
 /// a headless matplotlib with a persistent cache in the runs dir, then
 /// build123d and the llung_cad helpers in the namespace.
@@ -570,7 +580,14 @@ pub struct ReplSession {
     /// in means that evaluation's future was DROPPED (the turn was
     /// stopped or timed out): the interpreter may still be running it
     /// and its sentinel would answer the next input — restart instead.
+    /// The watchdog kills such an orphan at the deadline and removes
+    /// it from the table, so this restart path is a fallback.
     in_flight: bool,
+    /// Cleared while an evaluation runs, set when it returns — under
+    /// the manager lock, so the watchdog (which reads it at the
+    /// deadline) can tell "still running" from "finished" without
+    /// touching the session. Shared with the watchdog by `Arc`.
+    eval_done: Arc<std::sync::atomic::AtomicBool>,
     /// The python input runner ([`PY_RUNNER`]) is defined in this session.
     runner_defined: bool,
     /// `Places::generation` the mounts were built from. A session from
@@ -764,6 +781,7 @@ impl ReplSession {
             prompt: config.prompt,
             dead: false,
             in_flight: false,
+            eval_done: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             runner_defined: false,
             generation: places.generation,
         })
@@ -888,19 +906,75 @@ impl ReplSession {
         }
     }
 
-    /// Kill the whole interpreter process group. `bwrap --new-session`
-    /// makes the sandboxed command a group leader (pgid == pid), so one
-    /// signal takes down the interpreter AND anything it spawned.
+    /// Kill the sandbox behind this session and reap the supervisor.
     async fn kill(&mut self) {
         if let Some(pid) = self.child.id() {
-            // SAFETY: kill(2) with a negative pid signals the process
-            // group; the pid comes from a live child we own.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
+            kill_sandbox_tree(pid);
         }
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
+    }
+}
+
+/// The process group `pid` belongs to, via /proc (None if it exited).
+fn process_group_of(pid: i32) -> Option<i32> {
+    // /proc/<pid>/stat: "pid (comm) state ppid pgrp ..." — comm may
+    // contain spaces/parens, so parse only after the LAST ')'.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit(')').next()?;
+    let mut fields = rest.split_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    fields.next()?.parse().ok()
+}
+
+/// Direct children of `pid`, via /proc (empty if it exited or the
+/// kernel hides children of other namespaces' processes).
+fn children_of(pid: i32) -> Vec<i32> {
+    std::fs::read_to_string(format!("/proc/{pid}/children"))
+        .map(|s| {
+            s.split_whitespace()
+                .flat_map(|p| p.parse())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Kill the sandbox a session child spawned. bubblewrap RE-FORKS: the
+/// pid tokio gave us is a short-lived supervisor, while the sandboxed
+/// processes (bubblewrap's in-namespace monitor, the interpreter, and
+/// anything the interpreter spawned) live in a DIFFERENT process group
+/// led by a descendant — `kill(-pid)` signals a group that does not
+/// exist (verified against /proc). So: walk the descendant tree and
+/// group-kill every descendant that leads its own group (bubblewrap's
+/// monitor is a `--new-session` leader), then SIGKILL the supervisor
+/// itself, whose death triggers bubblewrap's `--die-with-parent` for
+/// whatever escaped the group signals.
+fn kill_sandbox_tree(child_pid: u32) {
+    fn collect(pid: i32, out: &mut Vec<i32>, depth: usize) {
+        if depth == 0 {
+            return;
+        }
+        for child in children_of(pid) {
+            out.push(child);
+            collect(child, out, depth - 1);
+        }
+    }
+    let mut descendants = Vec::new();
+    collect(child_pid as i32, &mut descendants, 4);
+    for &pid in &descendants {
+        // SAFETY: kill(2); pids come from a live tree we own.
+        unsafe {
+            if process_group_of(pid) == Some(pid) {
+                libc::kill(-pid, libc::SIGKILL);
+            } else {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+    // SAFETY: kill(2); the pid is our own (re)spawned child.
+    unsafe {
+        libc::kill(child_pid as i32, libc::SIGKILL);
     }
 }
 
@@ -933,6 +1007,8 @@ static MANAGER: OnceLock<Mutex<ReplManager>> = OnceLock::new();
 pub fn manager() -> &'static Mutex<ReplManager> {
     MANAGER.get_or_init(|| Mutex::new(ReplManager::default()))
 }
+
+
 
 impl ReplManager {
     /// Evaluate `args.input` in the session named by `args.session`
@@ -997,7 +1073,57 @@ impl ReplManager {
                 .clamp(1, config.max_timeout_secs),
         );
         let session = self.sessions.get_mut(&key).expect("just inserted");
+        // Abandoned-evaluation watchdog: if this turn is stopped (/stop,
+        // turn timeout) while the evaluation runs, the await below is
+        // dropped and its own deadline dies with it — the orphaned
+        // interpreter would spin forever. This task outlives the drop:
+        // at the same deadline it kills the process group unless the
+        // evaluation already finished (idempotent with the in-await
+        // timeout kill), then drops the orphan from the table.
+        session
+            .eval_done
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let flag = session.eval_done.clone();
+        let supervisor_pid = session.child.id();
+        let watchdog_key = key.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            tracing::warn!(session = %watchdog_key, "repl: killing abandoned evaluation");
+            if let Some(pid) = supervisor_pid {
+                kill_sandbox_tree(pid);
+            }
+            // Drop the orphan from the table so the session key frees
+            // up, reaping the supervisor. The flag/`in_flight` identity
+            // check guards against touching a session rebuilt since
+            // (same key, new interpreter). Retry the lock: a long
+            // evaluation elsewhere must not leave the killed orphan in
+            // the table.
+            for _ in 0..40 {
+                if let Ok(mut mgr) = manager().try_lock() {
+                    match mgr.sessions.remove(&watchdog_key) {
+                        Some(mut stale)
+                            if Arc::ptr_eq(&stale.eval_done, &flag) && stale.in_flight =>
+                        {
+                            stale.kill().await;
+                        }
+                        // Finished or rebuilt since: put it back.
+                        Some(stale) => {
+                            mgr.sessions.insert(watchdog_key.clone(), stale);
+                        }
+                        None => {}
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
         let result = session.evaluate(&args.input, timeout).await;
+        session
+            .eval_done
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if session.dead {
             self.sessions.remove(&key);
         }
@@ -1351,6 +1477,105 @@ done
             .await
             .kill_session("test-python:python")
             .await;
+    }
+
+    /// What `/stop` and the turn timeout do to a running evaluation —
+    /// drop its future — must not orphan the interpreter: the watchdog
+    /// kills it at the deadline even when the session is never called
+    /// again. (Field bug: an abandoned session spun at 100% CPU until
+    /// the app was killed by hand.) Asserts on the process group, not
+    /// the session table: the group check needs no manager lock, which
+    /// a long evaluation elsewhere can hold for minutes.
+    #[tokio::test]
+    async fn abandoned_evaluation_is_reaped_when_available() {
+        if skip_without_bwrap() || closure::which("python3").is_none() {
+            eprintln!("python3 not on PATH; skipping");
+            return;
+        }
+        // Sandbox processes busy-looping on the CPU: our `while True`
+        // interpreter burns user time, idle ones (other tests'
+        // sessions) do not. Identifying the spinner by cmdline + CPU
+        // time needs no manager lock and is immune to zombie state
+        // (a killed spinner is reaped by init, not by us).
+        fn spinners() -> Vec<i32> {
+            let mut out = Vec::new();
+            for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                    continue;
+                };
+                let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+                    continue;
+                };
+                let cmd = String::from_utf8_lossy(&cmdline);
+                if !cmd.contains("python3\0-i\0-q\0-B") {
+                    continue;
+                }
+                // utime ticks: field 14 of stat, i.e. index 11 after
+                // "pid (comm)".
+                let stat =
+                    std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+                let utime: u64 = stat
+                    .rsplit(')')
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .nth(11)
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or(0);
+                if utime >= 100 {
+                    out.push(pid);
+                }
+            }
+            out
+        }
+        let config = SessionConfig::for_interp(Interp::Python, Backend::C).unwrap();
+        let args = ReplArgs {
+            interp: "python".into(),
+            input: "while True:\n    pass".into(),
+            session: Some("reap-me".into()),
+            // Long enough that the abort below lands while the
+            // evaluation runs; the watchdog fires at this deadline.
+            timeout_secs: Some(10),
+            backend: None,
+        };
+        let agent = "test-reaper";
+        let handle = tokio::spawn(async move {
+            manager()
+                .lock()
+                .await
+                .evaluate(agent, &config, &args)
+                .await
+        });
+        // A session lives entirely inside one manager-lock-held
+        // evaluate call, so it cannot be observed from outside while
+        // this turn runs — time, not the map, tells us the interpreter
+        // is up and spinning.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let spinners_before = spinners();
+        if spinners_before.is_empty() {
+            handle.abort();
+            let _ = handle.await;
+            eprintln!("spinner never observed (slow sandbox start); skipping");
+            return;
+        }
+        handle.abort(); // == AgentCommand::Stop dropping the turn
+        let _ = handle.await;
+        // The watchdog must take the abandoned sandbox down at the
+        // deadline even though nobody awaits the evaluation anymore.
+        let mut reaped = false;
+        for _ in 0..300 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+            if spinners_before.iter().all(|&p| !alive(p)) {
+                reaped = true;
+                break;
+            }
+        }
+        assert!(
+            reaped,
+            "watchdog must kill the abandoned evaluation's sandbox (spinners {:?})",
+            spinners_before
+        );
     }
 
     /// Inputs run as whole modules: a dedented line straight after a

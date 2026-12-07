@@ -197,7 +197,7 @@ pub const BASH_TOOL_SCHEMA: &str = r#"
 pub const REPL_TOOL_SCHEMA: &str = r#"
 {
     "name": "repl",
-    "description": "Evaluate code in a stateful REPL session (python, chibi-scheme, futhark, torus) that persists across calls. Use for multi-step calculations, prototyping, or data exploration. torus is a chibi-scheme gridworld: navigate a toroidal grid and solve programming challenges with s-expressions — (help) lists commands.",
+    "description": "Evaluate code in a stateful REPL session (python, chibi-scheme, futhark, torus) that persists across calls. Use for multi-step calculations, prototyping, data analysis and plotting — the python session has numpy, pandas, scipy, matplotlib and plotly (save figures with plt.savefig under $LLUNG_RUNS_DIR, then publish with show_image). torus is a chibi-scheme gridworld: navigate a toroidal grid and solve programming challenges with s-expressions — (help) lists commands.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -219,7 +219,7 @@ pub const REPL_TOOL_SCHEMA: &str = r#"
 pub const GPU_TORCH_TOOL_SCHEMA: &str = r#"
 {
     "name": "gpu:torch",
-    "description": "Evaluate code in a stateful PyTorch REPL session with GPU (ROCm) access that persists across calls. Use for tensor math, model prototyping, and ML experiments. Requires the gpu:torch grant — the operator may need to approve the first call.",
+    "description": "Evaluate code in a stateful PyTorch REPL session with GPU (ROCm) access that persists across calls. Use for tensor math, model training, and ML experiments. Do NOT use it for plotting or metric analysis — the repl tool's lean python has numpy/pandas/matplotlib/plotly and no GPU-sandbox cost; write metrics to the runs dir during training, then analyze and plot from the repl tool. Requires the gpu:torch grant — the operator may need to approve the first call.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -484,7 +484,10 @@ pub fn tool_catalog() -> &'static [ToolSpec] {
                      definitions survive between calls. args: interp (python|chibi-scheme|futhark|torus), \
                      input (code to run this turn), session (optional name; separate names = \
                      separate state), timeout_secs (default 30), backend (futhark only; c is \
-                     the default — opencl/cuda need approval). torus is a chibi-scheme gridworld: \
+                     the default — opencl/cuda need approval). Analysis and plots belong HERE \
+                     (python has numpy/pandas/matplotlib/plotly): save figures with \
+                     plt.savefig(os.environ['LLUNG_RUNS_DIR'] + '/name.png') and publish with \
+                     show_image. torus is a chibi-scheme gridworld: \
                      (look) perceives a 5x5 POV, (move dir) walks the torus, (solve dir expr) \
                      answers an obstacle's programming challenge, (help) lists all commands.",
         },
@@ -493,7 +496,8 @@ pub fn tool_catalog() -> &'static [ToolSpec] {
             description: "Stateful PyTorch REPL session with GPU access (needs the gpu:torch grant)",
             schema: GPU_TORCH_TOOL_SCHEMA,
             usage: "gpu:torch: evaluate torch code in a persistent GPU-backed python session \
-                     (torch is ONLY here, never in the repl tool) — \
+                     (torch is ONLY here, never in the repl tool) — for training and tensor math; \
+                     analysis/plots go through the repl tool's lean python — \
                      variables, tensors and models survive between calls (sessions live inside \
                      the GPU sandbox; the operator grants gpu:torch, once or via \
                      `/grant gpu:torch perpetual`). args: input (python/torch code to run this \
@@ -530,9 +534,11 @@ pub fn tool_catalog() -> &'static [ToolSpec] {
             description: "Publish a workspace image (matplotlib PNG plot) to the chat as an attachment",
             schema: SHOW_IMAGE_TOOL_SCHEMA,
             usage: "show_image: publish an image file as a chat attachment. Save the plot \
-                     first into the runs directory from a repl/gpu:torch session (matplotlib Agg \
-                     backend, e.g. plt.savefig(os.environ['LLUNG_RUNS_DIR'] + '/exp07/loss.png')), \
-                     then call show_image with that absolute path. args: path (required, in the \
+                     first into the runs directory — with the repl tool's python for analysis \
+                     (matplotlib Agg backend, e.g. \
+                     plt.savefig(os.environ['LLUNG_RUNS_DIR'] + '/exp07/loss.png')); gpu:torch \
+                     can plot too but is the wrong place for analysis — then call show_image \
+                     with that absolute path. args: path (required, in the \
                      workspace or runs directory), caption (optional). Never paste image data \
                      into chat.",
         },
