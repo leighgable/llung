@@ -222,8 +222,10 @@ impl ChatDag {
         }
         // Walk up from `id` to the nearest chain ancestor `X`; the node
         // `y` just below `X` on the path to `id` must be a chatter root
-        // (a non-chain child of `X` that is not a Human/Media fork) for
-        // `id` to be in the view.
+        // (a non-chain child of `X` that is not a Human fork) for
+        // `id` to be in the view. Media (plots, photos) is
+        // conversational like agent/tool traffic — the live render path
+        // treats it that way, so the view test must agree.
         let mut cur = id;
         loop {
             let Some(node) = self.nodes.get(cur) else {
@@ -240,10 +242,7 @@ impl ChatDag {
                     .and_then(|i| chain.get(i + 1))
                     .map(|m| m.id.as_str());
                 return Some(cur) != chain_child
-                    && !matches!(
-                        node.message.kind,
-                        MessageKind::Human | MessageKind::Media(_)
-                    );
+                    && !matches!(node.message.kind, MessageKind::Human);
             }
             cur = pid;
         }
@@ -296,8 +295,8 @@ impl ChatDag {
     /// The context view for an agent addressed on `trigger_id` (and the
     /// TUI's linear view of a branch): the trigger's ancestor chain, with
     /// every *non-human* reply hanging off that chain folded in — parallel
-    /// agent replies, tool calls and their responses — ordered by
-    /// (timestamp, hash).
+    /// agent replies, tool calls and their responses, media attachments —
+    /// ordered by (timestamp, hash).
     ///
     /// Human children that are not the chain continuation are explicit
     /// `/branch` forks: their whole subtree stays OUT of the context —
@@ -321,12 +320,7 @@ impl ChatDag {
                 .children
                 .iter()
                 .filter(|c| Some(c.as_str()) != chain_child)
-                .filter(|c| {
-                    !matches!(
-                        self.nodes[*c].message.kind,
-                        MessageKind::Human | MessageKind::Media(_)
-                    )
-                })
+                .filter(|c| !matches!(self.nodes[*c].message.kind, MessageKind::Human))
                 .collect();
             chatter.sort_by_key(|c| {
                 (
@@ -678,6 +672,55 @@ mod tests {
         assert!(!dag.is_on_branch("a2", "fa"));
         // And the fork does not see the main branch's chatter.
         assert!(!dag.is_on_branch("fa", "a1"));
+    }
+
+    /// Media is conversational, not fork-like: a plot hung on the
+    /// trigger folds into the branch view exactly like a tool call, and
+    /// replies under it stay on the branch (the live render path treats
+    /// media that way; the view test must agree).
+    #[test]
+    fn media_chatter_stays_on_the_branch() {
+        use crate::network::message::{Attachment, AttachmentKind};
+        let media_msg = |id: &str, parent: Option<&str>| {
+            let mut m = msg(id, "t", parent, id);
+            m.kind = MessageKind::Media(Attachment {
+                cid: "plot".into(),
+                filename: "plot.png".into(),
+                mime_type: "image/png".into(),
+                size_bytes: 0,
+                kind: AttachmentKind::Image,
+                width: None,
+                height: None,
+            });
+            m
+        };
+        let agent_msg = |id: &str, parent: Option<&str>, ts: u64| {
+            let mut m = msg(id, "t", parent, id);
+            m.kind = MessageKind::Agent;
+            m.timestamp = ts;
+            m
+        };
+        let mut dag = ChatDag::new();
+        dag.insert(msg("h1", "t", None, "hello"));
+        dag.insert(msg("m", "t", Some("h1"), "plot it"));
+        dag.insert(agent_msg("a1", Some("m"), 30));
+        // The comparison plot hung directly on the trigger, plus the
+        // agent's follow-up under the plot.
+        dag.insert(media_msg("p", Some("m")));
+        dag.insert(agent_msg("a2", Some("p"), 31));
+
+        let ctx: Vec<&str> = dag
+            .context_chain("a1")
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert!(ctx.contains(&"p"), "media chatter folds into the view");
+        assert!(ctx.contains(&"a2"), "replies under the plot stay in view");
+        assert!(dag.is_on_branch("a1", "p"));
+        assert!(dag.is_on_branch("a1", "a2"));
+        // Human forks still isolate.
+        dag.insert(msg("f1", "t", Some("m"), "forked aside"));
+        assert!(!dag.is_on_branch("a1", "f1"));
     }
 
     #[test]

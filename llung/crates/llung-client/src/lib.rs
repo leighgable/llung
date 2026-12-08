@@ -371,6 +371,30 @@ impl ClientCore {
         self.view_members.get(topic).is_some_and(|m| m.contains(id))
     }
 
+    /// The live-view membership test for an incoming message's parent:
+    /// the O(1) set first, and on a miss the DAG itself (`is_on_branch`,
+    /// the exact test the panel view uses). The cached set is only an
+    /// approximation — it is rebuilt on focus changes while live
+    /// appends merely grow it, and gossip delivers messages out of
+    /// order — so trusting a miss blindly flags one message "another
+    /// branch" and then cascades the flag down its whole subtree. A
+    /// confirmed on-branch hit re-syncs the cache instead.
+    pub fn parent_in_view(&mut self, topic: &str, parent: &str) -> bool {
+        if self.view_contains(topic, parent) {
+            return true;
+        }
+        let on_branch = match (self.branch_cursors.get(topic), self.dag.as_ref()) {
+            (Some(focus), Some(dag)) => dag.is_on_branch(focus, parent),
+            _ => false,
+        };
+        if on_branch {
+            // The cache was stale; rebuild it from the focus so the
+            // rest of this subtree classifies in O(1) again.
+            self.rebuild_view_members(topic);
+        }
+        on_branch
+    }
+
     /// Flag the status row stale; the frontend recomputes it on its
     /// tick, coalescing bursts of incoming messages into one recompute.
     pub fn mark_status_dirty(&mut self) {

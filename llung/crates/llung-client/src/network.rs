@@ -297,10 +297,10 @@ impl ClientCore {
                 // ancestor-only test mis-flagged interleaved tool/agent
                 // traffic as "another branch" once the cursor followed a
                 // sibling (the turn DAG is a star under the trigger).
-                // O(1) membership set instead of the old per-message
-                // O(chain) `dag.is_on_branch` walk (quadratic over a
+                // O(1) membership set with a DAG fallback instead of
+                // the old per-message O(chain) walk (quadratic over a
                 // long research session).
-                conversational && self.view_contains(&msg.topic, p)
+                conversational && self.parent_in_view(&msg.topic, p)
             }
         };
         if !extends_focus {
@@ -570,6 +570,88 @@ mod c2_tests {
         assert_eq!(
             db.verified_cert_being(&remote_id.to_base58(), 1000).unwrap().as_deref(),
             Some(being_id.as_str())
+        );
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Regression: the live view treats media (a plot) as
+    /// conversational — renders it and adds it to the cached view set —
+    /// but a view rebuild (HistoryMerged → render_topic_view) recomputes
+    /// `context_chain`, which used to EXCLUDE media chatter roots. Once
+    /// the cursor had moved to another agent's reply, the rebuild dropped
+    /// the plot subtree from the cache and every follow-up under it was
+    /// flagged "new message on another branch" — a flood, one flag per
+    /// remaining message of the turn. The subtree must survive.
+    #[test]
+    fn media_subtree_survives_a_view_rebuild() {
+        let path = std::env::temp_dir().join(format!("llung-media-branch-{}.db", std::process::id()));
+        let path_str = path.to_str().unwrap().to_string();
+        let (db, _m) = Database::new(&path_str).unwrap();
+        let mut core = core_with_db(&path_str, "owner");
+        core.current_topic = "t".into();
+
+        let m = |id: &str, parent: Option<&str>, kind: MessageKind| ChatMessage {
+            id: id.into(),
+            topic: "t".into(),
+            sender_id: "agent".into(),
+            sender_name: "alpha".into(),
+            parent_id: parent.map(Into::into),
+            kind,
+            content: id.into(),
+            attachment: None,
+            timestamp: 0,
+        };
+        let plot = || MessageKind::Media(llung_core::network::message::Attachment {
+            cid: "plot".into(),
+            filename: "plot.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 0,
+            kind: llung_core::network::message::AttachmentKind::Image,
+            width: None,
+            height: None,
+        });
+        let feed = |core: &mut ClientCore, msg: ChatMessage| -> ViewDisposition {
+            core.handle_chat_message(msg, &db);
+            let mut view = ViewDisposition::Render;
+            for ev in core.take_events() {
+                if let ClientEvent::MessageStored { view: v, .. } = ev {
+                    view = v;
+                }
+            }
+            view
+        };
+
+        assert_eq!(feed(&mut core, m("h1", None, MessageKind::Human)), ViewDisposition::Render);
+        assert_eq!(feed(&mut core, m("user", Some("h1"), MessageKind::Human)), ViewDisposition::Render);
+        assert_eq!(feed(&mut core, m("a1", Some("user"), MessageKind::Agent)), ViewDisposition::Render);
+        // The plot hangs off the trigger; the agent's next reply hangs
+        // off the plot (the turn continues after emitting the image).
+        assert_eq!(feed(&mut core, m("plot", Some("user"), plot())), ViewDisposition::Render);
+        assert_eq!(feed(&mut core, m("a2", Some("plot"), MessageKind::Agent)), ViewDisposition::Render);
+        // Another agent's reply interleaves; the cursor follows it.
+        assert_eq!(feed(&mut core, m("b1", Some("user"), MessageKind::Agent)), ViewDisposition::Render);
+
+        // A history merge rebuilds the topic view: focus = cursor (b1),
+        // the membership set is recomputed from `context_chain`.
+        core.focus_branch("t", "b1".into());
+
+        // The rest of the first agent's turn continues under the plot:
+        // on the viewed branch, NOT "another branch".
+        assert_eq!(
+            feed(&mut core, m("a3", Some("a2"), MessageKind::Agent)),
+            ViewDisposition::Render,
+            "a follow-up under the plot must stay on the branch after a rebuild"
+        );
+        assert_eq!(
+            feed(&mut core, m("a4", Some("a3"), MessageKind::Agent)),
+            ViewDisposition::Render,
+        );
+        // A genuine fork still flags OtherBranch.
+        assert_eq!(
+            feed(&mut core, m("fork", Some("h1"), MessageKind::Human)),
+            ViewDisposition::OtherBranch,
+            "an explicit fork off the chain must still flag"
         );
 
         std::fs::remove_file(&path).ok();

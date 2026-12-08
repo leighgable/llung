@@ -510,6 +510,11 @@ class CMHCLite(Module):
         return (scoped_index, scoped_total)
 
     def get_effective_gamma(self):
+        # llung: per-loop-step contraction schedule (set by the caller each step)
+        override = getattr(self, 'cmhc_gamma_override', None)
+        if override is not None:
+            return float(override)
+
         gamma = float(self.cmhc_gamma)
 
         if gamma >= 1.:
@@ -660,6 +665,14 @@ class CMHCLite(Module):
             res_coeff = None
         else:
             res_coeff = self.residual_scale * dynamic_residual + static_residual
+            # llung: router temperature + access to the PRE-softmax logits.
+            # tau > 1 keeps the mixture in the high-gradient regime of the
+            # softmax; a penalty in logit space does not vanish when alpha
+            # saturates (an entropy floor does: softmax Jacobian ~ 1e-3).
+            router_tau = float(getattr(self, 'router_tau', 1.0))
+            if router_tau != 1.0:
+                res_coeff = res_coeff / router_tau
+            self._router_logits = res_coeff
             res_coeff = torch.softmax(res_coeff, dim = -1)
             alpha_residual = einsum(res_coeff, perms, '... r, r i j-> ... i j') # (..., s, s)
         alpha_residual = self.split_fracs(alpha_residual) # (..., f, s, f, s)

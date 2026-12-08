@@ -70,7 +70,9 @@ pub fn for_input(text: &str, cursor: usize, dismissed_for: &str) -> Option<Compl
     }
     let (start, end) = token_span(text, cursor);
     let token = &text[start..end];
-    file_completion(text, token, start, end).or_else(|| spawn_completion(text, token, start, end))
+    file_completion(text, token, start, end)
+        .or_else(|| spawn_completion(text, token, start, end))
+        .or_else(|| compact_completion(text, token, start, end))
 }
 
 /// Byte span of the whitespace-delimited token under the cursor.
@@ -342,6 +344,42 @@ const THINKING: &[(&str, &str)] = &[
     ("high", "32k reasoning budget"),
 ];
 
+/// Build the picker for a value or key list. `prefix` is the `key=`
+/// part of the token being replaced: value acceptance must reproduce
+/// it (`backend=lem` -> `backend=lemonade `), never bare `lemonade ` —
+/// the latter is a syntax error downstream.
+fn value_picker(
+    title: String,
+    cands: &[(&str, &str)],
+    frag: &str,
+    prefix: &str,
+    suffix: &str,
+    keep_open: bool,
+    start: usize,
+    end: usize,
+) -> Option<Completion> {
+    let items: Vec<Item> = cands
+        .iter()
+        .filter(|(name, _)| fuzzy(name, frag).is_some())
+        .map(|(name, detail)| Item {
+            label: name.to_string(),
+            detail: detail.to_string(),
+            replace: format!("{prefix}{name}{suffix}"),
+            keep_open,
+        })
+        .collect();
+    (!items.is_empty()).then_some(Completion {
+        replace_start: start,
+        replace_end: end,
+        title,
+        items,
+        selected: 0,
+        // An empty key fragment is a suggestion, not a choice:
+        // Enter must send the command, not add another option.
+        enter_accepts: !(keep_open && frag.is_empty()),
+    })
+}
+
 fn spawn_completion(text: &str, token: &str, start: usize, end: usize) -> Option<Completion> {
     let toks: Vec<&str> = text.split(' ').filter(|t| !t.is_empty()).collect();
     if toks.first().copied() != Some("/agent") || toks.get(1).copied() != Some("spawn") {
@@ -353,46 +391,17 @@ fn spawn_completion(text: &str, token: &str, start: usize, end: usize) -> Option
         return None;
     }
 
-    // `prefix` is the `key=` part of the token being replaced: value
-    // acceptance must reproduce it (`backend=lem` -> `backend=lemonade `),
-    // never bare `lemonade ` — the latter is a syntax error downstream.
-    let build = |title: String,
-                 cands: &[(&str, &str)],
-                 frag: &str,
-                 prefix: &str,
-                 suffix: &str,
-                 keep_open: bool| {
-        let items: Vec<Item> = cands
-            .iter()
-            .filter(|(name, _)| fuzzy(name, frag).is_some())
-            .map(|(name, detail)| Item {
-                label: name.to_string(),
-                detail: detail.to_string(),
-                replace: format!("{prefix}{name}{suffix}"),
-                keep_open,
-            })
-            .collect();
-        (!items.is_empty()).then_some(Completion {
-            replace_start: start,
-            replace_end: end,
-            title,
-            items,
-            selected: 0,
-            // An empty key fragment is a suggestion, not a choice:
-            // Enter must send the command, not add another option.
-            enter_accepts: !(keep_open && frag.is_empty()),
-        })
-    };
-
     match token.split_once('=') {
         // Value position: `backend=lem` → backend list, and so on.
-        Some(("backend", frag)) => build(
+        Some(("backend", frag)) => value_picker(
             "spawn · backend".into(),
             BACKENDS,
             frag,
             "backend=",
             " ",
             false,
+            start,
+            end,
         ),
         Some(("model", frag)) => {
             // Models depend on the backend already typed (default:
@@ -403,22 +412,26 @@ fn spawn_completion(text: &str, token: &str, start: usize, end: usize) -> Option
                 .find_map(|t| t.strip_prefix("backend="))
                 .and_then(BackendKind::parse)
                 .unwrap_or_default();
-            build(
+            value_picker(
                 format!("spawn · model ({kind:?})"),
                 models_for(kind),
                 frag,
                 "model=",
                 " ",
                 false,
+                start,
+                end,
             )
         }
-        Some(("thinking", frag)) => build(
+        Some(("thinking", frag)) => value_picker(
             "spawn · thinking".into(),
             THINKING,
             frag,
             "thinking=",
             " ",
             false,
+            start,
+            end,
         ),
         // Key position: a bare fragment (or nothing) after the name
         // suggests the option keys; accepting one opens its value list.
@@ -438,7 +451,109 @@ fn spawn_completion(text: &str, token: &str, start: usize, end: usize) -> Option
                     .any(|t| t.starts_with(key))
             })
             .collect();
-            build("spawn · options".into(), &keys, token, "", "", true)
+            value_picker("spawn · options".into(), &keys, token, "", "", true, start, end)
+        }
+        Some(_) => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// /compact completion: backend= / model= values and the `rules` keyword.
+// ---------------------------------------------------------------------------
+
+fn compact_completion(text: &str, token: &str, start: usize, end: usize) -> Option<Completion> {
+    let toks: Vec<&str> = text.split(' ').filter(|t| !t.is_empty()).collect();
+    if toks.first().copied() != Some("/compact") {
+        return None;
+    }
+    // Token 1 onward is the argument zone ([agent] then options); the
+    // `/compact` command word itself is never completed.
+    let idx = text[..start].split(' ').filter(|t| !t.is_empty()).count();
+    if idx < 1 {
+        return None;
+    }
+    // Tokens outside the one under the cursor. `rules` overrides the
+    // key=value terms downstream and nothing follows it — no picker.
+    let elsewhere = || text[..start].split(' ').chain(text[end..].split(' '));
+    if elsewhere().any(|t| t == "rules") {
+        return None;
+    }
+    let has_keys = || {
+        elsewhere().any(|t| t.starts_with("backend=") || t.starts_with("model="))
+    };
+
+    match token.split_once('=') {
+        Some(("backend", frag)) => value_picker(
+            "compact · backend".into(),
+            BACKENDS,
+            frag,
+            "backend=",
+            " ",
+            false,
+            start,
+            end,
+        ),
+        Some(("model", frag)) => {
+            let kind = toks
+                .iter()
+                .find_map(|t| t.strip_prefix("backend="))
+                .and_then(BackendKind::parse)
+                .unwrap_or_default();
+            value_picker(
+                format!("compact · model ({kind:?})"),
+                models_for(kind),
+                frag,
+                "model=",
+                " ",
+                false,
+                start,
+                end,
+            )
+        }
+        // Key position: a bare fragment (or nothing, or an agent name)
+        // suggests the option keys and `rules`. Agent names themselves
+        // are dynamic (running agents) — not completable from this pure
+        // catalog, but a typed fragment still filters the static list.
+        None => {
+            let mut cands: Vec<(String, String, bool)> = [
+                ("backend=", "compressor backend", true),
+                ("model=", "model id (per backend)", true),
+            ]
+            .into_iter()
+            // Keys already present elsewhere on the line are not
+            // offered again (a duplicate fails the command).
+            .filter(|(key, _, _)| !elsewhere().any(|t| t.starts_with(key)))
+            .map(|(key, detail, keep)| (key.to_string(), detail.to_string(), keep))
+            .collect();
+            // `rules` only alongside a key-free config: mixed with
+            // backend=/model= it would silently discard them downstream.
+            if !has_keys() {
+                cands.push(("rules".into(), "truncation only".into(), false));
+            }
+            let items: Vec<Item> = cands
+                .into_iter()
+                .filter(|(name, _, _)| fuzzy(name, token).is_some())
+                .map(|(name, detail, keep_open)| Item {
+                    label: name.clone(),
+                    detail,
+                    // Keys open their value list; `rules` is terminal.
+                    replace: if keep_open {
+                        name
+                    } else {
+                        format!("{name} ")
+                    },
+                    keep_open,
+                })
+                .collect();
+            (!items.is_empty()).then_some(Completion {
+                replace_start: start,
+                replace_end: end,
+                title: "compact · options".into(),
+                items,
+                selected: 0,
+                // Empty fragment: suggestion only, Enter submits.
+                enter_accepts: !token.is_empty(),
+            })
         }
         Some(_) => None,
     }
@@ -722,6 +837,75 @@ mod tests {
         assert_eq!(c.items[0].label, "note.txt");
         assert_eq!(c.items[0].replace, format!("{}/note.txt", dir.display()));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn compact_offers_rules_and_option_keys() {
+        let text = "/compact ";
+        let c = for_input(text, text.len(), "").unwrap();
+        assert_eq!(c.title, "compact · options");
+        assert_eq!(labels(&c), vec!["backend=", "model=", "rules"]);
+        // Empty fragment: suggestion only, Enter submits.
+        assert!(!c.enter_accepts);
+        // Keys keep the picker open for their values; rules is terminal.
+        assert!(c
+            .items
+            .iter()
+            .filter(|i| i.label.ends_with('='))
+            .all(|i| i.keep_open));
+        let rules = c.items.iter().find(|i| i.label == "rules").unwrap();
+        assert!(!rules.keep_open);
+        assert_eq!(rules.replace, "rules ");
+        // Same list after an agent name.
+        let text = "/compact scout ";
+        assert_eq!(
+            labels(&for_input(text, text.len(), "").unwrap()),
+            vec!["backend=", "model=", "rules"]
+        );
+    }
+
+    #[test]
+    fn compact_completes_backend_and_model_values() {
+        let text = "/compact backend=lem";
+        let c = for_input(text, text.len(), "").unwrap();
+        assert_eq!(c.title, "compact · backend");
+        assert_eq!(labels(&c), vec!["lemonade"]);
+        // The key prefix survives acceptance (bare `lemonade ` is a
+        // syntax error downstream).
+        assert_eq!(c.items[0].replace, "backend=lemonade ");
+        assert!(!c.items[0].keep_open);
+
+        // Model ids follow the backend already typed, agent name or not.
+        let text = "/compact scout backend=kimi model=";
+        let c = for_input(text, text.len(), "").unwrap();
+        assert!(c.title.contains("Kimi"), "{c:?}");
+        assert!(labels(&c).contains(&"kimi-k2-0905-preview"));
+    }
+
+    #[test]
+    fn compact_used_keys_and_rules_close_the_picker() {
+        // backend= used: only model= remains; rules is not offered on
+        // top of a key=value config (downstream it would silently
+        // discard them).
+        let text = "/compact backend=anthropic ";
+        let c = for_input(text, text.len(), "").unwrap();
+        assert_eq!(labels(&c), vec!["model="]);
+
+        // model= without backend= still offers backend= (the command
+        // fails without one).
+        let text = "/compact model=x ";
+        let c = for_input(text, text.len(), "").unwrap();
+        assert_eq!(labels(&c), vec!["backend="]);
+
+        // All keys used: no picker at all.
+        let text = "/compact backend=kimi model=x ";
+        assert!(for_input(text, text.len(), "").is_none());
+
+        // rules is terminal — nothing completes after it.
+        let text = "/compact rules ";
+        assert!(for_input(text, text.len(), "").is_none());
+        let text = "/compact scout rules ";
+        assert!(for_input(text, text.len(), "").is_none());
     }
 
     #[test]

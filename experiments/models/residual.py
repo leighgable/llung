@@ -335,7 +335,8 @@ class CMHC(Residual):
                  identity_num_hres: int = 0, identity_scope: str = "all",
                  init_permutation_index: int = 0, dropout: float = 0.0,
                  num_model_layers: int | None = None,
-                 stream_embed: bool = False, reduce: str = "sum"):
+                 stream_embed: bool = False, reduce: str = "sum",
+                 stream_split: bool = False):
         super().__init__()
         self.n = int(n)
         if self.n < 1:
@@ -355,6 +356,12 @@ class CMHC(Residual):
         self.pool = None
         self._d_model = None
         self._stream_embed, self._reduce = bool(stream_embed), reduce
+        # v7: broadcasting z into every stream makes ALL permutations act
+        # identically at loop entry (P [z,z,z,z] = [z,z,z,z]), so the router
+        # has no incentive to leave perm 0.  stream_split gives each stream
+        # its own orthogonal view of the latent instead.
+        self._stream_split = bool(stream_split)
+        self.split_proj = None
 
     def _lazy(self, d_model: int):
         if self._d_model == d_model:
@@ -362,13 +369,24 @@ class CMHC(Residual):
         cmhc = _load_cmhc()
         if self._stream_embed:
             self.stream_embed = nn.Parameter(torch.zeros(self.n, d_model))
+        if self._stream_split:
+            w = torch.empty(self.n * d_model, d_model)
+            # n orthogonal blocks, each scaled so sum_s ||W_s z||^2 = ||z||^2
+            for s in range(self.n):
+                q, _ = torch.linalg.qr(torch.randn(d_model, d_model))
+                w[s * d_model:(s + 1) * d_model] = q.T / (self.n ** 0.5)
+            self.split_proj = nn.Parameter(w)
         if self._reduce == "attn":
             self.pool = cmhc.AttentionPoolReduceStream(self.n, d_model)
         self._d_model = d_model
 
     def begin(self, x):
         self._lazy(x.shape[-1])
-        state = x.unsqueeze(-2).expand(*x.shape[:-1], self.n, x.shape[-1])
+        if self.split_proj is not None:
+            d = x.shape[-1]
+            state = (x @ self.split_proj.T).unflatten(-1, (self.n, d))
+        else:
+            state = x.unsqueeze(-2).expand(*x.shape[:-1], self.n, x.shape[-1])
         if self.stream_embed is not None:
             state = state + self.stream_embed
         return state
@@ -386,6 +404,22 @@ class CMHC(Residual):
     def sublayer(self, index, d_model):
         self._lazy(d_model)
         return _CMHCSub(index, self.n, d_model, **self.opts)
+
+
+def set_cmhc_loop_state(model: nn.Module, *, gamma: float | None = None,
+                        router_tau: float | None = None):
+    """Per-loop-step controls for every cmhc sublayer.
+
+    gamma      contraction strength for THIS step (None = the configured one).
+               gamma < 1 blends every permutation toward the uniform matrix,
+               so streams mix geometrically even while the router is locked.
+    router_tau softmax temperature of the permutation mixture (>1 = warmer,
+               keeps the router out of the saturated one-hot regime).
+    """
+    for m in model.modules():
+        if isinstance(m, _CMHCSub):
+            m.hc.cmhc_gamma_override = gamma
+            m.hc.router_tau = 1.0 if router_tau is None else float(router_tau)
 
 
 def set_cmhc_capture(model: nn.Module, enabled: bool, name: str | None = None):
