@@ -168,6 +168,18 @@ pub struct ClientCore {
     /// that extend the chain; `/branch` moves it; the entry is created
     /// lazily by the first view render (following the topic's tip).
     pub branch_cursors: HashMap<String, String>,
+    /// Per-topic membership set of the focused branch view (the ids
+    /// `dag.context_chain` would return): lets the live path answer
+    /// "is this message's parent on the branch?" in O(1) instead of an
+    /// O(chain) `is_on_branch` walk per message — quadratic over a long
+    /// research session. Rebuilt when the focus is set explicitly
+    /// (`focus_branch`); live appends only grow it (`follow_message`).
+    view_members: HashMap<String, HashSet<String>>,
+    /// Status row needs a recompute. Set per incoming message; drained
+    /// on the frontend's tick — a recompute walks AND re-compresses the
+    /// whole branch (O(history bytes)), so bursts of gossipsub traffic
+    /// must coalesce, not re-run per message.
+    status_dirty: bool,
     /// Sender half of the local agents' streaming channel; created by
     /// the frontend loop, cloned into every spawned agent.
     pub stream_tx: Option<mpsc::Sender<agent::AgentStream>>,
@@ -241,6 +253,8 @@ impl ClientCore {
             image_result_tx: image_tx,
             image_result_rx: Some(image_rx),
             branch_cursors: HashMap::new(),
+            view_members: HashMap::new(),
+            status_dirty: true,
             stream_tx: None,
             perm_tx: None,
             status_line: String::new(),
@@ -294,6 +308,82 @@ impl ClientCore {
     /// True when the cached DAG already holds this message id.
     pub fn dag_has(&self, id: &str) -> bool {
         self.dag.as_ref().is_some_and(|d| d.nodes.contains_key(id))
+    }
+
+    /// Rebuild `topic`'s branch-membership set from the cached DAG —
+    /// the ids of the cursor's `context_chain`. Callers ensure the DAG
+    /// first; a missing cursor yields an empty set.
+    fn rebuild_view_members(&mut self, topic: &str) {
+        let members = self
+            .branch_cursors
+            .get(topic)
+            .and_then(|focus| {
+                self.dag
+                    .as_ref()
+                    .map(|dag| dag.context_chain(focus).iter().map(|m| m.id.clone()).collect())
+            })
+            .unwrap_or_default();
+        self.view_members.insert(topic.to_string(), members);
+    }
+
+    /// Set the branch focus explicitly (`/branch` moves, view rebuilds)
+    /// and recompute the membership set — the view may shrink here, so
+    /// an incremental grow is not enough.
+    pub fn focus_branch(&mut self, topic: &str, focus: String) {
+        self.branch_cursors.insert(topic.to_string(), focus);
+        self.rebuild_view_members(topic);
+        self.status_dirty = true;
+    }
+
+    /// Drop the focus and its membership set (`/branch tip` on an empty
+    /// topic, or a topic switch into empty history).
+    pub fn clear_branch(&mut self, topic: &str) {
+        self.branch_cursors.remove(topic);
+        self.view_members.remove(topic);
+        self.status_dirty = true;
+    }
+
+    /// The live-append path: the rendered message becomes the cursor
+    /// and joins the membership set. The branch view only grows here
+    /// (the new message's chain contains the old view), so no rebuild.
+    pub fn follow_message(&mut self, topic: &str, id: &str) {
+        if !self.view_members.contains_key(topic) {
+            self.rebuild_view_members(topic);
+        }
+        self.branch_cursors.insert(topic.to_string(), id.to_string());
+        self.view_members
+            .entry(topic.to_string())
+            .or_default()
+            .insert(id.to_string());
+        self.status_dirty = true;
+    }
+
+    /// O(1) "is `id` part of `topic`'s focused branch view?" — the hot
+    /// test for incoming conversational traffic. False when the topic
+    /// has no focus, matching the old `is_on_branch` guard.
+    pub fn view_contains(&mut self, topic: &str, id: &str) -> bool {
+        if self.branch_cursors.get(topic).is_none() {
+            return false;
+        }
+        if !self.view_members.contains_key(topic) {
+            self.rebuild_view_members(topic);
+        }
+        self.view_members.get(topic).is_some_and(|m| m.contains(id))
+    }
+
+    /// Flag the status row stale; the frontend recomputes it on its
+    /// tick, coalescing bursts of incoming messages into one recompute.
+    pub fn mark_status_dirty(&mut self) {
+        self.status_dirty = true;
+    }
+
+    /// Recompute the status row when it is stale (see
+    /// [`Self::update_status_line`] — too expensive to run per message).
+    pub fn refresh_status_if_dirty(&mut self, db: &Database) {
+        if self.status_dirty {
+            self.status_dirty = false;
+            self.update_status_line(db);
+        }
     }
 
     /// Recompute the status row: current topic, local agents, and the

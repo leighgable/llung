@@ -323,15 +323,18 @@ impl App {
                 }
                 _ = tick.tick() => {
                     // Animate braille spinners on running tool panels.
-                    // The frame counter always advances (it's free); the
-                    // layout cache is only dropped while something is
-                    // actually spinning, so idle ticks cost nothing.
+                    // The frame counter always advances (it's free); only
+                    // the live blocks are re-wrapped, not the whole panel.
                     crate::spinner::tick();
                     self.core.expire_permission();
                     self.core.tick_remote(db);
+                    // Bursts of incoming messages set this flag; the
+                    // recompute walks and re-compresses the whole branch
+                    // — too expensive to run per message.
+                    self.core.refresh_status_if_dirty(db);
                     if self.chat_panel.has_running_tools() || self.chat_panel.has_spinning_streams()
                     {
-                        self.chat_panel.invalidate();
+                        self.chat_panel.refresh_active();
                     }
                 }
             };
@@ -463,10 +466,11 @@ impl App {
             self.chat_panel.clear();
             self.view_ids.clear();
             self.view_start = 0;
-            self.core.update_status_line(db);
+            self.core.clear_branch(&topic);
+            self.core.refresh_status_if_dirty(db);
             return;
         };
-        self.core.branch_cursors.insert(topic, focus);
+        self.core.focus_branch(&topic, focus);
         self.view_ids = ids;
         // Ring buffer: only the trailing window is materialized; older
         // messages page in on scroll-up (see `load_older`).
@@ -539,7 +543,7 @@ impl App {
         if let Some(idx) = pin_panel_index {
             self.chat_panel.pin_to(idx);
         }
-        self.core.update_status_line(db);
+        self.core.refresh_status_if_dirty(db);
     }
 
     /// Scroll-up reached the top with older history above: page in the
@@ -581,157 +585,159 @@ impl App {
     ///   /branch next|prev  switch to a sibling branch at the same fork
     ///   /branch tip        release the focus; follow the newest branch
     fn handle_branch_command(&mut self, args: &str, db: &Database) {
-        let Ok(dag) = db.load_dag() else {
-            self.chat_panel.push(
-                "system".into(), "system".into(),
-                "branch: failed to load chat history".into(),
-                None, None,
-            );
-            return;
-        };
+        self.core.ensure_dag(db);
         let topic = self.core.current_topic.clone();
-        let focus = self.core.branch_cursors
-            .get(&topic)
-            .cloned()
-            .or_else(|| dag.tip_of(&topic));
+        let arg = args.trim();
 
-        match args.trim() {
-            "" => {
-                let Some(f) = focus else {
-                    self.chat_panel.push(
-                        "system".into(), "system".into(),
-                        format!("branch: no history in #{topic}"),
-                        None, None,
-                    );
-                    return;
-                };
-                let view = dag.context_chain(&f);
-                let n = view.len();
-                let options = dag.branch_options(&f);
-                let sib = if options.len() > 1 {
-                    format!(" · {} branches at this fork", options.len())
-                } else {
-                    String::new()
-                };
-                let newest = if dag.tip_of(&topic).as_deref() == Some(f.as_str()) {
-                    ""
-                } else {
-                    " · NOT the newest branch"
-                };
-                let preview: String = dag.nodes.get(&f).map(|node| {
-                    let c: String = node
-                        .message
-                        .content
-                        .chars()
-                        .filter(|c| *c != '\n')
-                        .take(40)
-                        .collect();
-                    format!(" — at: \"{c}\"")
-                })
-                .unwrap_or_default();
+        // Phase 1: read-only computation against the cached DAG (the
+        // old code ran `db.load_dag()` — a full table rescan per
+        // command — the research-scale lag all over again).
+        enum BranchAction {
+            Note(String),
+            Tip,
+            Move(Option<String>, &'static str),
+        }
+        let action = {
+            let Some(dag) = self.core.dag.as_ref() else {
                 self.chat_panel.push(
                     "system".into(), "system".into(),
-                    format!("⎇ {n} message{s} up from the root{sib}{newest}{preview}",
-                            s = if n == 1 { "" } else { "s" }),
+                    "branch: failed to load chat history".into(),
                     None, None,
                 );
+                return;
+            };
+            let focus = self.core.branch_cursors
+                .get(&topic)
+                .cloned()
+                .or_else(|| dag.tip_of(&topic));
+
+            match arg {
+                "" => {
+                    if let Some(f) = focus {
+                        let view = dag.context_chain(&f);
+                        let n = view.len();
+                        let options = dag.branch_options(&f);
+                        let sib = if options.len() > 1 {
+                            format!(" · {} branches at this fork", options.len())
+                        } else {
+                            String::new()
+                        };
+                        let newest = if dag.tip_of(&topic).as_deref() == Some(f.as_str()) {
+                            ""
+                        } else {
+                            " · NOT the newest branch"
+                        };
+                        let preview: String = dag.nodes.get(&f).map(|node| {
+                            let c: String = node
+                                .message
+                                .content
+                                .chars()
+                                .filter(|c| *c != '\n')
+                                .take(40)
+                                .collect();
+                            format!(" — at: \"{c}\"")
+                        })
+                        .unwrap_or_default();
+                        BranchAction::Note(format!(
+                            "⎇ {n} message{s} up from the root{sib}{newest}{preview}",
+                            s = if n == 1 { "" } else { "s" }))
+                    } else {
+                        BranchAction::Note(format!("branch: no history in #{topic}"))
+                    }
+                }
+                "tip" => BranchAction::Tip,
+                "up" => {
+                    let parent = focus
+                        .as_ref()
+                        .and_then(|f| dag.nodes.get(f))
+                        .and_then(|n| n.message.parent_id.clone());
+                    BranchAction::Move(parent, "already at the root message")
+                }
+                "down" => {
+                    // The most recent child (timestamp, then hash as the
+                    // deterministic tie-break): drifts back toward the live
+                    // end of the conversation after an `up`.
+                    let child = focus.as_ref().and_then(|f| {
+                        dag.nodes.get(f).map(|n| {
+                            n.children
+                                .iter()
+                                .filter(|c| dag.nodes[*c].message.topic == topic)
+                                .max_by_key(|c| {
+                                    (
+                                        dag.nodes[*c].message.timestamp,
+                                        dag.nodes[*c].hash,
+                                        (*c).clone(),
+                                    )
+                                })
+                                .cloned()
+                        })
+                    });
+                    BranchAction::Move(child.flatten(), "already at the end of this branch")
+                }
+                "next" | "prev" => {
+                    if let Some(f) = focus {
+                        let options = dag.branch_options(&f);
+                        match options.iter().position(|o| o == &f) {
+                            Some(idx) => {
+                                let delta = if arg == "next" { 1isize } else { -1 };
+                                let new_idx = idx as isize + delta;
+                                if new_idx < 0 || new_idx as usize >= options.len() {
+                                    BranchAction::Note(format!(
+                                        "branch: no {} sibling ({} branches at this fork)",
+                                        arg,
+                                        options.len()
+                                    ))
+                                } else {
+                                    BranchAction::Move(
+                                        Some(options[new_idx as usize].clone()),
+                                        "unreachable",
+                                    )
+                                }
+                            }
+                            None => BranchAction::Note(
+                                "branch: focus lost — /branch tip to refollow".into()),
+                        }
+                    } else {
+                        BranchAction::Note("branch: no history in this topic".into())
+                    }
+                }
+                other => match other.parse::<usize>() {
+                    Ok(n) => {
+                        if let Some(f) = focus {
+                            // Count back over the rendered view (what you see),
+                            // not the bare ancestor chain.
+                            let view = dag.context_chain(&f);
+                            if n >= view.len() {
+                                BranchAction::Note(format!(
+                                    "branch: only {} message{s} in this view",
+                                    view.len(),
+                                    s = if view.len() == 1 { "" } else { "s" }))
+                            } else {
+                                BranchAction::Move(
+                                    Some(view[view.len() - 1 - n].id.clone()),
+                                    "unreachable",
+                                )
+                            }
+                        } else {
+                            BranchAction::Note("branch: no history in this topic".into())
+                        }
+                    }
+                    Err(_) => BranchAction::Note(
+                        "Usage: /branch [n|up|down|next|prev|tip]".into()),
+                },
             }
-            "tip" => {
-                self.core.branch_cursors.remove(&topic);
+        };
+
+        // Phase 2: apply.
+        match action {
+            BranchAction::Note(text) => {
+                self.chat_panel.push("system".into(), "system".into(), text, None, None);
+            }
+            BranchAction::Tip => {
+                self.core.clear_branch(&topic);
                 self.render_topic_view(db);
             }
-            "up" => {
-                let parent = focus
-                    .as_ref()
-                    .and_then(|f| dag.nodes.get(f))
-                    .and_then(|n| n.message.parent_id.clone());
-                self.branch_move(db, parent, "already at the root message");
-            }
-            "down" => {
-                // The most recent child (timestamp, then hash as the
-                // deterministic tie-break): drifts back toward the live
-                // end of the conversation after an `up`.
-                let child = focus.as_ref().and_then(|f| {
-                    dag.nodes.get(f).map(|n| {
-                        n.children
-                            .iter()
-                            .filter(|c| dag.nodes[*c].message.topic == topic)
-                            .max_by_key(|c| {
-                                (
-                                    dag.nodes[*c].message.timestamp,
-                                    dag.nodes[*c].hash,
-                                    (*c).clone(),
-                                )
-                            })
-                            .cloned()
-                    })
-                });
-                self.branch_move(db, child.flatten(), "already at the end of this branch");
-            }
-            "next" | "prev" => {
-                let Some(f) = focus else {
-                    self.chat_panel.push(
-                        "system".into(), "system".into(),
-                        "branch: no history in this topic".into(),
-                        None, None,
-                    );
-                    return;
-                };
-                let options = dag.branch_options(&f);
-                let Some(idx) = options.iter().position(|o| o == &f) else {
-                    return;
-                };
-                let delta = if args.trim() == "next" { 1isize } else { -1 };
-                let new_idx = idx as isize + delta;
-                if new_idx < 0 || new_idx as usize >= options.len() {
-                    self.chat_panel.push(
-                        "system".into(), "system".into(),
-                        format!(
-                            "branch: no {} sibling ({} branches at this fork)",
-                            args.trim(),
-                            options.len()
-                        ),
-                        None, None,
-                    );
-                    return;
-                }
-                let target = options[new_idx as usize].clone();
-                self.branch_move(db, Some(target), "unreachable");
-            }
-            other => match other.parse::<usize>() {
-                Ok(n) => {
-                    let Some(f) = focus else {
-                        self.chat_panel.push(
-                            "system".into(), "system".into(),
-                            "branch: no history in this topic".into(),
-                            None, None,
-                        );
-                        return;
-                    };
-                    // Count back over the rendered view (what you see),
-                    // not the bare ancestor chain.
-                    let view = dag.context_chain(&f);
-                    if n >= view.len() {
-                        self.chat_panel.push(
-                            "system".into(), "system".into(),
-                            format!("branch: only {} message{s} in this view",
-                                    view.len(),
-                                    s = if view.len() == 1 { "" } else { "s" }),
-                            None, None,
-                        );
-                        return;
-                    }
-                    let target = view[view.len() - 1 - n].id.clone();
-                    self.branch_move(db, Some(target), "unreachable");
-                }
-                Err(_) => {
-                    self.chat_panel.push(
-                        "system".into(), "system".into(),
-                        "Usage: /branch [n|up|down|next|prev|tip]".into(),
-                        None, None,
-                    );
-                }
-            },
+            BranchAction::Move(target, err) => self.branch_move(db, target, err),
         }
     }
 
@@ -739,8 +745,8 @@ impl App {
     /// invalid (`err` tells the user why).
     fn branch_move(&mut self, db: &Database, new_focus: Option<String>, err: &str) {
         if let Some(f) = new_focus {
-            self.core.branch_cursors
-                .insert(self.core.current_topic.clone(), f);
+            let topic = self.core.current_topic.clone();
+            self.core.focus_branch(&topic, f);
             self.render_topic_view(db);
         } else {
             self.chat_panel.push(

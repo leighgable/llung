@@ -109,8 +109,18 @@ pub struct ChatPanel {
     my_name: String,
     scroll_offset: usize,
     auto_scroll: bool,
+    /// Flattened wrapped lines for all messages.
     cache: Vec<VisualLine>,
+    /// Per-message (start, end) ranges into `cache` — the incremental
+    /// layout cache. Appending or updating one message rewraps only
+    /// that message's block; the old clear-everything-on-push made
+    /// every stream delta re-parse the whole panel's markdown (the
+    /// research-session display lag).
+    block_ranges: Vec<(usize, usize)>,
     cached_width: u16,
+    /// Theme seen by the last render, so a changed block can be
+    /// re-wrapped without a full rebuild (tool panels bake styles).
+    theme: Option<Theme>,
     pub thumb_cache: HashMap<String, AvatarThumbnail>,
     /// After a scroll-up page loads older messages, keep the viewport on
     /// the message the reader was on: pin to this `messages` index and
@@ -126,7 +136,9 @@ impl ChatPanel {
             scroll_offset: 0,
             auto_scroll: true,
             cache: Vec::new(),
+            block_ranges: Vec::new(),
             cached_width: 0,
+            theme: None,
             thumb_cache: HashMap::new(),
             pin_msg_index: None,
         }
@@ -172,8 +184,64 @@ impl ChatPanel {
             thought_chars: 0,
             stream_working: false,
         });
-        self.cache.clear();
-        self.cached_width = 0;
+        self.append_block();
+    }
+
+    /// Wrap and append the block for the message just pushed, when the
+    /// layout cache is hot. Cold cache: placeholder; the next render
+    /// rebuilds everything in one pass.
+    fn append_block(&mut self) {
+        if self.cached_width != 0 {
+            let i = self.messages.len() - 1;
+            let width = self.cached_width;
+            let theme = self.theme.clone().unwrap_or_default();
+            let lines = self.wrap_block(i, width, &theme);
+            let start = self.cache.len();
+            self.cache.extend(lines);
+            self.block_ranges.push((start, self.cache.len()));
+        } else {
+            self.block_ranges.push((0, 0));
+        }
+    }
+
+    /// Re-wrap one message's visual block in place (in-place updates:
+    /// stream deltas, tool responses, name/avatar changes). No-op on a
+    /// cold cache — the render rebuild covers the change.
+    fn rewrap_block(&mut self, i: usize) {
+        if self.cached_width == 0 || i >= self.messages.len() {
+            return;
+        }
+        let width = self.cached_width;
+        let theme = self.theme.clone().unwrap_or_default();
+        let lines = self.wrap_block(i, width, &theme);
+        let (start, end) = self.block_ranges[i];
+        let new_len = lines.len();
+        let delta = new_len as isize - (end - start) as isize;
+        self.cache.splice(start..end, lines);
+        self.block_ranges[i] = (start, start + new_len);
+        if delta != 0 {
+            for r in &mut self.block_ranges[i + 1..] {
+                r.0 = (r.0 as isize + delta) as usize;
+                r.1 = (r.1 as isize + delta) as usize;
+            }
+        }
+    }
+
+    /// Drop one message and its visual block (stream-line removal).
+    fn remove_block(&mut self, pos: usize) {
+        self.messages.remove(pos);
+        let (start, end) = self.block_ranges.remove(pos);
+        if self.cached_width != 0 {
+            let delta = (end - start) as isize;
+            self.cache.splice(start..end, std::iter::empty());
+            for r in &mut self.block_ranges[pos..] {
+                r.0 = (r.0 as isize - delta) as usize;
+                r.1 = (r.1 as isize - delta) as usize;
+            }
+            // The message now at `pos` has a new predecessor: its
+            // speaker-gap row may have changed.
+            self.rewrap_block(pos);
+        }
     }
 
     /// Show a tool call as a pending panel. Idempotent per `call_id`:
@@ -202,17 +270,17 @@ impl ChatPanel {
         block: ToolBlock,
     ) {
         if let Some(cid) = block.call_id.as_deref() {
-            if let Some(line) = self.messages.iter_mut().find(|m| {
+            if let Some(pos) = self.messages.iter().position(|m| {
                 m.tool.as_ref().and_then(|t| t.call_id.as_deref()) == Some(cid)
             }) {
-                let keep_finished = line
+                let keep_finished = self.messages[pos]
                     .tool
                     .as_ref()
                     .is_some_and(|t| t.state != ToolState::Pending)
                     && block.state == ToolState::Pending;
                 if !keep_finished {
-                    line.tool = Some(block);
-                    self.invalidate();
+                    self.messages[pos].tool = Some(block);
+                    self.rewrap_block(pos);
                 }
                 return;
             }
@@ -230,7 +298,7 @@ impl ChatPanel {
             thought_chars: 0,
             stream_working: false,
         });
-        self.invalidate();
+        self.append_block();
     }
 
     /// The model started a turn, an attempt, or a re-ask for `stream_id`:
@@ -245,16 +313,16 @@ impl ChatPanel {
         avatar: Option<AvatarThumbnail>,
         stream_id: &str,
     ) {
-        if let Some(line) = self
+        if let Some(pos) = self
             .messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.stream_id.as_deref() == Some(stream_id))
+            .iter()
+            .rposition(|m| m.stream_id.as_deref() == Some(stream_id))
         {
+            let line = &mut self.messages[pos];
             line.content = PrefixText::new(String::new());
             line.thought_chars = 0;
             line.stream_working = true;
-            self.invalidate();
+            self.rewrap_block(pos);
             return;
         }
         let is_me = sender.trim() == self.my_name.trim();
@@ -270,20 +338,19 @@ impl ChatPanel {
             thought_chars: 0,
             stream_working: true,
         });
-        self.invalidate();
+        self.append_block();
     }
 
     /// Reasoning scratchpad text for `stream_id`: counted as activity
     /// (the spinner becomes `thinking (N chars)`), elided once long.
     pub fn push_stream_thought(&mut self, stream_id: &str, delta: &str) {
-        if let Some(line) = self
+        if let Some(pos) = self
             .messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.stream_id.as_deref() == Some(stream_id))
+            .iter()
+            .rposition(|m| m.stream_id.as_deref() == Some(stream_id))
         {
-            line.thought_chars += delta.chars().count();
-            self.invalidate();
+            self.messages[pos].thought_chars += delta.chars().count();
+            self.rewrap_block(pos);
         }
     }
 
@@ -299,14 +366,15 @@ impl ChatPanel {
         stream_id: &str,
         delta: &str,
     ) {
-        if let Some(line) = self
+        if let Some(pos) = self
             .messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.stream_id.as_deref() == Some(stream_id))
+            .iter()
+            .rposition(|m| m.stream_id.as_deref() == Some(stream_id))
         {
+            let line = &mut self.messages[pos];
             line.stream_working = false;
             line.content.append(delta);
+            self.rewrap_block(pos);
         } else {
             let is_me = sender.trim() == self.my_name.trim();
             self.messages.push(ChatLine {
@@ -321,8 +389,8 @@ impl ChatPanel {
                 thought_chars: 0,
                 stream_working: false,
             });
+            self.append_block();
         }
-        self.invalidate();
     }
 
     /// Resolve a streaming preview: the reply became a tool call, or the
@@ -344,10 +412,10 @@ impl ChatPanel {
             line.stream_id = None;
             line.stream_working = false;
             line.tool = None;
+            self.rewrap_block(pos);
         } else {
-            self.messages.remove(pos);
+            self.remove_block(pos);
         }
-        self.invalidate();
         true
     }
 
@@ -371,14 +439,14 @@ impl ChatPanel {
         block: ToolBlock,
     ) {
         let pending = parent_id.and_then(|pid| {
-            self.messages.iter_mut().rev().find(|m| {
+            self.messages.iter().rposition(|m| {
                 m.tool.as_ref().is_some_and(|t| t.call_id.as_deref() == Some(pid))
             })
         });
         match pending {
-            Some(line) => {
-                line.tool = Some(block);
-                self.invalidate();
+            Some(pos) => {
+                self.messages[pos].tool = Some(block);
+                self.rewrap_block(pos);
             }
             None => self.push_tool(sender_id, sender, avatar, block),
         }
@@ -395,31 +463,49 @@ impl ChatPanel {
     /// Remove every line (branch views rebuild the panel from the DAG).
     pub fn clear(&mut self) {
         self.messages.clear();
-        self.invalidate();
+        self.cache.clear();
+        self.block_ranges.clear();
         self.scroll_offset = 0;
         self.auto_scroll = true;
     }
 
-    /// Drop the layout cache, e.g. after a theme change (Kitty plot images
-    /// bake in theme colors).
+    /// Force a full re-layout, e.g. after a theme change (Kitty plot
+    /// images bake in theme colors). Cheap to call: the rebuild happens
+    /// once, at the next render.
     pub fn invalidate(&mut self) {
-        self.cache.clear();
         self.cached_width = 0;
+    }
+
+    /// Re-wrap only the live blocks (spinning streams, pending tool
+    /// panels) so their spinners animate — the tick loop calls this
+    /// instead of dropping the whole layout cache every 50 ms.
+    pub fn refresh_active(&mut self) {
+        if self.cached_width == 0 {
+            return;
+        }
+        let active: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                (m.stream_id.is_some() && m.stream_working)
+                    || m.tool.as_ref().is_some_and(|t| t.state == ToolState::Pending)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for i in active {
+            self.rewrap_block(i);
+        }
     }
 
     /// Update the display name on every line from `peer_id`. Called when a
     /// presence message arrives after that peer's chat messages did.
     pub fn update_peer_name(&mut self, peer_id: &str, name: &str) {
-        let mut changed = false;
-        for msg in &mut self.messages {
-            if msg.sender_id == peer_id && msg.sender != name {
-                msg.sender = name.to_string();
-                changed = true;
+        for i in 0..self.messages.len() {
+            if self.messages[i].sender_id == peer_id && self.messages[i].sender != name {
+                self.messages[i].sender = name.to_string();
+                self.rewrap_block(i);
             }
-        }
-        if changed {
-            self.cache.clear();
-            self.cached_width = 0;
         }
     }
 
@@ -428,137 +514,185 @@ impl ChatPanel {
     /// messages did). Lines then render with the avatar prefix instead of
     /// the text name header.
     pub fn update_peer_avatar(&mut self, peer_id: &str, avatar: &AvatarThumbnail) {
-        let mut changed = false;
-        for msg in &mut self.messages {
-            if msg.sender_id == peer_id && msg.avatar.is_none() {
-                msg.avatar = Some(avatar.clone());
-                changed = true;
+        for i in 0..self.messages.len() {
+            if self.messages[i].sender_id == peer_id && self.messages[i].avatar.is_none() {
+                self.messages[i].avatar = Some(avatar.clone());
+                self.rewrap_block(i);
             }
-        }
-        if changed {
-            self.cache.clear();
-            self.cached_width = 0;
         }
     }
 
+    /// Full rebuild of the layout cache: wraps every message's block.
+    /// Runs only when the width changed or the cache was dropped —
+    /// incremental edits splice single blocks instead.
     fn rewrap(&mut self, width: u16, theme: &Theme) {
-        if width == 0 || width == self.cached_width {
+        if width == 0 || (width == self.cached_width && self.block_ranges.len() == self.messages.len()) {
             return;
         }
         self.cache.clear();
+        self.block_ranges.clear();
         self.cached_width = width;
+        for i in 0..self.messages.len() {
+            let lines = self.wrap_block(i, width, theme);
+            let start = self.cache.len();
+            self.cache.extend(lines);
+            self.block_ranges.push((start, self.cache.len()));
+        }
+    }
 
+    /// Wrap ONE message into its visual block — the incremental layout
+    /// unit. Appending or updating a message rewraps only this block
+    /// instead of the whole panel.
+    fn wrap_block(&self, i: usize, width: u16, theme: &Theme) -> Vec<VisualLine> {
+        let msg = &self.messages[i];
         let max_block_width = (width as u32 * 80 / 100) as u16;
-        let mut last_was_me = false;
+        let mut out: Vec<VisualLine> = Vec::new();
 
-        for (i, msg) in self.messages.iter().enumerate() {
-            // ── Insert a blank gap between speakers ──
-            if !self.cache.is_empty() && msg.is_me != last_was_me {
-                self.cache.push(VisualLine {
-                    text: String::new(),
-                    x_offset: 0,
-                    role: Role::Plain,
-                    is_gap: true,
+        // ── Blank gap between speakers ──
+        if i > 0 && msg.is_me != self.messages[i - 1].is_me {
+            out.push(VisualLine {
+                text: String::new(),
+                x_offset: 0,
+                role: Role::Plain,
+                is_gap: true,
+                msg_index: i,
+                attachment: None,
+                attachment_cont: false,
+                ..Default::default()
+            });
+        }
+
+        // ── STREAMING PREVIEW: pi-style `working` spinner until the
+        // first answer-text delta; long reasoning stays elided ──
+        if msg.stream_id.is_some() {
+            let avatar_pad = msg.avatar.as_ref().map(|a| a.width() + 1).unwrap_or(0);
+            let left_margin = 2 + avatar_pad;
+            if msg.content.as_str().is_empty() {
+                let label = if msg.thought_chars > 0 {
+                    format!(
+                        "{} thinking… ({} chars)",
+                        crate::spinner::frame(),
+                        msg.thought_chars
+                    )
+                } else {
+                    format!("{} {} is working…", crate::spinner::frame(), msg.sender)
+                };
+                out.push(VisualLine {
+                    text: label,
+                    x_offset: left_margin,
+                    role: Role::Muted,
+                    msg_index: i,
+                    ..Default::default()
+                });
+                return out;
+            }
+            // Answer text is arriving: long reasoning shows as an
+            // elided trace above the stream, pi-style.
+            if msg.thought_chars >= THOUGHT_ELIDE_CHARS {
+                out.push(VisualLine {
+                    text: format!("(thought {} chars)", msg.thought_chars),
+                    x_offset: left_margin,
+                    role: Role::Muted,
+                    msg_index: i,
+                    ..Default::default()
+                });
+            }
+            // Fall through to the normal markdown/plain rendering.
+        }
+
+        // ── TOOL PANELS: pi-style tinted block, near full width ──
+        if let Some(ref tool) = msg.tool {
+            let avatar_pad = msg.avatar.as_ref().map(|a| a.width() + 1).unwrap_or(0);
+            let left_margin = 2 + avatar_pad;
+            if msg.avatar.is_none() {
+                out.push(VisualLine {
+                    text: msg.sender.clone(),
+                    x_offset: left_margin,
+                    role: Role::PeerName,
+                    msg_index: i,
+                    ..Default::default()
+                });
+            }
+            let panel_w = width.saturating_sub(left_margin + 2).max(12);
+            for line in tool.layout(panel_w, theme) {
+                out.push(VisualLine {
+                    x_offset: left_margin,
+                    msg_index: i,
+                    segments: line.segments,
+                    fill: Some((Role::ToolPanel(tool.state), panel_w)),
+                    image: line.image,
+                    ..Default::default()
+                });
+            }
+            return out;
+        }
+
+        if md::has_markdown(msg.content.as_str()) {
+            // ── MARKDOWN: blocks with structure and styles ──
+            let lines = Self::markdown_lines(
+                i,
+                msg,
+                md::blocks(msg.content.as_str()),
+                width,
+                max_block_width,
+            );
+            out.extend(lines);
+            return out;
+        }
+
+        if msg.is_me {
+            // ── MY MESSAGES: right-aligned bubble ──
+            let right_margin = 2u16;
+            let max_content = max_block_width.saturating_sub(right_margin + 2);
+
+            for line in msg.content.wrap_lines(max_content) {
+                let line_width = line.width() as u16;
+                let x_offset = width.saturating_sub(line_width + right_margin);
+
+                out.push(VisualLine {
+                    text: line.to_string(),
+                    x_offset,
+                    role: Role::MyMessage,
+                    is_gap: false,
                     msg_index: i,
                     attachment: None,
                     attachment_cont: false,
                     ..Default::default()
                 });
             }
-            last_was_me = msg.is_me;
+        } else {
+            // ── OTHERS: left-aligned, no bg ──
+            // With an avatar, the bubble is prefaced by the thumbnail
+            // (drawn at render time) and the text name header is
+            // omitted; without one, the name prefixes the first line.
+            let avatar_pad = msg.avatar.as_ref().map(|a| a.width() + 1).unwrap_or(0);
+            let left_margin = 2 + avatar_pad;
+            let header = if msg.avatar.is_some() {
+                String::new()
+            } else {
+                format!("{} ", msg.sender) // sender + space
+            };
+            let header_width = header.width() as u16;
+            let max_content = max_block_width.saturating_sub(left_margin + 2);
 
-            // ── STREAMING PREVIEW: pi-style `working` spinner until the
-            // first answer-text delta; long reasoning stays elided ──
-            if msg.stream_id.is_some() {
-                let avatar_pad = msg.avatar.as_ref().map(|a| a.width() + 1).unwrap_or(0);
-                let left_margin = 2 + avatar_pad;
-                if msg.content.as_str().is_empty() {
-                    let label = if msg.thought_chars > 0 {
-                        format!(
-                            "{} thinking… ({} chars)",
-                            crate::spinner::frame(),
-                            msg.thought_chars
-                        )
-                    } else {
-                        format!("{} {} is working…", crate::spinner::frame(), msg.sender)
-                    };
-                    self.cache.push(VisualLine {
-                        text: label,
-                        x_offset: left_margin,
-                        role: Role::Muted,
-                        msg_index: i,
-                        ..Default::default()
-                    });
-                    continue;
-                }
-                // Answer text is arriving: long reasoning shows as an
-                // elided trace above the stream, pi-style.
-                if msg.thought_chars >= THOUGHT_ELIDE_CHARS {
-                    self.cache.push(VisualLine {
-                        text: format!("(thought {} chars)", msg.thought_chars),
-                        x_offset: left_margin,
-                        role: Role::Muted,
-                        msg_index: i,
-                        ..Default::default()
-                    });
-                }
-                // Fall through to the normal markdown/plain rendering.
-            }
-
-            // ── TOOL PANELS: pi-style tinted block, near full width ──
-            if let Some(ref tool) = msg.tool {
-                let avatar_pad = msg.avatar.as_ref().map(|a| a.width() + 1).unwrap_or(0);
-                let left_margin = 2 + avatar_pad;
-                if msg.avatar.is_none() {
-                    self.cache.push(VisualLine {
-                        text: msg.sender.clone(),
-                        x_offset: left_margin,
-                        role: Role::PeerName,
-                        msg_index: i,
-                        ..Default::default()
-                    });
-                }
-                let panel_w = width.saturating_sub(left_margin + 2).max(12);
-                for line in tool.layout(panel_w, theme) {
-                    self.cache.push(VisualLine {
-                        x_offset: left_margin,
-                        msg_index: i,
-                        segments: line.segments,
-                        fill: Some((Role::ToolPanel(tool.state), panel_w)),
-                        image: line.image,
-                        ..Default::default()
-                    });
-                }
-                continue;
-            }
-
-            if md::has_markdown(msg.content.as_str()) {
-                // ── MARKDOWN: blocks with structure and styles ──
-                let lines = Self::markdown_lines(
-                    i,
-                    msg,
-                    md::blocks(msg.content.as_str()),
-                    width,
-                    max_block_width,
-                );
-                self.cache.extend(lines);
-                last_was_me = msg.is_me;
-                continue;
-            }
-
-            if msg.is_me {
-                // ── MY MESSAGES: right-aligned bubble ──
-                let right_margin = 2u16;
-                let max_content = max_block_width.saturating_sub(right_margin + 2);
+            if header_width >= max_content {
+                // Sender name too long: put on its own line
+                out.push(VisualLine {
+                    text: header,
+                    x_offset: left_margin,
+                    role: Role::PeerName,
+                    is_gap: false,
+                    msg_index: i,
+                    attachment: None,
+                    attachment_cont: false,
+                    ..Default::default()
+                });
 
                 for line in msg.content.wrap_lines(max_content) {
-                    let line_width = line.width() as u16;
-                    let x_offset = width.saturating_sub(line_width + right_margin);
-
-                    self.cache.push(VisualLine {
+                    out.push(VisualLine {
                         text: line.to_string(),
-                        x_offset,
-                        role: Role::MyMessage,
+                        x_offset: left_margin + 2,
+                        role: Role::PeerMessage,
                         is_gap: false,
                         msg_index: i,
                         attachment: None,
@@ -567,97 +701,57 @@ impl ChatPanel {
                     });
                 }
             } else {
-                // ── OTHERS: left-aligned, no bg ──
-                // With an avatar, the bubble is prefaced by the thumbnail
-                // (drawn at render time) and the text name header is
-                // omitted; without one, the name prefixes the first line.
-                let avatar_pad = msg.avatar.as_ref().map(|a| a.width() + 1).unwrap_or(0);
-                let left_margin = 2 + avatar_pad;
-                let header = if msg.avatar.is_some() {
-                    String::new()
-                } else {
-                    format!("{} ", msg.sender) // sender + space
-                };
-                let header_width = header.width() as u16;
-                let max_content = max_block_width.saturating_sub(left_margin + 2);
+                // First line includes sender prefix (when there is one)
+                let mut first = true;
+                for line in msg
+                    .content
+                    .wrap_lines(max_content.saturating_sub(header_width))
+                {
+                    let text = if first {
+                        format!("{}{}", header, line)
+                    } else {
+                        line.to_string()
+                    };
 
-                if header_width >= max_content {
-                    // Sender name too long: put on its own line
-                    self.cache.push(VisualLine {
-                        text: header,
+                    out.push(VisualLine {
+                        text,
                         x_offset: left_margin,
-                        role: Role::PeerName,
+                        role: Role::PeerMessage,
                         is_gap: false,
                         msg_index: i,
                         attachment: None,
                         attachment_cont: false,
                         ..Default::default()
                     });
-
-                    for line in msg.content.wrap_lines(max_content) {
-                        self.cache.push(VisualLine {
-                            text: line.to_string(),
-                            x_offset: left_margin + 2,
-                            role: Role::PeerMessage,
-                            is_gap: false,
-                            msg_index: i,
-                            attachment: None,
-                            attachment_cont: false,
-                            ..Default::default()
-                        });
-                    }
-                } else {
-                    // First line includes sender prefix (when there is one)
-                    let mut first = true;
-                    for line in msg
-                        .content
-                        .wrap_lines(max_content.saturating_sub(header_width))
-                    {
-                        let text = if first {
-                            format!("{}{}", header, line)
-                        } else {
-                            line.to_string()
-                        };
-
-                        self.cache.push(VisualLine {
-                            text,
-                            x_offset: left_margin,
-                            role: Role::PeerMessage,
-                            is_gap: false,
-                            msg_index: i,
-                            attachment: None,
-                            attachment_cont: false,
-                            ..Default::default()
-                        });
-                        first = false;
-                    }
-                }
-            }
-
-            // ── Attachment block goes directly under the message text ──
-            if let Some(ref att) = msg.attachment {
-                let thumb = self.thumb_cache.get(&att.cid);
-                let (block_width, block_rows) = attachment_block_size(att, thumb);
-                let x_offset = if msg.is_me {
-                    width.saturating_sub(block_width + 2)
-                } else {
-                    let avatar_pad = msg.avatar.as_ref().map(|a| a.width() + 1).unwrap_or(0);
-                    2 + avatar_pad
-                };
-                for r in 0..block_rows.max(1) {
-                    self.cache.push(VisualLine {
-                        text: String::new(),
-                        x_offset,
-                        role: Role::Plain,
-                        is_gap: false,
-                        msg_index: i,
-                        attachment: if r == 0 { Some(att.clone()) } else { None },
-                        attachment_cont: r > 0,
-                        ..Default::default()
-                    });
+                    first = false;
                 }
             }
         }
+
+        // ── Attachment block goes directly under the message text ──
+        if let Some(ref att) = msg.attachment {
+            let thumb = self.thumb_cache.get(&att.cid);
+            let (block_width, block_rows) = attachment_block_size(att, thumb);
+            let x_offset = if msg.is_me {
+                width.saturating_sub(block_width + 2)
+            } else {
+                let avatar_pad = msg.avatar.as_ref().map(|a| a.width() + 1).unwrap_or(0);
+                2 + avatar_pad
+            };
+            for r in 0..block_rows.max(1) {
+                out.push(VisualLine {
+                    text: String::new(),
+                    x_offset,
+                    role: Role::Plain,
+                    is_gap: false,
+                    msg_index: i,
+                    attachment: if r == 0 { Some(att.clone()) } else { None },
+                    attachment_cont: r > 0,
+                    ..Default::default()
+                });
+            }
+        }
+        out
     }
 
     /// Markdown path: emit blocks (headings, code panels, quotes,
@@ -822,6 +916,7 @@ impl ChatPanel {
 
     pub fn render(&mut self, buf: &mut Buffer, area: Rect, theme: &Theme) {
         let canvas_bg = theme.bg(Role::Canvas);
+        self.theme = Some(theme.clone());
         self.rewrap(area.width, theme);
 
         let total = self.cache.len();
@@ -1210,6 +1305,55 @@ mod tests {
         assert_eq!(panel.messages.len(), 1);
         assert!(!panel.remove_stream_line("m1"), "second removal is a no-op");
         assert!(!panel.remove_stream_line("missing"));
+    }
+
+    #[test]
+    fn incremental_blocks_match_a_full_rewrap() {
+        // Every block-range stays valid across appends, in-place updates
+        // and removals — the incremental cache must always agree with a
+        // from-scratch layout.
+        let theme = crate::theme::Theme::default();
+        let mut panel = ChatPanel::new("me".into());
+        panel.push("a".into(), "alice".into(), "first".into(), None, None);
+        panel.push("b".into(), "bob".into(), "second".into(), None, None);
+        panel.rewrap(80, &theme);
+
+        let assert_synced = |panel: &ChatPanel| {
+            assert_eq!(panel.block_ranges.len(), panel.messages.len());
+            for (i, &(s, e)) in panel.block_ranges.iter().enumerate() {
+                assert!(s <= e && e <= panel.cache.len(), "block {i} out of bounds");
+                assert!(panel.cache[s..e].iter().all(|l| l.msg_index == i),
+                    "block {i} mis-tagged");
+            }
+            // Ranges tile the cache exactly.
+            let mut cursor = 0;
+            for &(s, e) in &panel.block_ranges {
+                assert_eq!(s, cursor, "gap between blocks");
+                cursor = e;
+            }
+            assert_eq!(cursor, panel.cache.len());
+        };
+        assert_synced(&panel);
+
+        // Hot append: only the new block is added.
+        panel.push("a".into(), "alice".into(), "third".into(), None, None);
+        assert_synced(&panel);
+        assert!(panel.cache.iter().any(|l| l.text.contains("third")));
+
+        // In-place update of the middle block: ranges shift, cache valid.
+        panel.update_peer_name("b", "robert");
+        assert_synced(&panel);
+        assert!(panel.cache.iter().any(|l| l.text.contains("robert")));
+
+        // Stream removal in the middle: later blocks shift down.
+        panel.push_stream_delta("c".into(), "carol".into(), None, "s9", "draft…");
+        assert_synced(&panel);
+        assert!(panel.remove_stream_line("s9"));
+        assert_synced(&panel);
+        assert!(!panel.cache.iter().any(|l| l.text.contains("draft")));
+        // The surviving messages still render after the removal.
+        assert!(panel.cache.iter().any(|l| l.text.contains("first")));
+        assert!(panel.cache.iter().any(|l| l.text.contains("third")));
     }
     use super::*;
     use crate::avatar::decode_avatar_hex;

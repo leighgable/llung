@@ -291,17 +291,16 @@ impl ClientCore {
             None => true,
             Some(ref p) if self.branch_cursors.get(&msg.topic).is_some_and(|f| f == p) => true,
             Some(ref p) => {
-                let dag = self.dag.as_ref().expect("ensured above");
                 // Conversational traffic renders when its parent is part
                 // of the focused branch VIEW (ancestor chain + the
                 // conversational sibling subtrees it folds in). An
                 // ancestor-only test mis-flagged interleaved tool/agent
                 // traffic as "another branch" once the cursor followed a
                 // sibling (the turn DAG is a star under the trigger).
-                conversational
-                    && self.branch_cursors.get(&msg.topic).is_some_and(|f| {
-                        dag.is_on_branch(f, p)
-                    })
+                // O(1) membership set instead of the old per-message
+                // O(chain) `dag.is_on_branch` walk (quadratic over a
+                // long research session).
+                conversational && self.view_contains(&msg.topic, p)
             }
         };
         if !extends_focus {
@@ -315,8 +314,7 @@ impl ClientCore {
         // The view follows messages that extend the current branch (the
         // frontend drops the streaming preview, renders the row, grows
         // and retrims the window — same order as before the split).
-        self.branch_cursors.insert(msg.topic.clone(), msg.id.clone());
-        self.update_status_line(db);
+        self.follow_message(&msg.topic, &msg.id);
         self.emit(ClientEvent::MessageStored {
             msg,
             view: ViewDisposition::Render,
@@ -488,8 +486,9 @@ impl ClientCore {
         }
         // The view follows the message just sent (the
         // new tip of this branch).
-        self.branch_cursors
-            .insert(self.current_topic.clone(), msg.id.clone());
+        let sent_topic = self.current_topic.clone();
+        let sent_id = msg.id.clone();
+        self.follow_message(&sent_topic, &sent_id);
         self.emit(ClientEvent::MessageStored {
             msg,
             view: ViewDisposition::Render,
