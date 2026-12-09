@@ -328,6 +328,14 @@ impl Database {
     /// Connection cannot be shared across threads.
     pub fn open(db_path: &str) -> Result<Self> {
         let conn = Connection::open(db_path)?;
+        // Multiple connections share this file (e.g. the agent's main
+        // handle and the compressor's durable memo store) and the
+        // journal is rollback-mode, not WAL: without a busy timeout a
+        // cross-connection read/write during a transaction fails
+        // instantly with SQLITE_BUSY — and the memo callers discard
+        // errors, so the durable memo silently stopped landing
+        // exactly while the agent was busiest.
+        conn.pragma_update(None, "busy_timeout", 5000)?;
         schema::run_migrations(&conn)?;
         Ok(Self { conn })
     }

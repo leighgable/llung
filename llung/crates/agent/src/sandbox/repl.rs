@@ -593,6 +593,11 @@ pub struct ReplSession {
     /// `Places::generation` the mounts were built from. A session from
     /// an older generation is restarted (mounts can't change live).
     generation: u64,
+    /// Last time an evaluation ran in this session. The idle reaper
+    /// kills sessions quiet for longer than the TTL — unless the
+    /// interpreter has live children of its own (a detached trainer
+    /// like driver.py keeps its session alive, runs last days).
+    last_active: Instant,
 }
 
 /// Per-agent environment for sandboxed sessions (plan C7): the
@@ -784,6 +789,7 @@ impl ReplSession {
             eval_done: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             runner_defined: false,
             generation: places.generation,
+            last_active: Instant::now(),
         })
     }
 
@@ -914,6 +920,23 @@ impl ReplSession {
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
     }
+
+    /// The interpreter spawned live (non-zombie) processes of its own
+    /// — e.g. a detached training driver (`Popen(driver.py)`). Such a
+    /// session is working even while idle at the repl prompt, so the
+    /// idle reaper leaves it alone. A quiet session's tree is exactly
+    /// supervisor -> bwrap monitor -> interpreter (2 descendants); a
+    /// third live descendant is interpreter-spawned work.
+    fn has_live_children(&self) -> bool {
+        let Some(pid) = self.child.id() else {
+            return false;
+        };
+        descendants_of(pid as i32, 4)
+            .into_iter()
+            .filter(|&p| process_state_of(p).is_some_and(|s| s != 'Z'))
+            .count()
+            > 2
+    }
 }
 
 /// The process group `pid` belongs to, via /proc (None if it exited).
@@ -951,17 +974,7 @@ fn children_of(pid: i32) -> Vec<i32> {
 /// itself, whose death triggers bubblewrap's `--die-with-parent` for
 /// whatever escaped the group signals.
 fn kill_sandbox_tree(child_pid: u32) {
-    fn collect(pid: i32, out: &mut Vec<i32>, depth: usize) {
-        if depth == 0 {
-            return;
-        }
-        for child in children_of(pid) {
-            out.push(child);
-            collect(child, out, depth - 1);
-        }
-    }
-    let mut descendants = Vec::new();
-    collect(child_pid as i32, &mut descendants, 4);
+    let descendants = descendants_of(child_pid as i32, 4);
     for &pid in &descendants {
         // SAFETY: kill(2); pids come from a live tree we own.
         unsafe {
@@ -976,6 +989,28 @@ fn kill_sandbox_tree(child_pid: u32) {
     unsafe {
         libc::kill(child_pid as i32, libc::SIGKILL);
     }
+}
+
+/// Descendants of `pid` (any depth up to `depth`), via /proc.
+fn descendants_of(pid: i32, depth: usize) -> Vec<i32> {
+    fn collect(pid: i32, out: &mut Vec<i32>, depth: usize) {
+        if depth == 0 {
+            return;
+        }
+        for child in children_of(pid) {
+            out.push(child);
+            collect(child, out, depth - 1);
+        }
+    }
+    let mut out = Vec::new();
+    collect(pid, &mut out, depth);
+    out
+}
+
+/// Process state letter from /proc (None if it exited).
+fn process_state_of(pid: i32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit(')').next()?.split_whitespace().next()?.chars().next()
 }
 
 /// Join args for the `sh -c "exec 2>&1; exec prog args…"` wrapper.
@@ -1008,6 +1043,65 @@ pub fn manager() -> &'static Mutex<ReplManager> {
     MANAGER.get_or_init(|| Mutex::new(ReplManager::default()))
 }
 
+/// Idle-session reaper: how often the table is scanned.
+const REAPER_TICK: Duration = Duration::from_secs(60);
+/// Default idle TTL: 6 hours. Override with
+/// LLUNG_REPL_IDLE_TTL_SECS; 0 disables the reaper.
+const DEFAULT_IDLE_TTL_SECS: u64 = 6 * 3600;
+
+fn idle_ttl() -> Duration {
+    std::env::var("LLUNG_REPL_IDLE_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(DEFAULT_IDLE_TTL_SECS))
+}
+
+/// Spawn the idle-session reaper once (first evaluation). Sessions
+/// that accumulated over a long research run — each named session the
+/// agent opened and then abandoned is a 2 GB interpreter idling
+/// forever — are killed once quiet for the TTL, EXCEPT sessions whose
+/// interpreter still has live children (detached trainers run for
+/// days; their session must persist).
+fn ensure_idle_reaper() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(REAPER_TICK).await;
+                let ttl = idle_ttl();
+                if ttl.is_zero() {
+                    continue;
+                }
+                // try_lock: the lock is held for whole evaluations, so a
+                // busy table just waits for the next tick — and a
+                // session mid-evaluation can never look idle anyway
+                // (its evaluate holds the lock).
+                let Ok(mut mgr) = manager().try_lock() else {
+                    continue;
+                };
+                let now = Instant::now();
+                let stale: Vec<String> = mgr
+                    .sessions
+                    .iter()
+                    .filter(|(_, s)| {
+                        !s.in_flight
+                            && now.duration_since(s.last_active) >= ttl
+                            && !s.has_live_children()
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in stale {
+                    if let Some(mut session) = mgr.sessions.remove(&key) {
+                        tracing::info!(session = %key, "repl: reaping idle session");
+                        session.kill().await;
+                    }
+                }
+            }
+        });
+    });
+}
+
 
 
 impl ReplManager {
@@ -1035,6 +1129,7 @@ impl ReplManager {
         args: &ReplArgs,
         places: &crate::places::Places,
     ) -> Result<String, String> {
+        ensure_idle_reaper();
         let name = args
             .session
             .clone()
@@ -1121,6 +1216,7 @@ impl ReplManager {
             }
         });
         let result = session.evaluate(&args.input, timeout).await;
+        session.last_active = Instant::now();
         session
             .eval_done
             .store(true, std::sync::atomic::Ordering::SeqCst);

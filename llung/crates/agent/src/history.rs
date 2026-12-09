@@ -697,8 +697,19 @@ pub struct ModelSummarizer {
     /// new message, so the same long message (or the same pair of
     /// lines) is asked about again and again; with a paid compressor
     /// model each repeat costs money and latency. Fallbacks are not
-    /// memoized, so a model that was down gets asked again later.
+    /// memoized in the durable store, so a model that was down gets
+    /// asked again after a restart.
     memo: std::sync::Mutex<std::collections::HashMap<u64, String>>,
+    /// Requests that FAILED this process (model down, output rejected
+    /// as rambling/empty, rate limited): asked once, then the caller's
+    /// rule-based fallback is reused for the life of the process. Not
+    /// durable — a restart retries, the model may be back. Without
+    /// this, every compaction rebuild re-asks every failed request:
+    /// with a cloud compressor that rejects many merges (a reasoning
+    /// model whose answers blow past the acceptance gate), each
+    /// rebuild pays hundreds of API calls and the turn stalls
+    /// (field log: "turn may be stuck: compressing history 15m").
+    failed: std::sync::Mutex<std::collections::HashSet<u64>>,
     /// Concurrent requests in flight (the tree compresses both halves
     /// at once; this keeps a paid endpoint below its rate limits).
     jobs: tokio::sync::Semaphore,
@@ -728,6 +739,7 @@ impl ModelSummarizer {
             backend,
             budget: NODE_BYTES,
             memo: std::sync::Mutex::new(std::collections::HashMap::new()),
+            failed: std::sync::Mutex::new(std::collections::HashSet::new()),
             jobs: tokio::sync::Semaphore::new(compressor_jobs()),
             store: None,
             model_key: String::new(),
@@ -764,18 +776,34 @@ impl ModelSummarizer {
             }
             return Some(hit);
         }
+        // Failed before this session: don't re-ask until a restart.
+        if self.failed.lock().ok().is_some_and(|f| f.contains(&key)) {
+            return None;
+        }
         let prompt = vec![ChatMessage::system(system), ChatMessage::user(user)];
         let out = {
-            let _permit = self.jobs.acquire().await.ok()?;
+            let Ok(_permit) = self.jobs.acquire().await else {
+                return None; // semaphore closed (shutdown) — not a model failure
+            };
             // A request that finished while we queued for a permit.
             if let Some(hit) = self.memo.lock().ok().and_then(|m| m.get(&key).cloned()) {
                 return Some(hit);
             }
-            self.backend.chat(&prompt).await.ok()?
+            match self.backend.chat(&prompt).await {
+                Ok(out) => out,
+                Err(_) => {
+                    self.mark_failed(key);
+                    return None;
+                }
+            }
         };
         let out = out.trim().replace('\n', " ");
         if out.is_empty() || out.len() > self.budget * 2 {
-            return None; // empty or rambling/echoing — let the caller fall back
+            // Empty or rambling/echoing — let the caller fall back, and
+            // don't ask again this session: a deterministic rejection
+            // retried on every rebuild is a per-turn API storm.
+            self.mark_failed(key);
+            return None;
         }
         let out = head(&out, self.budget);
         if let Ok(mut memo) = self.memo.lock() {
@@ -786,6 +814,16 @@ impl ModelSummarizer {
         }
         self.store_put(key, &out);
         Some(out)
+    }
+
+    /// Record a failed request so it isn't re-asked this session.
+    fn mark_failed(&self, key: u64) {
+        if let Ok(mut failed) = self.failed.lock() {
+            if failed.len() >= MEMO_CAPACITY {
+                failed.clear();
+            }
+            failed.insert(key);
+        }
     }
 
     /// Quick synchronous durable-memo read (never held across an await).
@@ -799,7 +837,9 @@ impl ModelSummarizer {
     fn store_put(&self, key: u64, summary: &str) {
         if let Some(store) = &self.store {
             if let Ok(db) = store.lock() {
-                let _ = db.compressor_memo_put(&self.model_key, key, summary);
+                if let Err(e) = db.compressor_memo_put(&self.model_key, key, summary) {
+                    tracing::debug!("compressor memo write failed: {e}");
+                }
             }
         }
     }
@@ -1209,6 +1249,51 @@ mod tests {
         assert_eq!(s.merge("l", "r").await, "a summary");
         assert_eq!(s.merge("l", "r").await, "a summary");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "one call per distinct request");
+    }
+
+    /// A failing backend is asked ONCE per distinct request per
+    /// session, then the rule-based fallback stands — otherwise every
+    /// compaction rebuild re-pays every failed request (the "stuck
+    /// compressing history 15m" stall with a rejecting cloud model).
+    #[tokio::test]
+    async fn failed_requests_are_asked_once_per_session() {
+        struct Flaky(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl Backend for Flaky {
+            fn chat(
+                &self,
+                _m: &[ChatMessage],
+            ) -> Pin<Box<dyn Future<Output = llung_core::network::message::AgentResult<String>> + Send + '_>> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {
+                    Err("rate limited".into())
+                        as llung_core::network::message::AgentResult<String>
+                })
+            }
+        }
+        struct Rambling(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl Backend for Rambling {
+            fn chat(
+                &self,
+                _m: &[ChatMessage],
+            ) -> Pin<Box<dyn Future<Output = llung_core::network::message::AgentResult<String>> + Send + '_>> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // past the acceptance gate
+                Box::pin(async move { Ok("word ".repeat(NODE_BYTES * 4)) })
+            }
+        }
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s = ModelSummarizer::new(Box::new(Flaky(calls.clone())));
+        let a = s.summarize("some long text").await;
+        let b = s.summarize("some long text").await;
+        assert_eq!(a, b, "same fallback both times");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "backend asked once");
+
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s = ModelSummarizer::new(Box::new(Rambling(calls.clone())));
+        let a = s.merge("l", "r").await;
+        let b = s.merge("l", "r").await;
+        assert_eq!(a, b, "same fallback both times");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "rejected output asked once");
     }
 
     #[test]

@@ -646,7 +646,16 @@ class CMHCLite(Module):
             perms_device = dynamic_pre.device
             perms_dtype = dynamic_pre.dtype
         else:
-            wc_weight = normed @ self.dynamic_alpha_fn # ... f (s*v + s!)
+            # llung v14: optional ROUTER-ONLY input override. The driver centres
+            # the router input on a non-parametric EMA running mean BEFORE this
+            # RMSNorm, so F.normalize cannot wash out the token-specific part
+            # into a shared DC direction. The branch input stays uncentred.
+            router_in = getattr(self, '_router_input_override', None)
+            if router_in is None:
+                router_in = normed
+            else:
+                self._router_input_override = None
+            wc_weight = router_in @ self.dynamic_alpha_fn # ... f (s*v + s!)
             dynamic_pre, dynamic_residual = wc_weight[..., :psize], wc_weight[..., psize:]
             static_pre, static_residual = self.static_alpha[:psize], self.static_alpha[psize:]
             perms_device = wc_weight.device
