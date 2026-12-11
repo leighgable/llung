@@ -387,3 +387,160 @@ the `show_image` tool with that path. Use `plot_device` on
 If the runs directory is on a drive that isn't mounted, torch sessions
 refuse to start (and say so) instead of writing checkpoints onto the
 system disk.
+
+## Scaled-up training in containers (cloud GPU)
+
+The flake turns an experiment plus its pinned Torch runtime into a
+self-contained OCI image: no Dockerfile, no `pip`, no Nix inside. The
+image runs the trainer in the foreground as PID 1 and writes one run
+under a mounted `/runs`; the host/agent workflow above is unchanged.
+The builder is `nix/experiment-image.nix`; the baked source tree is
+`nix/experiment-source.nix` (an explicit fileset -- a new architecture
+or non-Python resource must be added there, or it vanishes from the
+image). Design and rationale: `../EXPERIMENT-CONTAINER-PLAN.md`.
+
+Image variants (all built without Docker or a GPU):
+
+| output | Torch backend | run on |
+|---|---|---|
+| `.#mux-cmhc-image-cpu`  | CPU        | any x86_64 Linux box |
+| `.#mux-cmhc-image-rocm` | AMD ROCm   | a ROCm host (`/dev/kfd`, `/dev/dri`) |
+| `.#mux-cmhc-image-cuda` | NVIDIA CUDA | a cloud NVIDIA host (phase 4b; not yet wired) |
+
+### CPU: build, load, run
+
+```bash
+mkdir -p runs
+nix build .#mux-cmhc-image-cpu
+docker load -i result
+
+docker run --rm \
+  --user "$(id -u):$(id -g)" \          # own the files written to ./runs
+  -v "$PWD/runs:/runs" \
+  llung/mux-cmhc:cpu
+```
+
+The default command trains the baked `mux-cmhc.yaml` once into
+`/runs/mux-cmhc`. Afterwards the host sees:
+
+```text
+runs/mux-cmhc/config.yaml      meta.json   metrics.csv
+runs/mux-cmhc/events.out.tfevents.*        DONE
+runs/mux-cmhc/checkpoints/latest.pt        src/
+```
+
+A rerun must target a **new** run dir (an occupied one is refused before
+anything is written -- resume is not a feature):
+
+```bash
+docker run --rm -v "$PWD/runs:/runs" llung/mux-cmhc:cpu \
+  run /opt/llung/config.yaml --run-dir /runs/mux-cmhc-02 --device cpu
+```
+
+Every subcommand is reachable by overriding the command (the entrypoint
+is the CLI):
+
+```bash
+docker run --rm llung/mux-cmhc:cpu check /opt/llung/config.yaml --device cpu
+docker run --rm -v "$PWD/runs:/runs" llung/mux-cmhc:cpu status /runs/mux-cmhc
+docker run --rm -v "$PWD/runs:/runs" llung/mux-cmhc:cpu ls /runs
+```
+
+### Live TensorBoard from a laptop
+
+Every `run` serves TensorBoard on container port 6006
+(`LLUNG_BOARD=1`). It has **no authentication**: only ever publish it on
+host loopback and reach it over SSH -- never `-p 6006:6006` on a cloud
+VM.
+
+```bash
+# on the GPU VM: training + live board in one container
+docker run --rm --gpus all --ipc=host -p 127.0.0.1:6006:6006 \
+  -v "$PWD/runs:/runs" llung/mux-cmhc:cuda \
+  run /opt/llung/config.yaml --run-dir /runs/cuda-01 --device cuda
+
+# on the laptop
+ssh -N -L 6006:127.0.0.1:6006 user@gpu-vm   # open http://localhost:6006
+```
+
+A board that outlives training (sidecar over the whole runs dir,
+read-only; start trainers with `-e LLUNG_BOARD=0` so they don't also
+grab 6006):
+
+```bash
+docker run -d --name llung-board -p 127.0.0.1:6006:6006 \
+  -v "$PWD/runs:/runs:ro" llung/mux-cmhc:cpu board /runs
+```
+
+After the VM is gone, pull the runs and view them locally:
+
+```bash
+rsync -a user@gpu-vm:runs/ ./cloud-runs/
+nix run .#torch-python-cpu -- experiments/core/cli.py board ./cloud-runs
+```
+
+Granularity is one TensorBoard point per epoch, so for long jobs set
+`train.batches_per_epoch` to give an epoch every few minutes.
+
+### Custom config and external data/weights
+
+Mount your own config and any read-only inputs; **paths inside the
+config must be container paths**, never host paths. `init.checkpoint`,
+`distill.teacher_checkpoint`, and token data are external inputs:
+
+```bash
+docker run --rm \
+  -v "$PWD/my-config.yaml:/cfg/config.yaml:ro" \
+  -v "$PWD/experiments-runs:/runs" \
+  -v /mnt/teacher-traces:/data/teacher-traces:ro \
+  llung/mux-cmhc:cpu \
+  run /cfg/config.yaml --run-dir /runs/custom-01 --device cpu
+```
+
+A custom config may use the built-in `models/...` and `tasks/...`
+factories; adjacent custom plug-ins work when their whole directory is
+mounted read-only. Do not mount the host `/nix/store` or
+`LD_LIBRARY_PATH` into the image.
+
+### ROCm (AMD)
+
+```bash
+nix build .#mux-cmhc-image-rocm
+docker load -i result
+
+# group ids vary by host; discover them with getent
+docker run --rm \
+  --device=/dev/kfd --device=/dev/dri \
+  --group-add "$(getent group render | cut -d: -f3)" \
+  --group-add "$(getent group video  | cut -d: -f3)" \
+  --ipc=host \
+  -v "$PWD/runs:/runs" \
+  llung/mux-cmhc:rocm
+```
+
+The image carries user-space ROCm only; the host supplies the kernel
+driver and device nodes. `HSA_OVERRIDE_GFX_VERSION` defaults to the
+gfx1150 iGPU and is overridable at run time (`-e
+HSA_OVERRIDE_GFX_VERSION=...`); a cloud MI300X (gfx942) needs it unset.
+
+### Stop
+
+```bash
+docker stop --time 30 <container>
+```
+
+SIGTERM reaches Python directly (foreground PID 1); its handler writes
+`FAILED` with `Stopped`. An interrupted optimizer step is not
+checkpointed.
+
+### Verify
+
+```bash
+nix flake check                        # daemon-free: runs cli.py check on CPU
+scripts/smoke-experiment-image.sh      # full Docker contract (needs docker)
+```
+
+The smoke script builds and loads the CPU image and drives check, a full
+run, the artifacts, status/ls, the live board over a published port,
+SIGTERM -> FAILED, and the board sidecar, asserting no writes beside the
+read-only config and an offline posture.

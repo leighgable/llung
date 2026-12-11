@@ -89,17 +89,90 @@
         root = "$REPO_ROOT";
       };
 
+      # Unfree package names torch-bin / triton-bin / torchvision-bin pull
+      # in on the pinned nixpkgs (found by evaluating with a tracing
+      # allowUnfree predicate). Scoped to the CUDA nixpkgs instance ONLY
+      # (below), so the app / cpu / rocm closures can never acquire an
+      # unfree dep by accident. A nixpkgs bump that adds a new one fails
+      # eval loudly, naming the package.
+      cudaUnfree = [
+        "torch"
+        "triton"
+        "torchvision"
+        "cccl"
+        "cudnn"
+        "cuda_compat"
+        "cuda_crt"
+        "cuda_cudart"
+        "cuda_cupti"
+        "cuda_nvcc"
+        "cuda_nvml_dev"
+        "cuda_nvrtc"
+        "cuda_profiler_api"
+        "libcublas"
+        "libcudla"
+        "libcufft"
+        "libcufile"
+        "libcusolver"
+        "libcusparse"
+        "libcusparse_lt"
+        "libnvfatbin"
+        "libnvjitlink"
+        "libnvshmem"
+        "libnvvm"
+      ];
+
       # backend: "rocm" → nixpkgs' ROCm torch; "cpu" → plain CPU torch
-      # (Intel / old GPUs: no ROCm stack in the closure).
+      # (Intel / old GPUs: no ROCm stack in the closure); "cuda" →
+      # nixpkgs' prebuilt torch-bin wheel + matching triton-bin /
+      # torchvision-bin (cloud NVIDIA; container input only, see phase 4b).
       mkPythonSets =
         system: backend:
+        assert lib.assertOneOf "backend" backend [
+          "cpu"
+          "rocm"
+          "cuda"
+        ];
         let
-          pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ rust-overlay.overlays.default ];
-          };
+          isCuda = backend == "cuda";
+          pkgs = import nixpkgs (
+            {
+              inherit system;
+              overlays = [ rust-overlay.overlays.default ];
+            }
+            # Only the CUDA instance is unfree-enabled; cpu/rocm import
+            # with NO config attr at all, so their derivation hashes are
+            # byte-for-byte what they were before phase 4b.
+            // lib.optionalAttrs isCuda {
+              config.allowUnfreePredicate = drv: lib.elem (lib.getName drv) cudaUnfree;
+            }
+          );
           python = pkgs.python314;
           hacks = pkgs.callPackage pyproject-nix.build.hacks { };
+
+          torchFrom =
+            if backend == "rocm" then
+              python.pkgs.torchWithRocm
+            else if isCuda then
+              python.pkgs.torch-bin
+            else
+              python.pkgs.torch;
+
+          # cpu/rocm: drop every NVIDIA wheel (nvidia-*, cuda-*). cuda:
+          # still drop the PyPI nvidia-* / cuda-toolkit library wheels
+          # (torch-bin RPATHs nixpkgs cudaPackages instead) but KEEP
+          # cuda-bindings (+ cuda-pathfinder) from uv.lock — torch-bin
+          # lists it as a runtime dependency.
+          dropNvidia =
+            name:
+            lib.hasPrefix "nvidia-" name
+            || (if isCuda then name == "cuda-toolkit" else lib.hasPrefix "cuda-" name);
+          stripDeps =
+            old:
+            (old.passthru or { })
+            // {
+              dependencies = lib.filterAttrs (n: _: !dropNvidia n) (old.passthru.dependencies or { });
+            };
 
           projectOverlay = final: prev: {
             # Not in uv.lock: uv2nix cannot read a path dependency outside
@@ -120,29 +193,50 @@
               };
             };
             torch =
+              # No derivation input: a nixpkgs bump that moves torch off
+              # 2.15.0 (the uv.lock pin triton/transformers resolve
+              # against) fails loudly instead of silently mixing ABIs.
+              assert lib.assertMsg (torchFrom.version == prev.torch.version)
+                "nixpkgs torch ${torchFrom.version} != uv.lock torch ${prev.torch.version} (${backend})";
               (hacks.nixpkgsPrebuilt {
-                from = if backend == "rocm" then python.pkgs.torchWithRocm else python.pkgs.torch;
+                from = torchFrom;
                 prev = prev.torch;
               }).overrideAttrs
-                (old: {
-                  passthru = (old.passthru or { }) // {
-                    dependencies = lib.filterAttrs (
-                      name: _: !(lib.hasPrefix "nvidia-" name || lib.hasPrefix "cuda-" name)
-                    ) (old.passthru.dependencies or { });
-                  };
-                });
+                (old: { passthru = stripDeps old; });
             torchvision =
-              (hacks.nixpkgsPrebuilt {
-                from = python.pkgs.torchvision;
-                prev = prev.torch;
-              }).overrideAttrs
-                (old: {
-                  passthru = (old.passthru or { }) // {
-                    dependencies = lib.filterAttrs (
-                      name: _: !(lib.hasPrefix "nvidia-" name || lib.hasPrefix "cuda-" name)
-                    ) (old.passthru.dependencies or { });
-                  };
-                });
+              # cuda: the prebuilt torchvision-bin, linked against
+              # torch-bin. cpu/rocm: unchanged from before phase 4b
+              # (note R2: this links nixpkgs' CPU torch and passes
+              # prev.torch — a pre-existing quirk, fixed in its own
+              # commit, kept here so hashes stay identical).
+              if isCuda then
+                (hacks.nixpkgsPrebuilt {
+                  from = python.pkgs.torchvision-bin;
+                  prev = prev.torchvision;
+                }).overrideAttrs
+                  (old: { passthru = stripDeps old; })
+              else
+                (hacks.nixpkgsPrebuilt {
+                  from = python.pkgs.torchvision;
+                  prev = prev.torch;
+                }).overrideAttrs
+                  (old: {
+                    passthru = (old.passthru or { }) // {
+                      dependencies = lib.filterAttrs (
+                        name: _: !(lib.hasPrefix "nvidia-" name || lib.hasPrefix "cuda-" name)
+                      ) (old.passthru.dependencies or { });
+                    };
+                  });
+          }
+          // lib.optionalAttrs isCuda {
+            # nixpkgs' triton-bin (= uv.lock 3.9.0) symlinks nixpkgs'
+            # ptxas and falls back to /run/opengl-driver/lib for libcuda;
+            # the PyPI wheel instead shells out to `ldconfig -p`, which a
+            # Nix image does not have.
+            triton = hacks.nixpkgsPrebuilt {
+              from = python.pkgs.triton-bin;
+              prev = prev.triton;
+            };
           };
         in
         (pkgs.callPackage pyproject-nix.build.packages {
@@ -412,6 +506,45 @@
             mainProgram = "tui";
             platforms = lib.platforms.linux;
           };
+        };
+
+      # Phase 3 of the container plan: the curated experiment source
+      # tree ($out/opt/llung/{experiments,config.yaml}) that phase 4's
+      # image lays over /. Platform-independent (a file copy); the Torch
+      # env it is paired with is not. See nix/experiment-source.nix.
+      experimentSourceFor =
+        system: config:
+        import ./nix/experiment-source.nix {
+          inherit (sharedFor system) pkgs;
+          inherit config;
+        };
+
+      # Phase 4: the reusable OCI image builder. Pairs the curated source
+      # (experimentSourceFor) with the backend's Torch env (researchFor,
+      # so the image and torch-python* share Torch construction) and
+      # records the flake revision. See nix/experiment-image.nix.
+      experimentImageFor =
+        system:
+        {
+          name,
+          tag,
+          config,
+          defaultRunDir,
+          backend ? "cpu",
+          gfxVersion ? null,
+        }:
+        import ./nix/experiment-image.nix {
+          inherit (sharedFor system) pkgs;
+          inherit
+            name
+            tag
+            backend
+            gfxVersion
+            defaultRunDir
+            ;
+          pythonEnv = (researchFor system backend).python_torch;
+          experimentRoot = experimentSourceFor system config;
+          sourceRevision = self.rev or self.dirtyRev or "dirty";
         };
 
       # The packaged app: `nix build` / `nix run` / a flake input.
@@ -714,10 +847,80 @@
         cad-python = cadFor system;
         # The pdf_read helper on its own (`nix run .#llung-pdf -- x.pdf`).
         llung-pdf = llungPdfFor system;
+        # Phase 3: the curated source tree baked into mux-cmhc images
+        # ($out/opt/llung/{experiments,config.yaml}). Verify a store-path
+        # CPU check with:
+        #   nix build .#mux-cmhc-source
+        #   nix shell .#torch-python-cpu -c torch-python \
+        #     result/opt/llung/experiments/core/cli.py check \
+        #     result/opt/llung/config.yaml --device cpu
+        mux-cmhc-source = experimentSourceFor system ./experiments/configs/mux-cmhc.yaml;
         # The python research env that used to be `default`.
         python-env = pythonSets.${system}.mkVirtualEnv "llung-env" workspace.deps.default;
         python-env-cpu = (mkPythonSets system "cpu").mkVirtualEnv "llung-env" workspace.deps.default;
+      }
+      # Phase 4: experiment OCI images. x86_64-linux only (the Torch
+      # wheels/closures and dockerTools target it); Darwin/other stay
+      # lazy and unaffected. Build without Docker or a GPU:
+      #   nix build .#mux-cmhc-image-cpu && docker load -i result
+      // lib.optionalAttrs (system == "x86_64-linux") {
+        mux-cmhc-image-cpu = experimentImageFor system {
+          name = "llung/mux-cmhc";
+          tag = "cpu";
+          backend = "cpu";
+          config = ./experiments/configs/mux-cmhc.yaml;
+          defaultRunDir = "/runs/mux-cmhc";
+        };
+        # ROCm variant: same code + config, AMD user-space Torch closure
+        # (no kernel driver). Builds GPU-free; run it on a ROCm host with
+        # --device=/dev/kfd --device=/dev/dri (phase 5). gfxVersion is the
+        # gfx1150 iGPU default, overridable at run time.
+        mux-cmhc-image-rocm = experimentImageFor system {
+          name = "llung/mux-cmhc";
+          tag = "rocm";
+          backend = "rocm";
+          config = ./experiments/configs/mux-cmhc.yaml;
+          defaultRunDir = "/runs/mux-cmhc";
+          gfxVersion = (researchFor system "rocm").gfxVersion;
+        };
+        # NVIDIA/CUDA variant (phase 4b): nixpkgs' prebuilt torch-bin
+        # (torch-2.15.0+cu132-cp314) + triton-bin + torchvision-bin, same
+        # versions as uv.lock. A container input only — not added to
+        # llungFor / gpuBackendFor / devShells (no local NVIDIA host). The
+        # image redistributes unfree NVIDIA binaries (cuDNN, cuBLAS,
+        # ptxas, ...): push to a PRIVATE registry only.
+        torch-python-cuda = (researchFor system "cuda").torch-interp;
+        python-env-cuda = (mkPythonSets system "cuda").mkVirtualEnv "llung-env" workspace.deps.default;
+        mux-cmhc-image-cuda = experimentImageFor system {
+          name = "llung/mux-cmhc";
+          tag = "cuda";
+          backend = "cuda";
+          config = ./experiments/configs/mux-cmhc.yaml;
+          defaultRunDir = "/runs/mux-cmhc";
+        };
       });
+
+      # Phase 6: a daemon-free acceptance check. Runs the canonical config
+      # through the EXACT Nix CPU Torch interpreter against the curated
+      # source store path (`cli.py check`), so `nix flake check` catches a
+      # broken config, a missing plug-in file, or a host-path leak without
+      # Docker or a GPU. Docker-dependent assertions live in
+      # scripts/smoke-experiment-image.sh instead.
+      checks.x86_64-linux =
+        let
+          system = "x86_64-linux";
+          inherit (sharedFor system) pkgs;
+          src = experimentSourceFor system ./experiments/configs/mux-cmhc.yaml;
+          py = (researchFor system "cpu").python_torch;
+        in
+        {
+          mux-cmhc-check =
+            pkgs.runCommand "mux-cmhc-check" { nativeBuildInputs = [ py ]; } ''
+              export HOME=$TMPDIR PYTHONDONTWRITEBYTECODE=1
+              ${py}/bin/python ${src}/opt/llung/experiments/core/cli.py \
+                check ${src}/opt/llung/config.yaml --device cpu | tee "$out"
+            '';
+        };
     };
 }
 

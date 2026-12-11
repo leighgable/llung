@@ -1,0 +1,100 @@
+# experiments/configs/mux-cmhc.yaml -- canonical MUX-CMHC looping LM.
+#
+# Self-contained: no dataset, no pretrained weights, no host paths.
+# Factories resolve against this directory, then experiments/, so the
+# same file works from the repo and baked into an image at
+# /opt/llung/config.yaml (EXPERIMENT-CONTAINER-PLAN.md, phases 2-4):
+#
+#   torch-python experiments/core/cli.py check experiments/configs/mux-cmhc.yaml --device cpu
+#   torch-python experiments/core/cli.py run experiments/configs/mux-cmhc.yaml \
+#       --run-dir "$LLUNG_RUNS_DIR/mux-cmhc-01"
+#
+# Origin: the working `mux-cmhc-smoke` run (2026-12-07, DONE, 3 epochs on
+# the gfx1150 iGPU), with harness and task defaults written out. A toy
+# integration config (3 short epochs), not a research result; larger
+# experiments reuse the image with another config.
+#
+# Always pass --run-dir: without it, outputs land next to this file.
+
+seed: 0
+mode: pretrain
+device: auto              # cuda (CUDA or ROCm torch) if available, else cpu
+
+model:
+  factory: models/latent_lm.py:MuxLM
+  objective: mux
+  d_model: 256
+  n_layers: 4
+  n_heads: 4
+  attn_impl: eager        # no Triton: validates on cpu, rocm and cuda alike
+  n_latents: 4
+  loop_sampler: poisson
+  loop_mean: 4
+  loop_min: 1
+  loop_max: 8
+  gamma: 20.0
+  max_span: 8
+  weighting: geometric
+  rho: 0.9
+  mux_normalize: true
+  mux_temperature: 0.2
+  step_emb_scale: 0.02
+  vicreg_weight: 0.0
+  # manifold hyper-connections (models/cmhc.py via models/residual.py)
+  residual: cmhc
+  residual_opts:
+    n: 3
+    gamma: 0.9
+    num_fracs: 1
+    num_model_layers: 4
+    stream_embed: true
+    reduce: sum
+  nextlat:
+    enabled: true
+    weight: 0.1
+    k_latent: 64
+    mux_width: 4
+    dt: 0.15
+    halt_threshold: 0.02
+    inject: true
+
+task:
+  factory: tasks/program_trace.py:ProgramTrace
+  steps: 4
+  val_size: 64
+  modulus: 100            # task defaults, pinned
+  ops: "+-*"
+
+init:                     # fresh weights: no checkpoint enters the image
+  checkpoint: null
+  convert: null
+  strict: false
+
+train:
+  epochs: 3
+  batches_per_epoch: 10
+  batch_size: 32
+  grad_accum: 1
+  optimizer: adam
+  lr: 0.0001
+  lr_schedule: constant
+  warmup_steps: 0
+  min_lr_frac: 0.1
+  weight_decay: 0.0
+  grad_clip: 10.0
+  amp: none
+  eval_batch_size: 32
+  checkpoint_every: 3
+  keep_checkpoints: 1
+
+distill:
+  teacher_checkpoint: null
+  teacher_model: null
+  alpha: 0.5
+  temperature: 1.0
+
+monitor:
+  watch: []               # legacy alerts (val_loss)
+  spikes:
+  - grad_norm
+  show: []

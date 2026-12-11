@@ -10,4 +10,3 @@ data/
 __pycache__/
 .venv/
 experiments/docs/*
-experiments/models/*

@@ -227,7 +227,14 @@ for long jobs choose `train.batches_per_epoch` to give an epoch every few
 minutes. Per-optimizer-step TensorBoard scalars (`train.tb_every`) are a
 possible later addition and are not needed for the first images.
 
-## Phase 2 — Canonical MUX-CMHC experiment config
+## Phase 2 — Canonical MUX-CMHC experiment config — ✅ DONE
+
+> **Status: implemented.** `experiments/configs/mux-cmhc.yaml`,
+> `experiments/core/tests/test_configs.py`, `.gitignore`. Core suite: 102
+> passed. Full CPU run of the canonical config with `--run-dir`: `DONE` in
+> 52 s. It has the same 33 `metrics.csv` columns as `mux-cmhc-smoke`, and the
+> loss curve matches (val 121 → 56 → 43, vs smoke 118 → 56).
+> See "Implementation notes" at the end of this phase.
 
 Create `experiments/configs/mux-cmhc.yaml` from the working local
 `mux-cmhc-smoke` run, resolving harness defaults rather than depending on a
@@ -281,7 +288,46 @@ Also remove the broad `experiments/models/*` ignore rule. Rely on the existing
 `__pycache__/` rule for generated files. Only intentional, tracked source files
 should enter flake images.
 
-## Phase 3 — Curated experiment source derivation
+### Implementation notes (as built)
+
+- **Config.** It is the smoke run's config, plus the harness defaults that
+  matter (`init` with explicit nulls) and the task defaults that are pinned
+  (`modulus: 100`, `ops: "+-*"`). GA/RL-only `train` keys are left to
+  `merge_config`. The header documents usage and notes that `--run-dir` is
+  mandatory in practice.
+- **`test_configs.py`.** It runs for every `experiments/configs/*.yaml`:
+  - no host paths (`/`, `~`, `/home/`, `/nix/store/`);
+  - every plug-in source the experiment loads (`Experiment.sources`, i.e.
+    the same set as `run_dir/src/`) is tracked by git, which is exactly what
+    a flake source contains (skipped outside a git checkout);
+  - `check` passes on CPU. The only tolerated warning is the known dead
+    `*.residual_scale` parameter (`models/cmhc.py`: "legacy, unused in
+    v18"); any other warning fails. Once that parameter is deleted or
+    used, drop `KNOWN_DEAD` from the test.
+- **`.gitignore`.** The `experiments/models/*` rule is removed. The 22 `.pyc`
+  files that were tracked despite `__pycache__/` are now untracked
+  (`git rm --cached`; still on disk), so test runs no longer dirty the tree
+  or change the flake source hash.
+- **Found while narrowing the rule.** Tracked
+  `core/tests/test_saccade_phases.py` imports `models/saccade_training.py`,
+  which was ignored and is still untracked. A clean checkout fails that test
+  module at import. This is the silent-loss problem the rule change targets.
+  Commit `saccade_training.py` (or move the test) before Phase 6's
+  clean-checkout run. The mux-cmhc image does not depend on it.
+- **Newly visible untracked files** (for the owner to decide, not committed
+  here): `models/{fae,fovea,saccade,saccade_training}.py` and the
+  `models/*.md` notes.
+
+## Phase 3 — Curated experiment source derivation — ✅ DONE
+
+> **Status: implemented and verified.** `nix/experiment-source.nix`, plus the
+> `experimentSourceFor` helper and the `mux-cmhc-source` output in `flake.nix`.
+> `nix build .#mux-cmhc-source` produces a 1.3 MB tree (34 files). A CPU
+> `check` AND a full 3-epoch `run --run-dir` from the read-only store path
+> both succeed: same `val_loss` (500.56 for check; 121→56→43 for the run) as
+> the repo-path Phase 2 results, and the `run_dir/src/` snapshot captures the
+> expected 18 files including `tokenizer.json`. Existing flake outputs are
+> unchanged. See "Implementation notes" at the end of this phase.
 
 Implement `nix/experiment-source.nix` with an explicit fileset. Include only
 runtime files:
@@ -314,7 +360,54 @@ Use a derivation that installs the tree at:
 Keep that derivation separate from `pythonEnv` so source/config edits replace a
 small image layer while Torch dependency layers remain stable.
 
-## Phase 4 — Reusable `buildLayeredImage` function
+### Implementation notes (as built)
+
+- **Signature.** `nix/experiment-source.nix` is a function
+  `{ pkgs, config, lib ? pkgs.lib }` → derivation. `config` is the YAML file
+  installed as `/opt/llung/config.yaml`; the experiments tree lives at
+  `/opt/llung/experiments/`. `flake.nix` wires it through
+  `experimentSourceFor = system: config: import ./nix/experiment-source.nix
+  { inherit (sharedFor system) pkgs; inherit config; }`, and exposes
+  `mux-cmhc-source = experimentSourceFor system ./experiments/configs/mux-cmhc.yaml`.
+  Phase 4's `experimentImageFor` will call `experimentSourceFor` to get its
+  `experimentRoot`.
+- **Explicit, enumerated fileset** (`lib.fileset`), not a `models/*.py` glob:
+  a glob would pull untracked `fae.py`/`saccade*.py` in from a dirty tree and
+  silently grow the image. The models included are exactly the mux-cmhc import
+  graph (`latent_lm`, `transformer`, `residual`, `cmhc`, `feedback`,
+  `hres_capture`, `next_latent_mux`), plus `core/{cli,train,monitor,tasks}.py`,
+  `tasks/program_trace.py`, `codetok/{__init__.py,tokenizer.json}`, and
+  `_vendor/einops`. The einops **test-suite** is subtracted
+  (`fs.difference`): it would otherwise reference tf/flax/paddle test imports.
+- **Confirms the fileset is complete.** The store-path `run`'s `src/` snapshot
+  (the engine's own record of every file the plug-ins actually imported) is a
+  strict subset of the baked tree — nothing the model loaded is missing.
+- **Comment in the file** states that Nix cannot infer the plug-in graph
+  (string factories, `importlib`, the `_llung_models` synthetic package,
+  `__snapshot__` resources), so a new architecture or non-Python resource
+  must be added to the fileset by hand. The clean-checkout build and the smoke
+  script (phase 6) are the backstops.
+- **`runCommandLocal`** (a trivial `cp`), platform-independent, so
+  `mux-cmhc-source` is exposed for all systems even though the paired Torch
+  env and the images are `x86_64-linux`.
+- **Not covered here:** `core/saccade_phases.py` is deliberately excluded (a
+  separate active-vision arc; imports the untracked `models/saccade_training.py`
+  and is unrelated to mux-cmhc).
+
+## Phase 4 — Reusable `buildLayeredImage` function — ✅ DONE (CPU)
+
+> **Status: implemented and verified on CPU.** `nix/experiment-image.nix`, the
+> `experimentImageFor` helper and the `mux-cmhc-image-cpu` output in
+> `flake.nix`. `nix build .#mux-cmhc-image-cpu` produces a 1.3 GB tarball with
+> no Docker or GPU. Loaded into Docker and exercised end to end as non-root
+> (uid 1000): image config matches the spec (entrypoint, Cmd, numeric user,
+> volumes, env, labels, `StopSignal`); `check`, the default training `run`
+> (`DONE`, loss 121→56→43, checkpoints + `src/` snapshot in the mounted
+> `/runs`), `status`, `ls`, live TensorBoard over a published
+> `127.0.0.1:PORT`, `docker stop`→SIGTERM→`FAILED` (~1 s), and the
+> occupied-run-dir refusal all behave as designed. The `rocm` and `cuda`
+> outputs are deferred to phases 4b/6. See "Implementation notes" at the end
+> of this phase.
 
 Implement `nix/experiment-image.nix` as a function taking approximately:
 
@@ -463,7 +556,64 @@ GPU images (`rocm`, `cuda`) additionally need, in `copyToRoot`/`Env`:
   `./result | skopeo copy docker-archive:/dev/stdin docker://…`). It avoids a
   second multi-GB tarball in the Nix store. Same arguments otherwise.
 
-## Phase 4b — NVIDIA/CUDA backend via `torch-bin`
+### Implementation notes (as built)
+
+- **`contents`, not `copyToRoot`.** The pinned nixpkgs'
+  `dockerTools.buildLayeredImage` (via `streamLayeredImage`) takes `contents`;
+  `copyToRoot` is rejected (`unexpected argument`). Same effect: each store
+  path's tree is laid at `/`. `includeNixDB` defaults false, so no Nix
+  database or Nix binary enters the image, as required.
+- **`experiment-image.nix` signature** is `{ pkgs, lib?, name, tag, pythonEnv,
+  experimentRoot, defaultConfig?, defaultRunDir, backend?, gfxVersion?,
+  sourceRevision? }`. `flake.nix`'s `experimentImageFor system { name, tag,
+  config, defaultRunDir, backend?, gfxVersion? }` supplies `pythonEnv =
+  (researchFor system backend).python_torch` and `experimentRoot =
+  experimentSourceFor system config`, so the image and `torch-python*` share
+  one Torch construction. `sourceRevision = self.rev or self.dirtyRev or
+  "dirty"` (the test image was labelled `…-dirty`, as expected for an
+  uncommitted tree).
+- **`PATH`** is built with `lib.makeBinPath [ pythonEnv coreutils bash ]`
+  (plus `gcc` on GPU), rather than hand-joined.
+- **gcc/CC gating.** `gpu = backend != "cpu"`. The CPU image (eager attention,
+  no Triton) stays gcc-free; `rocm`/`cuda` add `pkgs.gcc` to `contents`/`PATH`
+  and set `CC`. Verified only by construction on CPU; the Triton toolchain is
+  a phase-6 GPU-runtime check.
+- **Config path resolves through the symlink.** In-container, `cli.py` reports
+  the config as the `…-llung-experiment-source` store path (both
+  `/opt/llung/config.yaml` and `/opt/llung/experiments` are store symlinks).
+  Plug-ins still resolve, because `EXPERIMENTS` derives from the CLI file's
+  own location. No behavioural difference.
+- **`x86_64-linux` only**, via `lib.optionalAttrs (system == "x86_64-linux")`
+  around the image output; Darwin/other systems are untouched and lazy.
+- **`maxLayers = 100`; `created` left at the deterministic epoch default.**
+- **Not yet done here:** `streamLayeredImage` (plan suggests it for the
+  multi-GB GPU images) — the CPU image uses `buildLayeredImage` and a 1.3 GB
+  tarball loads fine. Revisit when wiring `cuda` in phase 4b/6.
+
+## Phase 4b — NVIDIA/CUDA backend via `torch-bin` — ⚠️ IMPLEMENTED, NOT TESTED
+
+> **Status: implemented; builds and GPU runtime deliberately NOT exercised**
+> (owner is running a CPU experiment on this machine and asked to avoid the
+> multi-GB CUDA closure build). `flake.nix` (`mkPythonSets` gains the `cuda`
+> backend; `cudaUnfree`; `torch-python-cuda`, `python-env-cuda`,
+> `mux-cmhc-image-cuda` outputs on `x86_64-linux`) and `nix/experiment-image.nix`
+> (the libcuda-finding entrypoint shim, NVIDIA env, CUDA labels).
+>
+> Verified by **evaluation only** (no `nix build`): all three CUDA outputs
+> produce valid `drvPath`s — so the `torch-bin` / `triton-bin` /
+> `torchvision-bin` swap, the scoped `allowUnfreePredicate`, and the
+> `torchFrom.version == uv.lock` assert all pass. The isolation guarantee was
+> checked mechanically: `default`, `torch-python`/`-cpu`, `python-env`/`-cpu`,
+> `llung-research`/`-cpu`, `mux-cmhc-image-cpu`/`-rocm`, and all three
+> devShells have **byte-for-byte identical `drvPath`s** before and after this
+> change.
+>
+> **Remaining (needs an NVIDIA host):** `nix build .#mux-cmhc-image-cuda`
+> (expect ~5–8 GB, first build fetches/patches `torch-bin` locally), the CUDA
+> acceptance test (`torch.__version__` `2.15.0+cu132`, `torch.version.cuda`,
+> `torch.cuda.is_available()`, device name, one bf16 matmul, one `@triton.jit`
+> kernel), the smoke config on `--device cuda`, and a private-registry push.
+> See "Implementation notes" at the end of this phase.
 
 ### What `torch-bin` is (and is not)
 
@@ -645,7 +795,54 @@ Same builder as Phase 4, with:
   ptxas, …). Push to a private registry only, until the NVIDIA EULA terms
   are checked for any public distribution.
 
-## Phase 5 — User-facing container contract
+### Implementation notes (as built)
+
+- **`mkPythonSets` restructure keeps cpu/rocm byte-for-byte.** `assertOneOf`
+  and the `torchFrom.version` assert add no derivation inputs; the nixpkgs
+  import uses `… // lib.optionalAttrs isCuda { config.allowUnfreePredicate = …; }`,
+  so cpu/rocm import with no `config` attr exactly as before; `torchFrom` /
+  `dropNvidia` / `stripDeps` are let-bindings whose cpu/rocm results equal the
+  old inline expressions. Confirmed by the empty before/after `drvPath` diff.
+- **`dropNvidia`.** cpu/rocm drop `nvidia-*` and `cuda-*`; cuda drops `nvidia-*`
+  and `cuda-toolkit` only, **keeping** `cuda-bindings` (+ `cuda-pathfinder`)
+  from `uv.lock`, which `torch-bin` lists as a runtime dependency.
+- **torchvision.** cuda uses `torchvision-bin` (linked against `torch-bin`);
+  the cpu/rocm branch is kept verbatim including the pre-existing R2 quirk
+  (`prev = prev.torch`, links nixpkgs' CPU torch), so hashes do not move. Fix
+  R2 in its own commit later.
+- **triton-bin** is swapped in for cuda only (`lib.optionalAttrs isCuda`),
+  because the PyPI triton wheel shells out to `ldconfig -p` (absent in a Nix
+  image) while `triton-bin` symlinks nixpkgs' `ptxas` and falls back to
+  `/run/opengl-driver/lib` for `libcuda`.
+- **Image builder (`nix/experiment-image.nix`).** `cuda = backend == "cuda"`
+  selects a bash **entrypoint shim** (`pkgs.writeShellScript`) that scans
+  `/run/opengl-driver/lib`, `/usr/local/nvidia/lib64`, `/usr/lib64`,
+  `/usr/lib/x86_64-linux-gnu` for `libcuda.so.1`, exports
+  `LD_LIBRARY_PATH`/`TRITON_LIBCUDA_PATH` to that dir only, then `exec`s the
+  same `python cli.py "$@"` (still PID 1; Cmd overrides work unchanged). Adds
+  `NVIDIA_VISIBLE_DEVICES=all`, `NVIDIA_DRIVER_CAPABILITIES=compute,utility`,
+  `CC` (via the shared `gpu` branch), the `gcc` toolchain, and the
+  `dev.llung.experiment.cuda=13` / `min-nvidia-driver=580` labels. No
+  `HSA_OVERRIDE_GFX_VERSION` (gfxVersion stays null).
+- **Not added, by design:** `cuda` is absent from `llungFor`, `gpuBackendFor`,
+  and the devShells (no local NVIDIA host; the CUDA env is a container input).
+  `config.cudaSupport = true` is NOT set (it would rebuild unrelated packages
+  from source and is unnecessary for `torch-bin`).
+- **Still `buildLayeredImage`, not `streamLayeredImage`.** The plan suggests
+  streaming for the multi-GB image; kept on the one code path for now (`docker
+  load -i result` works). Switching to `streamLayeredImage` (`./result | docker
+  load`) is a one-line builder change to revisit when the image is first built
+  on a GPU host.
+
+## Phase 5 — User-facing container contract — ✅ DONE
+
+> **Status: implemented.** `experiments/README.md` gains a "Scaled-up training
+> in containers" section documenting build/load/run, the new-run-dir rule,
+> every subcommand, live TensorBoard + SSH tunnel + sidecar + pull-and-view,
+> custom config / external data, ROCm, stop behaviour, and verification. The
+> CPU and (added this phase) ROCm image outputs both exist and evaluate; the
+> CUDA variant stays deferred to phase 4b. All the documented CPU commands are
+> exercised by `scripts/smoke-experiment-image.sh` (phase 6).
 
 ### CPU smoke run
 
@@ -776,7 +973,16 @@ The existing SIGTERM handler should write `FAILED` with `Stopped` in the run
 sentinel. An interrupted optimizer step is not checkpointed; phase 1 does not
 promise resume.
 
-## Phase 6 — Verification and acceptance
+## Phase 6 — Verification and acceptance — ✅ DONE (CPU/host; GPU-host deferred)
+
+> **Status: implemented and run on CPU.** `scripts/smoke-experiment-image.sh`
+> (all 11 steps pass against Docker 29, non-root uid 1000) and a daemon-free
+> `checks.x86_64-linux.mux-cmhc-check` (builds: runs `cli.py check` through the
+> Nix CPU Torch interpreter against the curated source store path, in a
+> network-less sandbox). Host checks 1–2 pass (102 core tests; canonical
+> `check` via `.#torch-python-cpu` → `val_loss 500.56`). The `rocm` image
+> builds GPU-free; GPU-host runtime acceptance (ROCm detect, CUDA 4b) remains
+> for a machine with the hardware. See "Implementation notes" at the end.
 
 ### Host/static checks
 
@@ -858,6 +1064,44 @@ source-level `cli.py check` with the CPU interpreter.
   `run` and via `board`, and a laptop sees it through an SSH tunnel.
 - `experiments/README.md` documents build/load/run/custom-config/GPU commands.
 
+### Implementation notes (as built)
+
+Done and verified on this CPU/AMD host:
+
+- **`scripts/smoke-experiment-image.sh`** — builds `.#mux-cmhc-image-cpu`,
+  loads it, and runs all 11 plan steps as uid 1000: `check` (no writes, only
+  the known `residual_scale` warning tolerated); full run → `DONE exit=0`,
+  ≥3 metrics rows with `val_loops`/`val_nextlat`/`train_nextlat_kl` columns,
+  `checkpoints/latest.pt`, `src/codetok/tokenizer.json`; `status`/`ls` on
+  `/runs` paths; `/opt/llung` proven read-only; a long run with
+  `-p 127.0.0.1:PORT:6006` whose board lists the run AND returns a `val_loss`
+  scalar; `docker stop` → `FAILED(Stopped)`, no `DONE`, read-only config dir
+  untouched; a `board /runs` sidecar over a read-only mount; and the offline
+  env asserted. `SKIP_BUILD=1` reuses a loaded image; `LLUNG_DOCKER=podman`
+  and `LLUNG_SMOKE_PORT` are honoured. The two shell probes override the
+  entrypoint (`--entrypoint bash`), since the image entrypoint is the CLI.
+- **`checks.x86_64-linux.mux-cmhc-check`** — a `runCommand` that runs the
+  canonical config through `(researchFor "cpu").python_torch` against the
+  phase-3 source store path. It builds in Nix's network-less sandbox, so a
+  green `nix flake check` *is* the offline + no-host-path acceptance for the
+  config/source. `created`/hashes are deterministic.
+- **`.#mux-cmhc-image-rocm`** added to `flake.nix` (completes phase 4's
+  wiring): same builder, `backend = "rocm"`, `gfxVersion` from
+  `researchFor`. Evaluates; builds GPU-free.
+- **Existing outputs unchanged.** `mux-cmhc-image-cpu`'s `drvPath` is byte-for
+  byte the same as before this phase, and `default`/`torch-python-cpu` still
+  evaluate — the new `checks` and `rocm` output add nothing to their inputs.
+
+Deferred (needs the hardware or phase 4b):
+
+- `.#mux-cmhc-image-cuda` and the CUDA acceptance test (phase 4b: `torch-bin`
+  python-set, scoped unfree).
+- ROCm GPU-host runtime acceptance (`torch.cuda.is_available()`, device name,
+  the smoke config on `--device cuda` through ROCm).
+- A clean-checkout build (host/static check 4): still recommended before a
+  release, and it will surface the tracked-test-needs-untracked-file issue
+  noted in phase 2 (`test_saccade_phases.py` ↔ `models/saccade_training.py`).
+
 ## Later optimizations — deliberately not blockers
 
 1. **Dependency profiles.** Move `pytest` and `hypothesis` to development
@@ -882,16 +1126,26 @@ source-level `cli.py check` with the CPU interpreter.
 1. ~~Add external `--run-dir`, compatibility tests, and overwrite guards.~~
    ✅ Done, together with the TensorBoard flush, `board`, and `run --board`
    (Phase 1b).
-2. Add canonical `mux-cmhc.yaml`; narrow the model ignore rule.
-3. Add curated source derivation and verify CPU `check` from a Nix-store path.
-4. Add generic `nix/experiment-image.nix` and CPU flake output.
-5. Build/load/run the CPU image; add the smoke script and documentation.
+2. ~~Add canonical `mux-cmhc.yaml`; narrow the model ignore rule.~~ ✅ Done
+   (+ `test_configs.py`, tracked `.pyc` removed).
+3. ~~Add curated source derivation and verify CPU `check` from a Nix-store
+   path.~~ ✅ Done (`nix/experiment-source.nix`, `.#mux-cmhc-source`; store-path
+   `check` and full `run` both verified).
+4. ~~Add generic `nix/experiment-image.nix` and CPU flake output.~~ ✅ Done
+   (`experimentImageFor`, `.#mux-cmhc-image-cpu`).
+5. ~~Build/load/run the CPU image; add the smoke script and documentation.~~
+   ✅ Done (`scripts/smoke-experiment-image.sh`, `checks.x86_64-linux`,
+   `experiments/README.md`, `.#mux-cmhc-image-rocm`).
 6. Add ROCm output and validate on the gfx1150 host.
-7. Record existing `drvPath`s; add the `cuda` backend (`torch-bin`,
-   `triton-bin`, `torchvision-bin`, scoped unfree); confirm the empty diff.
-8. Add `torch-python-cuda` and verify `import torch` without a GPU
-   (`torch.cuda.is_available()` is `False`, no import error).
-9. Add the CUDA image, push to a private registry, validate on a cloud host.
+7. ~~Record existing `drvPath`s; add the `cuda` backend (`torch-bin`,
+   `triton-bin`, `torchvision-bin`, scoped unfree); confirm the empty diff.~~
+   ✅ Done; empty diff confirmed.
+8. ~~Add `torch-python-cuda`~~ ✅ Added (`torch-python-cuda`, `python-env-cuda`,
+   `mux-cmhc-image-cuda`), evaluate cleanly. **Not yet built/imported** —
+   `torch.cuda.is_available()` without a GPU is untested (owner deferred the
+   CUDA closure build).
+9. ⚠️ Build the CUDA image, push to a private registry, validate on a cloud
+   host — **remaining** (needs an NVIDIA host).
 10. Only then consider dependency slimming or Python packaging refactors.
 
 ## Review notes on the existing flake/plan

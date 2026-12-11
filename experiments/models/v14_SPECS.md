@@ -1,0 +1,4 @@
+1. Token-Conditional Router Input (Crucial): Subtract the non-parametric EMA running mean \(\mu _{X,k}\) from \(X_{k}\) before the router's RMSNorm (not after the linear projection, since softmax is already invariant to per-token permutation mean), and keep residual_scale moderate (×5 to ×10, not ×30).
+2. Keep β_content = 0.8 constant + raise fb group grad cap 5 → 15: Don't reduce β_content to 0.6 (that would starve content at K=8/16); raising the fb cap to 15 gives feedback.proj enough bandwidth to keep content_frac ≥ 0.35 during the K=8 block.
+3. 300 steps/block (200 + 3×300 = 1100 steps): Gives K=4 and K=8 enough steps for answer_acc to reach ~1.0 before stepping up depth.
+Once v14 finishes, share the p_tokenstd and content_frac metrics across K=4, 8, 16 if you'd like to verify that token-conditional routing is genuinely active
