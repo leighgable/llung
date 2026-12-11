@@ -1,4 +1,4 @@
-// crates/agent/src/status.rs
+// crates/agent-api/src/status.rs
 //
 // What an agent is doing right now, shared with the UI. The agent loop
 // is busy (and deaf to commands) during a turn, so the UI reads this

@@ -24,8 +24,8 @@ pub fn should_dial_for_mesh(
 }
 
 /// Human description of an effect tier for permission prompts.
-pub fn tier_label(tier: agent::effects::Tier) -> &'static str {
-    use agent::effects::Tier;
+pub fn tier_label(tier: agent_api::effects::Tier) -> &'static str {
+    use agent_api::effects::Tier;
     match tier {
         Tier::Wasm => "",
         Tier::FsRead => " (filesystem read)",
@@ -36,21 +36,6 @@ pub fn tier_label(tier: agent::effects::Tier) -> &'static str {
         Tier::Host => " (host publish)",
         Tier::Net => " (network)",
     }
-}
-
-/// Bytes of the budgeted summary-tree view an agent would read for
-/// `messages` — a dry-run with the rule-based summarizer (no model
-/// calls, so the status row stays instant). Returns None when the
-/// compressor cannot run (shouldn't happen; the caller falls back).
-pub fn compressed_view_bytes(
-    messages: &[llung_core::network::message::ChatMessage],
-    budget: usize,
-) -> Option<usize> {
-    use agent::history::{HeadlineSummarizer, HistoryCompressor};
-    let compressor = HistoryCompressor::new(Box::new(HeadlineSummarizer::new()), budget);
-    let tree = futures::executor::block_on(compressor.compress(messages));
-    let view = compressor.flatten_budgeted(&tree, budget);
-    Some(view.len())
 }
 
 /// 950 → "950", 3456 → "3.5k", 1_234_567 → "1.2M".
@@ -83,9 +68,9 @@ mod tests {
 
     #[test]
     fn tier_labels_describe_effect_classes() {
-        assert_eq!(tier_label(agent::effects::Tier::Wasm), "");
-        assert_eq!(tier_label(agent::effects::Tier::ProcBash), " (sandboxed shell)");
-        assert_eq!(tier_label(agent::effects::Tier::Gpu), " (GPU)");
+        assert_eq!(tier_label(agent_api::effects::Tier::Wasm), "");
+        assert_eq!(tier_label(agent_api::effects::Tier::ProcBash), " (sandboxed shell)");
+        assert_eq!(tier_label(agent_api::effects::Tier::Gpu), " (GPU)");
     }
 
     #[test]

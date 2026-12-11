@@ -214,9 +214,9 @@ impl ClientCore {
                     return Ok(None);
                 };
                 let answer = match ans {
-                    "y" | "yes" | "once" => agent::permissions::PermissionAnswer::Once,
-                    "always" | "standing" => agent::permissions::PermissionAnswer::Standing,
-                    "n" | "no" | "deny" => agent::permissions::PermissionAnswer::Deny,
+                    "y" | "yes" | "once" => agent_api::permissions::PermissionAnswer::Once,
+                    "always" | "standing" => agent_api::permissions::PermissionAnswer::Standing,
+                    "n" | "no" | "deny" => agent_api::permissions::PermissionAnswer::Deny,
                     _ => {
                         self.notice("usage: /remote <request-id> <y|n|always>");
                         return Ok(None);

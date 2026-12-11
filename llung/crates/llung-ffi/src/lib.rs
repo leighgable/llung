@@ -27,6 +27,13 @@ use tokio::sync::mpsc;
 
 uniffi::setup_scaffolding!();
 
+/// Whether this build can host agents on the device. Where it cannot,
+/// `spawn_agent` posts a notice and spawns nothing.
+#[uniffi::export]
+pub fn local_agents_supported() -> bool {
+    llung_client::local::SUPPORTED
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // Errors
 // ─────────────────────────────────────────────────────────────────────
@@ -186,7 +193,7 @@ fn prompt_key(p: &PermissionPromptDto) -> String {
     format!("{}\u{0}{}\u{0}{}", p.agent_id, p.effect, p.summary)
 }
 
-fn prompt_dto(req: &agent::permissions::PermissionRequest) -> PermissionPromptDto {
+fn prompt_dto(req: &agent_api::permissions::PermissionRequest) -> PermissionPromptDto {
     PermissionPromptDto {
         agent_name: req.agent_name.clone(),
         agent_id: req.agent_id.clone(),
@@ -224,9 +231,9 @@ pub enum PermissionAnswerDto {
     Deny,
 }
 
-impl From<PermissionAnswerDto> for agent::permissions::PermissionAnswer {
+impl From<PermissionAnswerDto> for agent_api::permissions::PermissionAnswer {
     fn from(a: PermissionAnswerDto) -> Self {
-        use agent::permissions::PermissionAnswer as A;
+        use agent_api::permissions::PermissionAnswer as A;
         match a {
             PermissionAnswerDto::Once => A::Once,
             PermissionAnswerDto::Standing => A::Standing,
@@ -555,7 +562,7 @@ impl Actor {
             .iter()
             .map(|(name, handle)| AgentDto {
                 name: name.clone(),
-                status: agent::status::snapshot(handle).short(),
+                status: agent_api::status::snapshot(handle).short(),
             })
             .collect();
         agents.sort_by(|a, b| a.name.cmp(&b.name));
@@ -579,8 +586,8 @@ impl Actor {
     /// TUI's run loop.
     async fn run(
         mut self,
-        mut stream_rx: mpsc::Receiver<agent::AgentStream>,
-        mut perm_rx: mpsc::Receiver<agent::permissions::PermissionRequest>,
+        mut stream_rx: mpsc::Receiver<agent_api::AgentStream>,
+        mut perm_rx: mpsc::Receiver<agent_api::permissions::PermissionRequest>,
         mut image_rx: Option<mpsc::Receiver<ImageResult>>,
     ) {
         let mut cmd_rx = self.cmd_rx.take().expect("actor built with a command receiver");
@@ -708,7 +715,7 @@ impl Actor {
                     }
                 }
                 Some(stream) = stream_rx.recv() => {
-                    use agent::AgentStream as S;
+                    use agent_api::AgentStream as S;
                     let (state, message_id, sender, delta) = match stream {
                         S::Working { message_id, sender_name, .. } =>
                             (StreamState::Working, message_id, sender_name, String::new()),
@@ -744,7 +751,7 @@ impl Actor {
             }
         }
         // Sandboxed tool processes do not die with the app on macOS.
-        let _ = tokio::task::spawn_blocking(agent::sandbox::shutdown).await;
+        let _ = tokio::task::spawn_blocking(llung_client::local::shutdown).await;
         tracing::info!("llung-ffi actor stopped");
     }
 }
@@ -756,8 +763,8 @@ impl Actor {
 /// receivers it selects over.
 type ActorParts = (
     Actor,
-    mpsc::Receiver<agent::AgentStream>,
-    mpsc::Receiver<agent::permissions::PermissionRequest>,
+    mpsc::Receiver<agent_api::AgentStream>,
+    mpsc::Receiver<agent_api::permissions::PermissionRequest>,
     Option<mpsc::Receiver<ImageResult>>,
 );
 
@@ -785,9 +792,9 @@ fn build_actor(
 
     // Agent streaming + permission prompts arrive on channels the
     // frontend owns (same wiring as the TUI and CLI loops).
-    let (stream_tx, stream_rx) = mpsc::channel::<agent::AgentStream>(256);
+    let (stream_tx, stream_rx) = mpsc::channel::<agent_api::AgentStream>(256);
     core.stream_tx = Some(stream_tx);
-    let (perm_tx, perm_rx) = mpsc::channel::<agent::permissions::PermissionRequest>(32);
+    let (perm_tx, perm_rx) = mpsc::channel::<agent_api::permissions::PermissionRequest>(32);
     core.perm_tx = Some(perm_tx);
     let image_rx = core.image_result_rx.take();
 
@@ -1107,7 +1114,7 @@ mod tests {
 
     #[test]
     fn permission_answers_round_trip() {
-        use agent::permissions::PermissionAnswer as A;
+        use agent_api::permissions::PermissionAnswer as A;
         assert_eq!(A::from(PermissionAnswerDto::Once), A::Once);
         assert_eq!(A::from(PermissionAnswerDto::Standing), A::Standing);
         assert_eq!(A::from(PermissionAnswerDto::Deny), A::Deny);
@@ -1116,13 +1123,13 @@ mod tests {
     #[test]
     fn prompts_carry_the_tier_and_standing_flag() {
         let (respond, _rx) = tokio::sync::oneshot::channel();
-        let req = agent::permissions::PermissionRequest {
+        let req = agent_api::permissions::PermissionRequest {
             request_id: "req-test".into(),
             expires_at: 1_000_000,
             agent_name: "scout".into(),
             agent_id: "being1".into(),
             effect: "gpu:torch".into(),
-            tier: agent::effects::Tier::Gpu,
+            tier: agent_api::effects::Tier::Gpu,
             summary: "run a training step".into(),
             allow_standing: true,
             respond,

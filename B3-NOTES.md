@@ -149,16 +149,19 @@ Linux is unaffected (`targets = []`).
    on Apple platforms until A6 lands the `security-framework` backend.
    `LLUNG_<PROVIDER>_API_KEY` still works. Local models (llama-server,
    no key) are unaffected — which is why plan rule 5 puts them first.
-5. **iOS never links `agent` — still open.** `llung-client` depends on
-   `agent` unconditionally (B1 deferred the cfg split to B3; B3's own
-   bullet list does not include it, and doing it blind — with no iOS
-   target installed here to compile-check — would ship unverifiable
-   code). So an iOS build of `llung-ffi` currently pulls `agent` →
-   `agent-rt` → wasmtime. This is the first thing to do on a Mac with
-   the iOS target available: the facade design is in
-   `B1-CLIENT-EXTRACTION.md` §B1 (tools facade, cfg stubs for
-   permissions/stream/status/places, `Action::SpawnAgent` →
-   "agents run on a desktop peer").
+5. **iOS never links `agent`.** The types a frontend exchanges with
+   an agent loop live in `crates/agent-api` (spawn config, effect
+   tiers, permission prompts, status, `AgentCommand`, `AgentStream`,
+   `CompressorConfig`, `places::Change`, model defaults); `agent`
+   re-exports them under their old paths. `llung-client` and
+   `llung-ffi` depend on `agent-api` everywhere and on `agent` only
+   off iOS (`[target.'cfg(not(target_os = "ios"))'.dependencies]`).
+   Everything that needs a running agent goes through
+   `llung-client/src/local.rs`: tool listing, `/plot`, agent places,
+   the status row's context size, sandbox shutdown. On iOS those say
+   "agents run on a desktop peer" or do nothing, `spawn_agent` posts
+   that notice, and startup restore is skipped. The bridge exports
+   `local_agents_supported()` for the UI.
 
 ## Bug found by the new end-to-end test (fixed)
 

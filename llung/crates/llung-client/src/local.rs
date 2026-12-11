@@ -1,0 +1,132 @@
+//! Agent hosting on this machine: the tool catalogue, the directories
+//! agents work in, locally run tools and the sandbox. Desktop targets
+//! do this through the `agent` crate. iOS hosts no agents: listings
+//! there say so, tools and place changes are refused, and the rest are
+//! no-ops.
+
+/// Whether this build can host agents.
+pub const SUPPORTED: bool = cfg!(not(target_os = "ios"));
+
+/// What a request to host an agent is told where `SUPPORTED` is false.
+pub const UNSUPPORTED: &str = "agents run on a desktop peer";
+
+/// What a change to the agent places did.
+pub struct PlacesReport {
+    pub changes: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+pub use imp::*;
+
+#[cfg(not(target_os = "ios"))]
+mod imp {
+    use super::PlacesReport;
+    use agent_api::places::Change;
+    use llung_core::network::message::ChatMessage;
+
+    /// `/tools` output: every tool this install can run (empty `name`),
+    /// or one tool's description, usage and argument schema. A tool this
+    /// install cannot run is absent from the list; asked for by name,
+    /// its entry says why.
+    pub fn tool_listing(name: &str) -> Vec<String> {
+        let catalog = agent::tools::tool_catalog();
+        if name.is_empty() {
+            let mut lines = vec!["Tools:".to_string()];
+            for spec in agent::tools::available_tools() {
+                lines.push(format!("  {} — {}", spec.name, spec.description));
+            }
+            lines.push("Usage: /tools <name> — full description and arguments".into());
+            return lines;
+        }
+        let Some(spec) = catalog.iter().find(|t| t.name == name) else {
+            return vec![format!("Unknown tool '{name}' — try /tools for the list")];
+        };
+        let mut lines = vec![
+            format!("{} — {}", spec.name, spec.description),
+            format!("usage: {}", spec.usage),
+        ];
+        if let Some(reason) = agent::tools::unavailable_reason(spec.name) {
+            lines.insert(1, format!("(not in this build) {reason}"));
+        }
+        if let Ok(schema) = serde_json::from_str::<serde_json::Value>(spec.schema) {
+            if let Ok(pretty) = serde_json::to_string_pretty(&schema) {
+                lines.push("arguments (JSON schema):".into());
+                lines.extend(pretty.lines().map(str::to_string));
+            }
+        }
+        lines
+    }
+
+    /// Run tool `name` in this process on JSON `arguments`, outside any
+    /// agent turn. Returns the tool's output.
+    pub async fn run_tool(name: &str, arguments: &str) -> Result<String, String> {
+        agent::tools::run_tool_locally(name, arguments).await
+    }
+
+    /// One line per agent place, then a warning line when the saved
+    /// places could not be read.
+    pub fn places_lines() -> Vec<String> {
+        let mut lines = agent::places::current().describe();
+        if let Some(err) = agent::places::load_error() {
+            lines.push(format!("⚠ could not read the saved places: {err}"));
+        }
+        lines
+    }
+
+    /// Apply `change` to the live agent places and save it.
+    pub fn places_change(change: Change) -> Result<PlacesReport, String> {
+        let report = agent::places::change(change)?;
+        Ok(PlacesReport { changes: report.changes, warnings: report.warnings })
+    }
+
+    /// Bytes of the budgeted summary-tree view an agent would read for
+    /// `messages`, computed with the rule-based summarizer (no model
+    /// call).
+    pub fn compressed_view_bytes(messages: &[ChatMessage], budget: usize) -> Option<usize> {
+        use agent::history::{HeadlineSummarizer, HistoryCompressor};
+        let compressor = HistoryCompressor::new(Box::new(HeadlineSummarizer::new()), budget);
+        let tree = futures::executor::block_on(compressor.compress(messages));
+        Some(compressor.flatten_budgeted(&tree, budget).len())
+    }
+
+    /// Stop every sandboxed process this app started. Blocking: call it
+    /// via `spawn_blocking` on the way out.
+    pub fn shutdown() {
+        agent::sandbox::shutdown();
+    }
+}
+
+#[cfg(target_os = "ios")]
+mod imp {
+    use super::{PlacesReport, UNSUPPORTED};
+    use agent_api::places::Change;
+    use llung_core::network::message::ChatMessage;
+
+    /// `/tools` output: one line saying tools run on a desktop peer.
+    pub fn tool_listing(_name: &str) -> Vec<String> {
+        vec![format!("Tools: none on this device — {UNSUPPORTED}")]
+    }
+
+    /// Refuses: no tool runs on this device.
+    pub async fn run_tool(name: &str, _arguments: &str) -> Result<String, String> {
+        Err(format!("{name}: not available on this device — {UNSUPPORTED}"))
+    }
+
+    /// One line saying this device has no agent places.
+    pub fn places_lines() -> Vec<String> {
+        vec![format!("none on this device — {UNSUPPORTED}")]
+    }
+
+    /// Refuses: this device has no agent places.
+    pub fn places_change(_change: Change) -> Result<PlacesReport, String> {
+        Err(UNSUPPORTED.to_string())
+    }
+
+    /// `None`: no agent reads a compressed view on this device.
+    pub fn compressed_view_bytes(_messages: &[ChatMessage], _budget: usize) -> Option<usize> {
+        None
+    }
+
+    /// No-op: this device starts no sandboxed process.
+    pub fn shutdown() {}
+}

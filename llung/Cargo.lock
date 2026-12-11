@@ -73,6 +73,7 @@ dependencies = [
 name = "agent"
 version = "0.1.0"
 dependencies = [
+ "agent-api",
  "agent-rt",
  "base64",
  "bincode",
@@ -96,6 +97,15 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "agent-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -4033,6 +4043,7 @@ name = "llung-client"
 version = "0.1.0"
 dependencies = [
  "agent",
+ "agent-api",
  "chrono",
  "dirs 5.0.1",
  "futures",
@@ -4082,7 +4093,7 @@ dependencies = [
 name = "llung-ffi"
 version = "0.1.0"
 dependencies = [
- "agent",
+ "agent-api",
  "camino",
  "futures",
  "llung-client",

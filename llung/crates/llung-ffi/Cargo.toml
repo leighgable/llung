@@ -12,10 +12,7 @@ crate-type = ["lib", "staticlib", "cdylib"]
 [dependencies]
 llung-client = { path = "../llung-client" }
 llung-core = { path = "../llung-core" }
-# Only for the permission/stream/agent-status types that cross the bridge.
-# B3 note: making this (and llung-client's use of it) iOS-conditional is
-# the remaining "iOS never links agent" work — see B3-NOTES.md.
-agent = { path = "../agent" }
+agent-api = { path = "../agent-api" }
 tokio.workspace = true
 futures.workspace = true
 tracing.workspace = true

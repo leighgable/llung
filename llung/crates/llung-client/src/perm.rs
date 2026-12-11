@@ -3,7 +3,7 @@
 //! intercepts y/Y/n keys.
 
 use crate::ClientCore;
-use agent::permissions::{PermissionAnswer, PermissionRequest};
+use agent_api::permissions::{PermissionAnswer, PermissionRequest};
 use util::tier_label;
 use crate::util;
 
@@ -43,7 +43,7 @@ impl ClientCore {
         let parts: Vec<String> = names
             .into_iter()
             .map(|n| match self.agent_status.get(n) {
-                Some(h) => agent::status::snapshot(h).short(),
+                Some(h) => agent_api::status::snapshot(h).short(),
                 None => n.clone(),
             })
             .collect();

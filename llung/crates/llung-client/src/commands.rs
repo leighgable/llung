@@ -67,8 +67,8 @@ LLUNG_RO_BINDS (colon-separated) add to them.";
 pub fn parse_places_command(
     name: &str,
     args: &str,
-) -> Result<Option<agent::places::Change>, String> {
-    use agent::places::Change;
+) -> Result<Option<agent_api::places::Change>, String> {
+    use agent_api::places::Change;
     // Paths may contain spaces: everything after the subcommand is the
     // path; surrounding quotes are dropped.
     let unquote = |s: &str| s.trim().trim_matches('"').trim_matches('\'').to_string();
@@ -197,37 +197,9 @@ pub fn random_hex_key() -> String {
 }
 
 /// `/tools` output: every tool (no arg), or one tool's description,
-/// usage, and argument schema (`/tools <name>`). The list hides tools
-/// this install cannot run; asking for one by name says why.
+/// usage, and argument schema (`/tools <name>`).
 pub fn format_tool_listing(name: &str) -> Vec<String> {
-    let catalog = agent::tools::tool_catalog();
-    if name.is_empty() {
-        let mut lines = vec!["Tools:".to_string()];
-        for spec in agent::tools::available_tools() {
-            lines.push(format!("  {} — {}", spec.name, spec.description));
-        }
-        lines.push("Usage: /tools <name> — full description and arguments".into());
-        return lines;
-    }
-    let Some(spec) = catalog.iter().find(|t| t.name == name) else {
-        return vec![format!(
-            "Unknown tool '{name}' — try /tools for the list"
-        )];
-    };
-    let mut lines = vec![
-        format!("{} — {}", spec.name, spec.description),
-        format!("usage: {}", spec.usage),
-    ];
-    if let Some(reason) = agent::tools::unavailable_reason(spec.name) {
-        lines.insert(1, format!("(not in this build) {reason}"));
-    }
-    if let Ok(schema) = serde_json::from_str::<serde_json::Value>(spec.schema) {
-        if let Ok(pretty) = serde_json::to_string_pretty(&schema) {
-            lines.push("arguments (JSON schema):".into());
-            lines.extend(pretty.lines().map(str::to_string));
-        }
-    }
-    lines
+    crate::local::tool_listing(name)
 }
 
 /// Every slash command, one per line, for `/help`.
@@ -305,7 +277,7 @@ mod tests {
     fn grant_command_parsing() {
         assert_eq!(parse_grant_command("list"), Ok(GrantCommand::List));
         {
-            use agent::places::Change;
+            use agent_api::places::Change;
             let p = |n: &str, a: &str| format!("{:?}", parse_places_command(n, a));
             assert_eq!(p("/places", ""), "Ok(None)");
             assert!(p("/places", "x").starts_with("Err"));

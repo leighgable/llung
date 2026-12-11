@@ -1,4 +1,4 @@
-// crates/agent/src/effects.rs
+// crates/agent-api/src/effects.rs
 //
 // The Aukora effect namespace. The kernel's `target_effect` is no longer
 // "whatever .wasm file happens to exist": it classifies into a tier, and

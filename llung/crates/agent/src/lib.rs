@@ -1,21 +1,16 @@
 pub mod aukora;
-pub mod config;
-pub mod effects;
 pub mod history;
 pub mod interface;
 pub mod orchestrator;
 pub mod paths;
-pub mod permissions;
 pub mod places;
 pub mod sandbox;
-pub mod status;
 pub mod tools;
 pub mod watch;
 pub mod web;
 
-pub use orchestrator::{
-    AgentCommand, AgentLoopContext, AgentStream, run_agent_loop, spawn_agent_loop,
-};
+pub use agent_api::{AgentCommand, AgentStream, config, effects, permissions, status};
+pub use orchestrator::{AgentLoopContext, run_agent_loop, spawn_agent_loop};
 
 use llung_core::{
     identity::being::{Being, BeingKind},

@@ -2,17 +2,10 @@
 //! spawn/resume/stop/status and the grant channels.
 
 use crate::commands::SPAWN_USAGE;
-use crate::{ClientCore, PeerRecord};
-use tokio::sync::mpsc;
 use crate::spawn::{stored_spawn, SpawnSpec};
-use agent::config::AgentConfig;
-use agent::interface::OpenAiCompatible;
-use agent::AgentLoopContext;
-use libp2p::gossipsub::IdentTopic;
-use llung_core::app::LlungApp;
-use llung_core::config::CoreConfig;
-use llung_core::network::NetworkCommand;
+use crate::{ClientCore, local};
 use llung_core::storage::db::Database;
+use tokio::sync::mpsc;
 
 impl ClientCore {
 
@@ -20,6 +13,7 @@ impl ClientCore {
     /// backend, history compressor and supervised loop. `terms` are the
     /// `/agent spawn` options (backend=, model=, thinking=); `topics`
     /// the topics it answers on, the first being its home.
+    #[cfg(not(target_os = "ios"))]
     pub async fn spawn_agent(
         &mut self,
         db: &Database,
@@ -27,6 +21,15 @@ impl ClientCore {
         terms: Vec<String>,
         topics: Vec<String>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::PeerRecord;
+        use agent::AgentLoopContext;
+        use agent::interface::OpenAiCompatible;
+        use agent_api::config::AgentConfig;
+        use libp2p::gossipsub::IdentTopic;
+        use llung_core::app::LlungApp;
+        use llung_core::config::CoreConfig;
+        use llung_core::network::NetworkCommand;
+
         // A name collision leaves two agent loops answering
         // the same @mention (e.g. one with a dead backend,
         // one healthy) — confusing at best. Require a fresh
@@ -41,9 +44,9 @@ impl ClientCore {
         // Optional terms after the name, e.g.
         // `/agent spawn helper backend=lemonade` or
         // `/agent spawn scout backend=kimi model=kimi-k2-thinking thinking=high`.
-        let mut backend_kind = agent::config::BackendKind::default();
+        let mut backend_kind = agent_api::config::BackendKind::default();
         let mut model: Option<String> = None;
-        let mut thinking: Option<agent::config::ThinkingLevel> = None;
+        let mut thinking: Option<agent_api::config::ThinkingLevel> = None;
         let mut wake_on_run_end: Option<bool> = None;
         for term in terms.iter().map(String::as_str) {
             if let Some(value) = term.strip_prefix("wake=") {
@@ -58,7 +61,7 @@ impl ClientCore {
                     }
                 }
             } else if let Some(value) = term.strip_prefix("backend=") {
-                match agent::config::BackendKind::parse(value) {
+                match agent_api::config::BackendKind::parse(value) {
                     Some(kind) => backend_kind = kind,
                     None => {
                         self.notice(
@@ -70,7 +73,7 @@ impl ClientCore {
             } else if let Some(value) = term.strip_prefix("model=") {
                 model = Some(value.to_string());
             } else if let Some(value) = term.strip_prefix("thinking=") {
-                match agent::config::ThinkingLevel::parse(value) {
+                match agent_api::config::ThinkingLevel::parse(value) {
                     Some(level) => thinking = Some(level),
                     None => {
                         self.notice(
@@ -138,7 +141,7 @@ impl ClientCore {
         // `perm_tx` (created in `run`); our answer goes
         // back on the request's oneshot. `/grant`
         // commands travel the parallel cmd channel.
-        let (grant_tx, grant_cmd_rx) = mpsc::channel::<agent::AgentCommand>(8);
+        let (grant_tx, grant_cmd_rx) = mpsc::channel::<agent_api::AgentCommand>(8);
 
         // Same-process wiring: our node and the agent's
         // node never discover each other when the host
@@ -192,7 +195,7 @@ impl ClientCore {
         // The agent's chat model. History compression is configured
         // separately (`/compact`); there is no implicit compressor model.
         let backend: Box<dyn agent::interface::Backend> = match agent_config.backend {
-            agent::config::BackendKind::Anthropic => {
+            agent_api::config::BackendKind::Anthropic => {
                 let mut claude = agent::interface::Anthropic::from_config(&agent_config)
                     .with_media_lookup(media_lookup);
                 if let Some(key) = api_key {
@@ -209,7 +212,7 @@ impl ClientCore {
                 // llama-server identifies models by their full GGUF path;
                 // ask which it serves. Failure keeps the configured
                 // fallback; probe() reports the outage below.
-                if agent_config.backend == agent::config::BackendKind::LlamaCpp {
+                if agent_config.backend == agent_api::config::BackendKind::LlamaCpp {
                     backend.discover_model().await;
                 }
                 Box::new(backend)
@@ -236,18 +239,18 @@ impl ClientCore {
         // `/compact backend=… model=…` sets a model-backed compressor,
         // persisted per agent; a durable memo (dedicated DB handle) makes
         // restarts re-pay only the new right spine of the summary tree.
-        let profile = agent::config::ModelProfile::for_backend(agent_config.backend);
+        let profile = agent_api::config::ModelProfile::for_backend(agent_config.backend);
         let memo_store = {
             let mdb = Database::open(self.config.db_path.to_str().ok_or("non-UTF8 db path")?)?;
             std::sync::Arc::new(std::sync::Mutex::new(mdb))
         };
-        let mut comp_cfg = agent::history::CompressorConfig::from_db(
+        let mut comp_cfg = agent_api::CompressorConfig::from_db(
             db.compressor_config_load(&agent_id.being.being_id)?,
         );
         // LLUNG_COMPRESSOR=rules forces truncation regardless of the
         // persisted choice (an explicit escape hatch).
         if std::env::var("LLUNG_COMPRESSOR").is_ok_and(|v| v.eq_ignore_ascii_case("rules")) {
-            comp_cfg = agent::history::CompressorConfig::default();
+            comp_cfg = agent_api::CompressorConfig::default();
         }
         let compressor = agent::history::build_compressor(
             &comp_cfg,
@@ -292,7 +295,7 @@ impl ClientCore {
                 })
                 .await;
             let _ = grant_tx
-                .send(agent::AgentCommand::JoinTopic { topic: topic.clone() })
+                .send(agent_api::AgentCommand::JoinTopic { topic: topic.clone() })
                 .await;
         }
         // Remember how it was spawned: `/agent spawn <name>` without
@@ -343,6 +346,20 @@ impl ClientCore {
         Ok(())
     }
 
+    /// Posts the notice that agents run on a desktop peer; nothing is
+    /// spawned or stored.
+    #[cfg(target_os = "ios")]
+    pub async fn spawn_agent(
+        &mut self,
+        _db: &Database,
+        _name: String,
+        _terms: Vec<String>,
+        _topics: Vec<String>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.notice(local::UNSUPPORTED);
+        Ok(())
+    }
+
     /// `/stop [agent]`: abort the running turn of one agent, or of every
     /// local agent. Queued messages and watches stay.
     pub async fn stop_agents(&mut self, agent: &str) {
@@ -360,13 +377,13 @@ impl ClientCore {
         for name in targets {
             let busy = self.agent_status
                 .get(&name)
-                .is_some_and(|h| agent::status::snapshot(h).turn_since.is_some());
+                .is_some_and(|h| agent_api::status::snapshot(h).turn_since.is_some());
             match self.agent_grant_txs.get(&name) {
                 None => self.notice(format!("no local agent named '{name}'")),
                 Some(_) if !busy => self.notice(format!("{name}: not in a turn")),
                 Some(tx) => {
                     // try_send: never block the UI on a full channel.
-                    match tx.try_send(agent::AgentCommand::Stop) {
+                    match tx.try_send(agent_api::AgentCommand::Stop) {
                         Ok(()) => self.notice(format!("{name}: stopping the current turn…")),
                         Err(e) => self.notice(format!("{name}: stop not delivered ({e})")),
                     }
@@ -385,7 +402,7 @@ impl ClientCore {
         names.sort();
         let mut lines = Vec::new();
         for name in names {
-            let st = agent::status::snapshot(&self.agent_status[&name]);
+            let st = agent_api::status::snapshot(&self.agent_status[&name]);
             lines.push(st.summary());
             for w in &st.watches {
                 lines.push(format!("    ⏰ {w}"));
@@ -401,6 +418,9 @@ impl ClientCore {
     /// business (watches or unanswered messages) — a watch set before a
     /// restart must still wake its agent.
     pub async fn resume_agents(&mut self, db: &Database) {
+        if !local::SUPPORTED {
+            return;
+        }
         let spawns = db.agent_spawn_load_all().unwrap_or_default();
         for (name, being_id, spec) in spawns {
             let watches = db.watch_load(&being_id).map(|w| w.len()).unwrap_or(0);
@@ -433,7 +453,7 @@ impl ClientCore {
         for name in names {
             let tx = self.agent_grant_txs.get(&name).expect("key from keys");
             let (respond, rx) = tokio::sync::oneshot::channel();
-            if tx.send(agent::AgentCommand::ListGrants { respond }).await.is_err() {
+            if tx.send(agent_api::AgentCommand::ListGrants { respond }).await.is_err() {
                 self.notice(format!("{name}: agent loop unreachable"));
                 continue;
             }
@@ -471,9 +491,9 @@ impl ClientCore {
                 continue;
             };
             let cmd = if grant {
-                agent::AgentCommand::GrantStanding { effect: effect.clone() }
+                agent_api::AgentCommand::GrantStanding { effect: effect.clone() }
             } else {
-                agent::AgentCommand::Revoke { effect: effect.clone() }
+                agent_api::AgentCommand::Revoke { effect: effect.clone() }
             };
             if tx.send(cmd).await.is_err() {
                 self.notice(format!("{name}: agent loop unreachable"));
@@ -492,6 +512,10 @@ impl ClientCore {
         name: String,
         terms: Vec<String>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if !local::SUPPORTED {
+            self.notice(local::UNSUPPORTED);
+            return Ok(());
+        }
         if name.is_empty() {
             self.notice(SPAWN_USAGE);
             return Ok(());
@@ -566,8 +590,8 @@ impl ClientCore {
                 // the file stays hand-editable.
                 let (asend, arecv) = tokio::sync::oneshot::channel();
                 let (gsend, grecv) = tokio::sync::oneshot::channel();
-                let _ = tx.try_send(agent::AgentCommand::ListAuthorized { respond: asend });
-                let _ = tx.try_send(agent::AgentCommand::ListGrants { respond: gsend });
+                let _ = tx.try_send(agent_api::AgentCommand::ListAuthorized { respond: asend });
+                let _ = tx.try_send(agent_api::AgentCommand::ListGrants { respond: gsend });
                 let auth = tokio::time::timeout(std::time::Duration::from_millis(500), arecv)
                     .await
                     .ok()
@@ -616,6 +640,9 @@ impl ClientCore {
     /// API keys are NOT in the file — a cloud backend without a keyring
     /// entry fails to spawn with the usual `/key set` notice.
     pub async fn spawn_host_agents(&mut self, db: &Database) {
+        if !local::SUPPORTED {
+            return;
+        }
         let path = crate::host::host_config_path();
         let cfg = match crate::host::HostConfig::load(&path) {
             Ok(cfg) => cfg,
@@ -664,14 +691,14 @@ impl ClientCore {
             }
             for being in &wanted {
                 let _ = tx
-                    .send(agent::AgentCommand::Authorize {
+                    .send(agent_api::AgentCommand::Authorize {
                         being_id: being.clone(),
                     })
                     .await;
             }
             for effect in &entry.grants {
                 let _ = tx
-                    .send(agent::AgentCommand::GrantStanding {
+                    .send(agent_api::AgentCommand::GrantStanding {
                         effect: effect.clone(),
                     })
                     .await;
@@ -680,8 +707,8 @@ impl ClientCore {
             // which spawn already applied — only send when configured).
             if entry.compressor_backend.is_some() {
                 let _ = tx
-                    .send(agent::AgentCommand::SetCompressor {
-                        config: agent::history::CompressorConfig {
+                    .send(agent_api::AgentCommand::SetCompressor {
+                        config: agent_api::CompressorConfig {
                             backend: entry.compressor_backend.clone(),
                             model: entry.compressor_model.clone(),
                         },
@@ -711,7 +738,7 @@ impl ClientCore {
             for name in names {
                 let Some(tx) = self.agent_grant_txs.get(&name) else { continue };
                 let (respond, rx) = tokio::sync::oneshot::channel();
-                if tx.send(agent::AgentCommand::GetCompressor { respond }).await.is_err() {
+                if tx.send(agent_api::AgentCommand::GetCompressor { respond }).await.is_err() {
                     self.notice(format!("{name}: agent loop unreachable"));
                     continue;
                 }
@@ -735,7 +762,7 @@ impl ClientCore {
 
         // Parse the config from the remaining tokens.
         let cfg = if rest.contains(&"rules") {
-            agent::history::CompressorConfig::default()
+            agent_api::CompressorConfig::default()
         } else {
             let mut backend = None;
             let mut model = None;
@@ -753,7 +780,7 @@ impl ClientCore {
                 self.notice("usage: /compact [agent] backend=<name> [model=<id>] — or /compact [agent] rules");
                 return;
             }
-            agent::history::CompressorConfig { backend, model }
+            agent_api::CompressorConfig { backend, model }
         };
 
         let targets: Vec<String> = match target {
@@ -773,7 +800,7 @@ impl ClientCore {
                 self.notice(format!("no local agent named '{name}'"));
                 continue;
             };
-            if tx.send(agent::AgentCommand::SetCompressor { config: cfg.clone() }).await.is_err() {
+            if tx.send(agent_api::AgentCommand::SetCompressor { config: cfg.clone() }).await.is_err() {
                 self.notice(format!("{name}: agent loop unreachable"));
             } else {
                 self.notice(format!("{name}: compact {}", cfg.describe()));
@@ -802,7 +829,7 @@ impl ClientCore {
             // No being given: list the allowlist (round trip into the
             // agent loop, same pattern as `/grant list`).
             let (respond, rx) = tokio::sync::oneshot::channel();
-            if tx.send(agent::AgentCommand::ListAuthorized { respond }).await.is_err() {
+            if tx.send(agent_api::AgentCommand::ListAuthorized { respond }).await.is_err() {
                 self.notice(format!("{name}: agent loop unreachable"));
                 return;
             }
@@ -824,7 +851,7 @@ impl ClientCore {
             }
         };
         if tx
-            .send(agent::AgentCommand::Authorize {
+            .send(agent_api::AgentCommand::Authorize {
                 being_id: being.clone(),
             })
             .await
@@ -861,7 +888,7 @@ impl ClientCore {
             }
         };
         if tx
-            .send(agent::AgentCommand::Deauthorize {
+            .send(agent_api::AgentCommand::Deauthorize {
                 being_id: being.clone(),
             })
             .await
@@ -901,7 +928,7 @@ impl ClientCore {
     }
 
     /// A running local agent's command channel, or a notice and `None`.
-    fn agent_command_tx(&mut self, agent: &str) -> Option<mpsc::Sender<agent::AgentCommand>> {
+    fn agent_command_tx(&mut self, agent: &str) -> Option<mpsc::Sender<agent_api::AgentCommand>> {
         let name = agent.trim_start_matches('@');
         match self.agent_grant_txs.get(name) {
             Some(tx) => Some(tx.clone()),
@@ -925,6 +952,7 @@ const AGENT_DENY_USAGE: &str = "Usage: /agent deny <agent> <being-id>|me";
 /// `/agent deny` decisions survive a respawn (the tombstone row is what
 /// `authorized_is_configured` sees). An empty list means the agent
 /// answers nobody — fail closed, never fail open.
+#[cfg(not(target_os = "ios"))]
 fn authorized_for(
     db: &Database,
     agent_being_id: &str,

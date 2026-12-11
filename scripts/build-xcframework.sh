@@ -19,6 +19,8 @@
 #   LLUNG_APPLE_TARGETS   space-separated target triples to build
 #                         (default: device + simulator + Apple silicon mac)
 #   LLUNG_INCLUDE_INTEL   1 → also build x86_64-apple-darwin
+#   MACOSX_DEPLOYMENT_TARGET / IPHONEOS_DEPLOYMENT_TARGET
+#                         minimum OS versions (default: 14.0 / 17.0)
 
 set -euo pipefail
 
@@ -55,6 +57,11 @@ for t in $TARGETS; do
 done
 # The bindgen tool reads the component metadata out of a host cdylib.
 [[ " $TARGETS " == *" $HOST "* ]] || TARGETS="$TARGETS $HOST"
+
+# Minimum OS versions for the C and assembly objects in the static
+# libraries; keep in step with `platforms` in Package.swift.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 
 cd "$ROOT/llung"
 

@@ -3,7 +3,7 @@
 //! finder — is a pure function of `(text, cursor)` and belongs to the
 //! client; only `render_picker` (TUI) draws it.
 
-use agent::config::BackendKind;
+use agent_api::config::BackendKind;
 
 /// Max item rows the picker shows; the list scrolls a window around
 /// the selection beyond this.
@@ -664,10 +664,10 @@ mod tests {
         let text = "/agent spawn scout backend=claude model=";
         let c = for_input(text, text.len(), "").unwrap();
         assert!(
-            labels(&c).contains(&agent::interface::ANTHROPIC_DEFAULT_MODEL),
+            labels(&c).contains(&agent_api::models::ANTHROPIC_DEFAULT_MODEL),
             "{c:?}"
         );
-        assert!(labels(&c).contains(&agent::interface::ANTHROPIC_COMPRESSOR_MODEL));
+        assert!(labels(&c).contains(&agent_api::models::ANTHROPIC_COMPRESSOR_MODEL));
 
         // No backend typed yet: the default backend's single model.
         let text = "/agent spawn scout model=";

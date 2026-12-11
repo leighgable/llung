@@ -23,7 +23,17 @@ let package = Package(
         .target(
             name: "LlungKit",
             dependencies: ["LlungKitFFI"],
-            path: "Sources/LlungKit"
+            path: "Sources/LlungKit",
+            // System frameworks the Rust static library calls into.
+            linkerSettings: [
+                .linkedFramework("SystemConfiguration"),
+                .linkedFramework("Security"),
+            ]
+        ),
+        .testTarget(
+            name: "LlungKitTests",
+            dependencies: ["LlungKit"],
+            path: "Tests/LlungKitTests"
         ),
     ]
 )

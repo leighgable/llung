@@ -40,6 +40,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
+pub use agent_api::places::Change;
+
 /// Where a resolved place came from (shown by `/places`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -415,19 +417,6 @@ struct Overrides {
     hidden_data: Vec<PathBuf>,
     /// Rw dirs removed at runtime that the environment still lists.
     hidden_rw: Vec<PathBuf>,
-}
-
-/// A requested change (the tui's `/workspace`, `/runs`, `/data`).
-#[derive(Clone, Debug)]
-pub enum Change {
-    /// `Some(dir)` sets the workspace; `None` resets to env/default.
-    Workspace(Option<String>),
-    /// `Some(dir)` sets the runs dir; `None` resets to env/default.
-    Runs(Option<String>),
-    AddData(String),
-    RemoveData(String),
-    AddRw(String),
-    RemoveRw(String),
 }
 
 /// All inputs to resolution. Pure: [`Layers::resolve`] has no I/O, so

@@ -39,7 +39,7 @@ impl ClientCore {
                 // must also stop filtering it out, or it never answers.
                 if let Some(agent_tx) = self.agent_grant_txs.get(q) {
                     let _ = agent_tx
-                        .send(agent::AgentCommand::JoinTopic { topic: topic_id.clone() })
+                        .send(agent_api::AgentCommand::JoinTopic { topic: topic_id.clone() })
                         .await;
                 }
                 // Remembered, so a resumed agent answers here too.
@@ -179,7 +179,7 @@ impl ClientCore {
     /// visible to the keyring — mentioned for completeness).
     pub async fn key_list_lines(&mut self) -> Vec<String> {
         let mut lines = Vec::new();
-        for provider in agent::config::BackendKind::KEY_PROVIDERS {
+        for provider in agent_api::config::BackendKind::KEY_PROVIDERS {
             match llung_core::secrets::has_api_key(provider).await {
                 true => lines.push(format!("{provider}: set")),
                 false => lines.push(format!(
@@ -192,15 +192,10 @@ impl ClientCore {
     }
 
     /// `/places`: where agents work on this machine.
-    /// `/places`: where agents work on this machine.
     pub fn places_show(&mut self) -> Vec<String> {
-        let places = agent::places::current();
         let mut lines = vec!["Agent places (workspace · runs · rw · data):".to_string()];
-        for line in places.describe() {
+        for line in crate::local::places_lines() {
             lines.push(format!("  {line}"));
-        }
-        if let Some(err) = agent::places::load_error() {
-            lines.push(format!("  ⚠ could not read the saved places: {err}"));
         }
         lines.push(
             "  change: /workspace <dir>|reset · /runs <dir>|reset · /rw add|rm <dir> · /data add|rm <dir>".to_string(),
@@ -213,8 +208,8 @@ impl ClientCore {
     /// leads with a NOTICE of what changed) and REPL sessions restart
     /// on next use — nothing is published to the network: paths are
     /// machine-local.
-    pub fn places_change(&mut self, change: agent::places::Change) {
-        match agent::places::change(change) {
+    pub fn places_change(&mut self, change: agent_api::places::Change) {
+        match crate::local::places_change(change) {
             Err(e) => self.notice(format!("✗ {e}")),
             Ok(report) => {
                 if report.changes.is_empty() {
@@ -315,6 +310,6 @@ impl ClientCore {
 
     /// Run plot_device on prepared arguments.
     pub async fn run_plot(arguments: &str) -> Result<String, String> {
-        agent::tools::run_tool_locally("plot_device", arguments).await
+        crate::local::run_tool("plot_device", arguments).await
     }
 }

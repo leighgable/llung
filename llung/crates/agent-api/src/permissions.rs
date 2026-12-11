@@ -1,4 +1,4 @@
-// crates/agent/src/permissions.rs
+// crates/agent-api/src/permissions.rs
 //
 // The human-in-the-loop permission flow (Phase 5). The HARNESS asks —
 // the agent is untrusted prompt-driven text, and the kernel runs in the

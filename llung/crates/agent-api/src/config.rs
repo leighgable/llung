@@ -65,8 +65,8 @@ impl BackendKind {
         match self {
             BackendKind::Kimi => "kimi-k2-0905-preview".into(),
             BackendKind::KimiCoding => "kimi-for-coding".into(),
-            BackendKind::Anthropic => crate::interface::ANTHROPIC_DEFAULT_MODEL.into(),
-            BackendKind::Qwen => crate::interface::qwen_default_model(),
+            BackendKind::Anthropic => crate::models::ANTHROPIC_DEFAULT_MODEL.into(),
+            BackendKind::Qwen => crate::models::qwen_default_model(),
             BackendKind::LlamaCpp | BackendKind::Lemonade => AgentConfig::default().model,
         }
     }
@@ -74,7 +74,7 @@ impl BackendKind {
 
 /// Reasoning effort for thinking models (Kimi K2 Thinking and friends).
 /// Maps to a token budget in the request — see
-/// `crate::interface::thinking_param`.
+/// `thinking_param` in the agent crate's `interface` module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThinkingLevel {
     Low,
@@ -138,7 +138,7 @@ impl ModelProfile {
     /// Small local models (SenseNova, LFM) — and the default.
     pub fn small_model() -> Self {
         Self {
-            context_budget: crate::history::DEFAULT_CONTEXT_BUDGET,
+            context_budget: crate::models::DEFAULT_CONTEXT_BUDGET,
             max_tool_steps: 8,
             tool_feedback_chars: 4_000,
             full_transcript: false,
@@ -217,7 +217,7 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            model: crate::interface::LLAMA_FALLBACK_MODEL.into(),
+            model: crate::models::LLAMA_FALLBACK_MODEL.into(),
             name: "llung-agent".into(),
             // No explicit override: `backend` picks the endpoint
             // (llama.cpp llama-server :9931 by default).

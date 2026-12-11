@@ -492,6 +492,10 @@ pub enum ClientEvent { Message{..}, StreamStart/Delta/End{..}, Presence{..},
   listings / "desktop only" reasons. (`agent-rt`/wasmtime is only
   reachable through `agent`, so excluding `agent` keeps wasmtime off
   iOS.)
+  The types both sides share (permission prompts, status, effect
+  tiers, `AgentCommand`, `AgentStream`, spawn config) live in
+  `crates/agent-api`, which every target builds, so they need no stubs;
+  the facade is `llung-client/src/local.rs`.
 - Move the tests with the code (`key_command_parsing`,
   `grant_command_parsing`, `parse_invite_*`,
   `mesh_dialing_is_directional_capped_and_deduped`,
@@ -958,9 +962,7 @@ Environment for S1, S2, S4: macOS 26.7.3 (25G342), Apple M3 Max, Xcode 27.2,
 SIP enabled, 2026-12-11. One machine, one OS version. Interpreter: a venv at
 `.venv/python-tool` on Homebrew Python 3.14.10 (no Nix on this Mac), so S2's
 "closure" is the venv plus the Homebrew Cellar. S3 and S6 are not done. S5 is
-partly covered: `scripts/build-xcframework.sh` builds the macOS slice and
-`swift build` of `apple/LlungKit` passes; the iOS slices stop at the `agent`
-crate (the open cfg split in `llung-client`); the hello app is not written.
+done as package tests; the SwiftUI hello app is not written (see S5 below).
 
 Denials are readable without sudo:
 `/usr/bin/log show --last 15s --style compact --predicate 'sender == "Sandbox"'`
@@ -1128,6 +1130,28 @@ Findings that change A3 / A4 / A9:
    tripped) and survived the group kill. This is what `cli.py launch` does.
    A3's decision on detached runs must cover accounting as well as lifetime.
 7. Not measured: CPU cost of polling, behaviour under memory pressure.
+
+### S5 — UniFFI round trip: WORKS as package tests, no app yet
+
+`scripts/build-xcframework.sh` builds `LlungKitFFI.xcframework` with three
+slices (macOS arm64, iOS arm64, iOS simulator arm64) and the Swift bindings.
+`apple/LlungKit/Tests` starts the real client, registers an account, waits for
+`ready` over the callback interface, and sends `/tools`. It passes with
+`swift test` on macOS and with
+`xcodebuild test -scheme LlungKit -destination 'platform=iOS Simulator,…'` on
+an iPhone 17 simulator (iOS 26.3). On iOS it also checks that spawning an agent
+answers "agents run on a desktop peer".
+
+1. **The static library needs `SystemConfiguration` linked explicitly**
+   (reachability and interface lookups in the network stack). `swift build` of
+   the library alone does not show this; the first executable link does. It is
+   in `Package.swift` with `Security`.
+2. **C and assembly objects default to the SDK's OS version** (27.2), which the
+   linker warns about against the package's macOS 14 / iOS 17 minimum. The
+   build script sets `MACOSX_DEPLOYMENT_TARGET` and `IPHONEOS_DEPLOYMENT_TARGET`.
+3. The iOS slices contain no wasmtime symbols (`nm`); the macOS slice does.
+4. Not covered: a SwiftUI app target, a signed build, a physical device. The
+   iOS device slice is built and linked into nothing yet.
 
 Left on this machine by S1: an empty container directory
 `~/Library/Containers/dev.llung.spike.s1` (macOS refuses to delete its metadata

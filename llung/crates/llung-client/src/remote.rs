@@ -16,7 +16,7 @@
 //! back to the host.
 
 use crate::{ClientCore, ClientEvent};
-use agent::permissions::{PermissionAnswer, PermissionRequest};
+use agent_api::permissions::{PermissionAnswer, PermissionRequest};
 use llung_core::identity::crypto::encrypt_to_public_key;
 use llung_core::identity::remote::{
     CommandAction, PermissionAsk, PermissionReply, PermissionSettled, RemoteAnswer, RemoteCommand,
@@ -275,10 +275,10 @@ impl ClientCore {
             };
             let sent = match &cmd.command {
                 CommandAction::Revoke { effect, .. } => {
-                    tx.try_send(agent::AgentCommand::Revoke { effect: effect.clone() }).is_ok()
+                    tx.try_send(agent_api::AgentCommand::Revoke { effect: effect.clone() }).is_ok()
                 }
                 CommandAction::StopAgent { .. } | CommandAction::StopRun { .. } => {
-                    tx.try_send(agent::AgentCommand::Stop).is_ok()
+                    tx.try_send(agent_api::AgentCommand::Stop).is_ok()
                 }
             };
             if !sent {
@@ -409,7 +409,7 @@ mod tests {
                 agent_name: "scout".into(),
                 agent_id: "agent-being".into(),
                 effect: "proc:bash".into(),
-                tier: agent::effects::Tier::ProcBash,
+                tier: agent_api::effects::Tier::ProcBash,
                 summary: "ls".into(),
                 allow_standing: true,
                 respond,

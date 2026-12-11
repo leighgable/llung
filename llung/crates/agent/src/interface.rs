@@ -9,18 +9,15 @@ use llung_core::network::message::{AgentResult, ChatMessage};
 use crate::config::{AgentConfig, BackendKind, ThinkingLevel};
 
 mod anthropic;
-pub use anthropic::{ANTHROPIC_COMPRESSOR_MODEL, ANTHROPIC_DEFAULT_MODEL, Anthropic};
+pub use agent_api::models::{
+    ANTHROPIC_COMPRESSOR_MODEL, ANTHROPIC_DEFAULT_MODEL, LLAMA_FALLBACK_MODEL, QWEN_DEFAULT_MODEL,
+    qwen_default_model,
+};
+pub use anthropic::Anthropic;
 
 /// Multimodal input: resolve an attachment's content id to its cached
 /// bytes.
 type MediaLookupFn = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
-
-/// Display fallback for the local llama-server's model id. llama-server
-/// identifies models by their full GGUF path, so this friendly name is
-/// only used until `discover_model()` (or a failed spawn's `probe()`
-/// warning) replaces it with the live id. Override with
-/// `LLUNG_LLAMA_MODEL`.
-pub const LLAMA_FALLBACK_MODEL: &str = "sensenova-9b";
 
 /// Default port of the local llama-server (`BackendKind::LlamaCpp`).
 pub const LLAMA_DEFAULT_PORT: u16 = 9931;
@@ -57,18 +54,6 @@ pub const SMOLVLM_FALLBACK_MODEL: &str = "smolvlm";
 /// Qwen OpenAI-compatible MaaS endpoint (token plan). Override with
 /// `LLUNG_QWEN_BASE_URL` (e.g. a different region or the DashScope host).
 pub const QWEN_BASE_URL: &str = "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1";
-
-/// Default Qwen model id when a spawn line names none. Override with
-/// `LLUNG_QWEN_MODEL`.
-pub const QWEN_DEFAULT_MODEL: &str = "qwen3-max";
-
-/// The default Qwen model id (`LLUNG_QWEN_MODEL` overrides).
-pub fn qwen_default_model() -> String {
-    std::env::var("LLUNG_QWEN_MODEL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| QWEN_DEFAULT_MODEL.into())
-}
 
 /// True for model ids that name a SmolVLM model.
 fn is_smolvlm_id(id: &str) -> bool {

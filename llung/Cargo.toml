@@ -7,6 +7,7 @@ members = [
   "crates/relay",
   "crates/llung-ffi",
   "crates/agent",
+  "crates/agent-api",
   "crates/agent-rt",
   "crates/llung-pdf",
   "crates/tools/landscape",

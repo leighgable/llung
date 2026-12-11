@@ -24,15 +24,8 @@ use super::{
     Backend, MediaLookupFn, PermanentError, StreamChunk, check, http_client, model_idle_timeout,
     stall_aware,
 };
+use super::ANTHROPIC_COMPRESSOR_MODEL;
 use crate::config::{AgentConfig, ThinkingLevel};
-
-/// Model id when a spawn line names none.
-pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-4-5";
-
-/// History compression for Anthropic agents: the small, cheap model
-/// (the agent's own model would bill Sonnet/Opus rates for summaries).
-/// Override with `LLUNG_ANTHROPIC_COMPRESSOR_MODEL`.
-pub const ANTHROPIC_COMPRESSOR_MODEL: &str = "claude-haiku-4-5";
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
 const API_VERSION: &str = "2023-06-01";

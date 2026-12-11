@@ -5,6 +5,7 @@ use crate::permissions::{PermissionAnswer, PermissionRequest};
 use crate::config::AgentConfig;
 use crate::history::{HistoryCompressor, zoom_range};
 use crate::interface::Backend;
+use agent_api::{AgentCommand, AgentStream};
 use agent_rt::ToolRequest;
 use libp2p::gossipsub::IdentTopic;
 use llung_core::{
@@ -17,44 +18,6 @@ use llung_core::{
 };
 use rand::Rng;
 use tokio::sync::mpsc;
-
-/// Incremental reply text from a local agent turn, for UI streaming.
-/// Local-only: the complete reply still travels as one gossipsub
-/// message; remote peers see the block.
-pub enum AgentStream {
-    /// The model started working on reply `message_id`: no output yet.
-    /// Lets the UI show a spinner during the thinking phase instead of
-    /// silence before the first delta.
-    Working {
-        topic: String,
-        message_id: String,
-        being_id: String,
-        sender_name: String,
-    },
-    /// Append reasoning scratchpad text to the in-progress reply. The
-    /// UI counts it as activity (spinner, then an elided trace) — it is
-    /// never the answer itself.
-    Thought {
-        topic: String,
-        message_id: String,
-        delta: String,
-    },
-    /// Append text to the in-progress reply `message_id`.
-    Delta {
-        topic: String,
-        message_id: String,
-        being_id: String,
-        sender_name: String,
-        delta: String,
-    },
-    /// Withdraw the streamed preview of `message_id`: the "reply" turned
-    /// out to be a tool call (or was discarded) and must not stay on
-    /// screen as text.
-    Retract {
-        topic: String,
-        message_id: String,
-    },
-}
 
 pub struct AgentLoopContext {
     pub config: AgentConfig,
@@ -143,37 +106,6 @@ pub struct AgentLoopContext {
     /// How long a permission prompt may stay unanswered before it counts
     /// as denied (`LLUNG_PERMISSION_TIMEOUT_SECS`).
     pub permission_timeout: std::time::Duration,
-}
-
-/// Commands the UI sends into a running agent loop (`/grant`).
-pub enum AgentCommand {
-    /// Pre-authorize `effect` perpetually for this agent.
-    GrantStanding { effect: String },
-    /// Remove the standing grant for `effect`.
-    Revoke { effect: String },
-    /// List this agent's standing grants.
-    ListGrants { respond: tokio::sync::oneshot::Sender<Vec<String>> },
-    /// Answer on `topic` too (`/invite <agent> #topic`). The UI also
-    /// subscribes the agent's NETWORK to the topic; this tells the
-    /// agent LOOP to stop filtering it out.
-    JoinTopic { topic: String },
-    /// Let `being_id` drive this agent (`/agent allow`). Persisted, so
-    /// it survives a restart (plan C1).
-    Authorize { being_id: String },
-    /// Remove `being_id` from the allowlist (`/agent deny`). Persisted
-    /// as a tombstone so the owner default is not re-seeded.
-    Deauthorize { being_id: String },
-    /// List the beings allowed to drive this agent.
-    ListAuthorized { respond: tokio::sync::oneshot::Sender<Vec<String>> },
-    /// Set the history compressor (`/compact`). Rebuilds it, swaps it in
-    /// (a running compactor keeps the old one until it finishes), clears
-    /// the cached view, and persists the choice.
-    SetCompressor { config: crate::history::CompressorConfig },
-    /// Report the persisted compressor choice (`/compact` with no args).
-    GetCompressor { respond: tokio::sync::oneshot::Sender<crate::history::CompressorConfig> },
-    /// Abort the running turn (`/stop`). Queued messages and watches
-    /// stay; tool output streamed so far stays in the chat.
-    Stop,
 }
 
 /// How often the background compactor recompresses the agent's home
