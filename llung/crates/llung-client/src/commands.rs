@@ -18,8 +18,9 @@ pub const KEY_USAGE: &str = "\
 Usage: /key list | /key set <provider> | /key delete <provider>
 
 Providers name a model backend's API key (currently: kimi, anthropic). Keys are
-stored in the login keyring (freedesktop Secret Service — gnome-keyring
-or KWallet), encrypted at rest and unlocked with your login; `/key set`
+stored in the login keyring (the Keychain on macOS and iOS; the freedesktop
+Secret Service — gnome-keyring or KWallet — on Linux), encrypted at rest
+and unlocked with your login; `/key set`
 reads the key with hidden input, so it never sits in the chat history.
 LLUNG_<PROVIDER>_API_KEY overrides for one shell.";
 

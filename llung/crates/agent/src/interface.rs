@@ -22,6 +22,30 @@ type MediaLookupFn = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
 /// `LLUNG_LLAMA_MODEL`.
 pub const LLAMA_FALLBACK_MODEL: &str = "sensenova-9b";
 
+/// Default port of the local llama-server (`BackendKind::LlamaCpp`).
+pub const LLAMA_DEFAULT_PORT: u16 = 9931;
+
+/// Base URL of the local OpenAI-compatible model server for the
+/// `llamacpp` backend: `LLUNG_LLAMA_URL` when set (the full base,
+/// INCLUDING the `/v1` suffix — e.g. `http://localhost:1234/v1` for LM
+/// Studio, `http://localhost:11434/v1` for Ollama), else llama-server
+/// on `LLAMA_DEFAULT_PORT`. Only the two default-construction sites
+/// (`from_kind`, `from_config`) read it: an explicit port passed to
+/// `llamacpp(port)` or a spawn line's `model_url` is never overridden.
+pub fn llama_base_url() -> String {
+    llama_base_url_from(std::env::var("LLUNG_LLAMA_URL").ok())
+}
+
+/// `llama_base_url` minus the environment read (testable without
+/// mutating process-wide state): blank means unset, a trailing `/` is
+/// dropped so `{base}/models` never doubles it.
+fn llama_base_url_from(override_url: Option<String>) -> String {
+    override_url
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| format!("http://localhost:{LLAMA_DEFAULT_PORT}/v1"))
+}
+
 /// Fallback model id for SmolVLM — the default history-compressor
 /// model for the llamacpp backend, served by the SAME llama-server as
 /// the agent (router mode, `scripts/serve-sensenova.sh`) and selected
@@ -377,6 +401,13 @@ impl OpenAiCompatible {
         Self::llama_server(port)
     }
 
+    /// The `llamacpp` backend as agents get it by default: the local
+    /// server at `llama_base_url()` (`LLUNG_LLAMA_URL`, else
+    /// llama-server on :9931) with the fallback model id.
+    pub fn llamacpp_default() -> Self {
+        Self::new(llama_base_url(), Self::llama_fallback_model())
+    }
+
     /// SmolVLM on the local llama-server in router mode (same port as
     /// the agent's model, picked by model id): the small, fast model
     /// that compresses history for llamacpp agents, so the main model's
@@ -438,7 +469,7 @@ impl OpenAiCompatible {
 
     pub fn from_kind(kind: BackendKind) -> Self {
         match kind {
-            BackendKind::LlamaCpp => Self::llamacpp(9931),
+            BackendKind::LlamaCpp => Self::llamacpp_default(),
             BackendKind::Lemonade => Self::lemonade(13305),
             BackendKind::Kimi => Self::kimi("kimi-k2-0905-preview", None),
             BackendKind::KimiCoding => Self::kimi_coding("kimi-for-coding", None),
@@ -511,7 +542,7 @@ impl OpenAiCompatible {
                 BackendKind::KimiCoding => Self::kimi_coding(config.model.clone(), config.thinking),
                 BackendKind::Qwen => Self::qwen(config.model.clone()),
                 BackendKind::LlamaCpp => {
-                    let mut backend = Self::llamacpp(9931);
+                    let mut backend = Self::llamacpp_default();
                     // An explicit `model=` on the spawn line overrides
                     // the fallback id (the env override inside
                     // llamacpp() applies only when the config still
@@ -1111,13 +1142,36 @@ mod tests {
     }
 
     #[test]
+    fn llama_base_url_defaults_to_llama_server_and_honours_the_override() {
+        // Unset or blank: llama-server on the default port.
+        assert_eq!(llama_base_url_from(None), "http://localhost:9931/v1");
+        assert_eq!(llama_base_url_from(Some("  ".into())), "http://localhost:9931/v1");
+        // Set: used verbatim (LM Studio, Ollama, a remote box), minus a
+        // trailing slash so `{base}/models` stays well-formed.
+        assert_eq!(
+            llama_base_url_from(Some("http://localhost:1234/v1".into())),
+            "http://localhost:1234/v1"
+        );
+        assert_eq!(
+            llama_base_url_from(Some(" http://localhost:11434/v1/ ".into())),
+            "http://localhost:11434/v1"
+        );
+        // An explicit port is never redirected by the override.
+        assert_eq!(OpenAiCompatible::llamacpp(1).base_url, "http://localhost:1/v1");
+    }
+
+    #[test]
     fn from_config_lamacpp_respects_explicit_model_and_defaults_otherwise() {
         let default = AgentConfig::default();
         assert_eq!(default.backend, BackendKind::LlamaCpp);
         // Default config: the fallback id comes from llamacpp() (env
         // override applies; none is set in the test environment).
         let b = OpenAiCompatible::from_config(&default);
-        assert_eq!(b.base_url, "http://localhost:9931/v1");
+        if std::env::var("LLUNG_LLAMA_URL").is_ok() {
+            eprintln!("LLUNG_LLAMA_URL set in the environment; skipping the default-URL half");
+        } else {
+            assert_eq!(b.base_url, "http://localhost:9931/v1");
+        }
 
         // Explicit model= on the spawn line wins over the fallback.
         let explicit = AgentConfig {

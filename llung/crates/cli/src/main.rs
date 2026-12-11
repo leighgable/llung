@@ -57,8 +57,8 @@ const KEY_USAGE: &str = "\
 Usage: llung-cli key <set|get|delete|list> [provider]
 
 Providers name a model backend's API key (kimi, anthropic). Keys are stored
-in the login keyring (freedesktop Secret Service), encrypted at rest;
-LLUNG_<PROVIDER>_API_KEY overrides for one shell.";
+in the login keyring (the Keychain on macOS, the freedesktop Secret Service
+on Linux), encrypted at rest; LLUNG_<PROVIDER>_API_KEY overrides for one shell.";
 
 #[derive(Default)]
 struct Options {
@@ -296,7 +296,7 @@ async fn run_key_command(args: &[String]) -> Result<bool, Box<dyn std::error::Er
                 return Err("empty key — pipe it on stdin: echo \"sk-...\" | llung-cli key set {provider}".into());
             }
             llung_core::secrets::store_api_key(provider, key).await?;
-            println!("Stored {provider} API key in the login keyring.");
+            println!("Stored {provider} API key in the {}.", llung_core::secrets::STORE_NAME);
         }
         Some("get") => {
             let provider = rest

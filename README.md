@@ -15,6 +15,13 @@ locates them (`LLUNG_SENSENOVA_GGUF` / `LLUNG_SENSENOVA_MMPROJ`) and
 serves; the model id is auto-discovered from `/v1/models` at agent
 spawn (`LLUNG_LLAMA_MODEL` overrides the fallback).
 
+Any OpenAI-compatible local server works in place of llama-server: set
+`LLUNG_LLAMA_URL` to its base URL including `/v1` (LM Studio:
+`http://localhost:1234/v1`, Ollama: `http://localhost:11434/v1`). When
+the server lists several models, `LLUNG_LLAMA_MODEL=<id>` picks one;
+servers without llama-server's `/props` get the compact `TOOL` line
+format unless `LLUNG_TOOL_PROTOCOL` says otherwise.
+
 The server runs in llama-server router mode: next to SenseNova it serves
 SmolVLM (`smolvlm` preset, fetched from HF on first start), which
 compresses agent history into a 32k-byte view. Override with

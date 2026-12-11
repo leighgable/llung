@@ -28,11 +28,14 @@ mime_guess = "2.0.5"
 hickory-resolver = { version = "0.25", default-features = false, features = ["system-config"] }
 
 
-# API-key storage: freedesktop Secret Service (gnome-keyring / KWallet).
-# iOS has no Secret Service; the module stubs out there (llung-ffi
-# links this crate).
-[target.'cfg(not(target_os = "ios"))'.dependencies]
+# API-key storage (`secrets.rs`): freedesktop Secret Service
+# (gnome-keyring / KWallet) everywhere except Apple platforms, which
+# use the Keychain (macOS + iOS, plan A6).
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
 secret-service = { version = "4", features = ["rt-tokio-crypto-rust"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+security-framework = "3"
 
 [dev-dependencies]
 tracing-subscriber = "0.3.23"

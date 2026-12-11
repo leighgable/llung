@@ -273,8 +273,9 @@ impl ClientCore {
         }
         match llung_core::secrets::store_api_key(&provider, &key).await {
             Ok(()) => self.notice(format!(
-                "🔑 stored {provider} API key in the login keyring",
-                provider = provider
+                "🔑 stored {provider} API key in the {store}",
+                provider = provider,
+                store = llung_core::secrets::STORE_NAME
             )),
             Err(e) => self.notice(format!(
                 "✗ storing {provider} key failed: {e}",
