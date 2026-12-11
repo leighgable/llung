@@ -65,11 +65,14 @@ task's inputs. The task is any object with:
 
 x and y may be tensors or (nested) tuples/lists/dicts of tensors.
 
-Run directory contract (the run dir is the config file's parent; the
-agent polls it, sentinels are idempotent IPC):
+Run directory contract (the run dir is the config file's parent, or an
+explicit run_dir -- `cli.py run --run-dir` -- which receives a copy of
+the resolved config; the agent polls it, sentinels are idempotent IPC):
 
+    config.yaml            the config (explicit run_dir: resolved copy)
     metrics.csv            mode columns + task metrics, header first
-    events.out.tfevents.*  TensorBoard scalars
+    events.out.tfevents.*  TensorBoard scalars, flushed every row
+                           (`cli.py board` serves them live)
     checkpoints/step_N.pt  + latest.pt (state_dict + config + step)
     meta.json              provenance: argv, resolved config, versions
     src/                   snapshot of the plug-in source files
@@ -79,7 +82,9 @@ agent polls it, sentinels are idempotent IPC):
 
 Everything is seeded from config["seed"]; a rerun of the same config in
 the same run dir reproduces the run (sentinels from a previous attempt
-are removed at start).
+are removed at start). An explicit run_dir is never reused: it must be
+new or hold no run files (RunDirInUse), so a mistyped path cannot wipe
+another run's verdict or metrics.
 """
 
 from __future__ import annotations
@@ -604,6 +609,7 @@ class Runner:
         for key, value in row.items():
             if key not in ("step", "wall") and isinstance(value, (int, float)):
                 self.tb.add_scalar(key, value, self.step)
+        self.tb.flush()  # live TensorBoard: don't wait for flush_secs (120 s)
 
     def checkpoint(self, extra: dict | None = None) -> None:
         state = {
@@ -868,6 +874,37 @@ def write_sentinel(run_dir: Path, name: str, text: str) -> None:
     (run_dir / name).write_text(text)
 
 
+class RunDirInUse(ValueError):
+    """An explicit run_dir already holds (part of) a run."""
+
+
+# Anything the engine (or cli.py launch) writes into a run dir.
+RUN_FILES = ("config.yaml", "metrics.csv", "meta.json", "train.log",
+             "PID", "DONE", "FAILED", "checkpoints", "src")
+
+
+def claim_run_dir(run_dir: Path) -> None:
+    """Take an explicit run dir for a NEW run, or raise RunDirInUse
+    without touching anything. The PID file is created exclusively, so
+    two trainers racing for one directory cannot both win."""
+    if run_dir.exists() and not run_dir.is_dir():
+        raise RunDirInUse(f"run dir {run_dir} exists and is not a directory")
+    if run_dir.is_dir():
+        found = [n for n in RUN_FILES if (run_dir / n).exists()]
+        found += sorted(p.name for p in run_dir.glob("events.out.tfevents.*"))
+        if found:
+            raise RunDirInUse(
+                f"run dir {run_dir} already holds a run ({', '.join(found[:5])}); "
+                "use a new --run-dir (resuming a run is not supported)"
+            )
+    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(run_dir / "PID", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        raise RunDirInUse(f"run dir {run_dir} was claimed by another trainer") from None
+    os.close(fd)
+
+
 def provenance(run_dir: Path, config_path: Path, exp: Experiment) -> None:
     src = run_dir / "src"
     src.mkdir(exist_ok=True)
@@ -879,6 +916,7 @@ def provenance(run_dir: Path, config_path: Path, exp: Experiment) -> None:
         "mode": exp.cfg["mode"],
         "argv": sys.argv,
         "config": str(config_path),
+        "run_dir": str(run_dir),
         "run_id": run_dir.name,
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "python": sys.version.split()[0],
@@ -893,12 +931,22 @@ def provenance(run_dir: Path, config_path: Path, exp: Experiment) -> None:
     (run_dir / "meta.json").write_text(json.dumps(meta, indent=2))
 
 
-def execute(config, mode: str | None = None, device: str | None = None) -> int:
+def execute(config, mode: str | None = None, device: str | None = None,
+            run_dir: str | Path | None = None) -> int:
     """Run one experiment in the foreground; returns the exit code.
     EVERYTHING after the stale sentinels are cleared is inside the try,
-    so a failed (or stopped) run always leaves FAILED behind."""
+    so a failed (or stopped) run always leaves FAILED behind.
+
+    run_dir (default: the config's directory) redirects every output.
+    Plug-ins still resolve against the ORIGINAL config's directory, so
+    a read-only config (a container's /opt) can write to /runs/<id>.
+    An explicit run_dir must be new (RunDirInUse, raised before any
+    write) and receives the resolved config as config.yaml."""
     config_path = Path(config).resolve()
-    run_dir = config_path.parent
+    external = run_dir is not None and Path(run_dir).resolve() != config_path.parent
+    run_dir = Path(run_dir).resolve() if external else config_path.parent
+    if external:
+        claim_run_dir(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     for stale in ("DONE", "FAILED"):  # a rerun must not inherit a verdict
         (run_dir / stale).unlink(missing_ok=True)
@@ -910,6 +958,8 @@ def execute(config, mode: str | None = None, device: str | None = None) -> int:
     r = None
     try:
         cfg = load_config(config_path, mode, device)
+        if external:  # self-describing for status / ls / reruns
+            (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
         seed_everything(int(cfg["seed"]))
         exp = Experiment(cfg, search_path(config_path), pick_device(cfg["device"]))
         provenance(run_dir, config_path, exp)
@@ -931,6 +981,11 @@ def execute(config, mode: str | None = None, device: str | None = None) -> int:
         return 0
     except BaseException:  # incl. Stopped / KeyboardInterrupt
         write_sentinel(run_dir, "FAILED", traceback.format_exc())
+        if external and not (run_dir / "config.yaml").exists():
+            try:  # an invalid config: keep it verbatim next to its FAILED
+                shutil.copy2(config_path, run_dir / "config.yaml")
+            except OSError:
+                pass
         traceback.print_exc()
         return 1
     finally:

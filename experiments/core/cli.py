@@ -9,11 +9,20 @@ One entry point for humans and agents:
     python core/cli.py status exp07         # last metrics rows + alerts
     python core/cli.py ls                   # every run and its state
     python core/cli.py stop exp07           # SIGTERM -> FAILED "stopped"
+    python core/cli.py board                # TensorBoard over every run
+
+    # read-only config in, new run dir out (containers), live TensorBoard:
+    python core/cli.py run /opt/llung/config.yaml --run-dir /runs/x --board
 
 A RUN is a run id (resolved under the runs directory -- the same one
 the app uses, see runs_dir()), a run directory, or a config.yaml path. The run
-directory is always the config's parent. The engine (and the plug-in
-contract for models and tasks) is core/train.py.
+directory is the config's parent, except for `run --run-dir`. The engine
+(and the plug-in contract for models and tasks) is core/train.py.
+
+TensorBoard binds 127.0.0.1:6006 by default (LLUNG_BOARD_HOST /
+LLUNG_BOARD_PORT override it; containers set 0.0.0.0). It has no
+authentication: reach a remote one through an SSH tunnel,
+`ssh -N -L 6006:127.0.0.1:6006 gpu-host`, never an open port.
 """
 
 from __future__ import annotations
@@ -55,6 +64,13 @@ class Mode(str, Enum):
 RunArg = Annotated[str, typer.Argument(help="Run id, run directory, or config.yaml path.")]
 ModeOpt = Annotated[Mode | None, typer.Option(help="Override the config's mode.")]
 DeviceOpt = Annotated[str | None, typer.Option(help="Override the config's device (auto | cpu | cuda[:N]).")]
+BoardHostOpt = Annotated[str, typer.Option(
+    "--host", envvar="LLUNG_BOARD_HOST",
+    help="TensorBoard bind address (127.0.0.1: this machine only; containers: 0.0.0.0).")]
+BoardPortOpt = Annotated[int, typer.Option(
+    "--port", envvar="LLUNG_BOARD_PORT", help="TensorBoard port (0: pick a free one).")]
+
+BOARD_HOST, BOARD_PORT, BOARD_RELOAD = "127.0.0.1", 6006, 15
 
 
 def runs_dir() -> Path:
@@ -185,12 +201,78 @@ def check(run: RunArg, mode: ModeOpt = None, device: DeviceOpt = None):
         fail("check failed -- the model/task contract is in core/train.py's docstring")
 
 
+def board_argv(logdir: Path, host: str, port: int, reload: int = BOARD_RELOAD) -> list[str]:
+    """TensorBoard over `logdir` with this interpreter (whose env ships it)."""
+    return [sys.executable, "-m", "tensorboard.main", "--logdir", str(logdir),
+            "--host", host, "--port", str(port), "--reload_interval", str(reload)]
+
+
+def _env_board() -> tuple[str, int]:
+    host = os.environ.get("LLUNG_BOARD_HOST") or BOARD_HOST
+    try:
+        port = int(os.environ.get("LLUNG_BOARD_PORT") or BOARD_PORT)
+    except ValueError:
+        fail(f"LLUNG_BOARD_PORT must be a port number, got '{os.environ['LLUNG_BOARD_PORT']}'")
+    return host, port
+
+
 @app.command()
-def run(run: RunArg, mode: ModeOpt = None, device: DeviceOpt = None):
+def run(
+    run: RunArg,
+    mode: ModeOpt = None,
+    device: DeviceOpt = None,
+    run_dir: Annotated[Path | None, typer.Option(
+        "--run-dir",
+        help="Write the run here, not next to the config. Must be new (or hold no run files); "
+             "receives the resolved config. Plug-ins still resolve from the config's directory.")] = None,
+    board: Annotated[bool, typer.Option(
+        "--board", envvar="LLUNG_BOARD",
+        help="Serve TensorBoard over the run's parent directory while training "
+             "(LLUNG_BOARD_HOST / LLUNG_BOARD_PORT; stops with the run).")] = False,
+):
     """Run in the foreground (blocks until the run ends)."""
     import train
 
-    raise typer.Exit(train.execute(config_path(run), mode and mode.value, device))
+    cfg = config_path(run)
+    tb = None
+    if board:
+        logdir = (run_dir.expanduser().resolve() if run_dir else cfg.parent).parent
+        host, port = _env_board()
+        logdir.mkdir(parents=True, exist_ok=True)
+        tb = subprocess.Popen(board_argv(logdir, host, port), stdin=subprocess.DEVNULL)
+        typer.echo(f"tensorboard: {logdir} on {host}:{port} (pid {tb.pid})", err=True)
+    try:
+        code = train.execute(cfg, mode and mode.value, device, run_dir=run_dir)
+    except train.RunDirInUse as e:
+        fail(str(e))
+    finally:
+        if tb is not None:
+            tb.terminate()
+            try:
+                tb.wait(10)
+            except subprocess.TimeoutExpired:
+                tb.kill()
+                tb.wait()
+    raise typer.Exit(code)
+
+
+@app.command()
+def board(
+    directory: Annotated[Path | None, typer.Argument(
+        help="Runs directory or a single run (default: the app's runs directory).")] = None,
+    host: BoardHostOpt = BOARD_HOST,
+    port: BoardPortOpt = BOARD_PORT,
+    reload: Annotated[int, typer.Option(help="Seconds between event-file rescans.")] = BOARD_RELOAD,
+):
+    """Serve TensorBoard over the runs' event files (foreground; becomes TensorBoard)."""
+    root = (directory or runs_dir()).expanduser().resolve()
+    if not root.is_dir():
+        fail(f"no runs directory at {root}")
+    typer.echo(f"tensorboard: {root} on {host}:{port}", err=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    argv = board_argv(root, host, port, reload)
+    os.execv(argv[0], argv)  # same pid: signals (docker stop) reach TensorBoard
 
 
 @app.command()

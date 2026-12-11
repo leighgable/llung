@@ -425,7 +425,8 @@ class CMHCLite(Module):
 
         self.pre_branch_scale = nn.Parameter(torch.ones(1) * 1e-2)
         if not self.use_identity_hres:
-            self.residual_scale = nn.Parameter(torch.ones(1) * 1e-2)
+            self.residual_scale = nn.Parameter(torch.ones(1) * 1e-2)  # legacy, unused in v18
+            self.gamma_dyn = nn.Parameter(torch.ones(1))  # v18: scale for perm-normalized dynamic logits
 
         # depth connection related (beta)
 
@@ -629,6 +630,16 @@ class CMHCLite(Module):
 
         residuals = rearrange(residuals, '(b s) ... d -> b ... s d', s = streams)
 
+        # llung v16b: partial DC contraction for the ROUTER INPUT ONLY.
+        # v16 subtracted the offset from `residuals` itself, which also feeds
+        # mix_h / depth_connection -- that rewrote the whole residual stream
+        # (phase-1 val 7.55 -> 12.14, fb_gn 103, gn spike 1764 at K=4).
+        # Here the residual path is untouched; only the router sees the
+        # centred state, so the DC mode cannot dominate F.normalize.
+        dc = getattr(self, '_stream_dc_offset', None)
+        self._stream_dc_offset = None
+        self._stream_dc_applied = dc
+
         # norm
         normed = rearrange(residuals, 'b ... s d -> b ... (s d)', s = streams)
         # normed = F.normalize(normed, dim = -1)
@@ -651,10 +662,13 @@ class CMHCLite(Module):
             # RMSNorm, so F.normalize cannot wash out the token-specific part
             # into a shared DC direction. The branch input stays uncentred.
             router_in = getattr(self, '_router_input_override', None)
-            if router_in is None:
-                router_in = normed
-            else:
+            if router_in is not None:
                 self._router_input_override = None
+            elif dc is not None:
+                centred = residuals - dc.to(residuals.dtype)
+                router_in = self.norm(rearrange(centred, 'b ... s d -> b ... (s d)', s = streams))
+            else:
+                router_in = normed
             wc_weight = router_in @ self.dynamic_alpha_fn # ... f (s*v + s!)
             dynamic_pre, dynamic_residual = wc_weight[..., :psize], wc_weight[..., psize:]
             static_pre, static_residual = self.static_alpha[:psize], self.static_alpha[psize:]
@@ -673,7 +687,10 @@ class CMHCLite(Module):
             alpha_residual = identity_hres.view((1,) * (len(expand_shape) - 2) + (streams, streams)).expand(expand_shape)
             res_coeff = None
         else:
-            res_coeff = self.residual_scale * dynamic_residual + static_residual
+            # v18: normalize dynamic logits across permutation dimension (mean=0, std=1)
+            z_dyn = dynamic_residual - dynamic_residual.mean(-1, keepdim=True)
+            z_dyn = z_dyn / (z_dyn.std(-1, keepdim=True) + 1e-5)
+            res_coeff = self.gamma_dyn * z_dyn + static_residual
             # llung: router temperature + access to the PRE-softmax logits.
             # tau > 1 keeps the mixture in the high-gradient regime of the
             # softmax; a penalty in logit space does not vanish when alpha

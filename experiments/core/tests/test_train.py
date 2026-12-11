@@ -179,3 +179,106 @@ def test_config_loader_keeps_unknown_keys(tmp_path):
     assert loaded["my_custom_knob"] == {"lr_schedule": "cosine"}
     # Defaults still fill in underneath.
     assert loaded["train"]["sigma"] > 0
+
+
+# ------------------------------------------------- explicit run dir (--run-dir)
+
+def test_external_run_dir_gets_every_output(tmp_path):
+    """Config dir stays untouched; the run dir is self-describing."""
+    src = tmp_path / "ro"
+    config = write_config(src, {})
+    out = tmp_path / "runs" / "x1"
+    assert train.execute(config, mode="pretrain", run_dir=out) == 0
+    assert sorted(p.name for p in src.iterdir()) == ["config.yaml"]
+    for name in ("config.yaml", "meta.json", "metrics.csv", "DONE", "PID",
+                 "checkpoints/latest.pt", "src/core/tests/toy_models.py"):
+        assert (out / name).exists(), name
+    assert list(out.glob("events.out.tfevents.*"))
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["config"] == str(config) and meta["run_dir"] == str(out)
+
+
+def test_external_run_dir_config_is_resolved_with_overrides(tmp_path):
+    config = write_config(tmp_path / "ro", {"device": "auto"})
+    out = tmp_path / "x2"
+    assert train.execute(config, mode="ga", device="cpu", run_dir=out) == 0
+    copied = yaml.safe_load((out / "config.yaml").read_text())
+    assert copied["mode"] == "ga" and copied["device"] == "cpu"
+    assert copied["train"]["sigma_decay"] == train.DEFAULTS["train"]["sigma_decay"]  # defaults spelled out
+    assert copied == json.loads((out / "meta.json").read_text())["resolved_config"]
+    # The copy is a runnable config on its own.
+    assert "ok" in train.check(out / "config.yaml")
+
+
+def test_external_run_dir_resolves_plugins_from_the_config_dir(tmp_path):
+    src = tmp_path / "ro"
+    src.mkdir()
+    shutil.copy(TESTS / "toy_models.py", src / "mynet.py")
+    config = write_config(src, {"model": {"factory": "mynet.py:MLP"}})
+    out = tmp_path / "x3"
+    assert train.execute(config, mode="pretrain", run_dir=out) == 0, (out / "FAILED").read_text()
+    assert not (out / "mynet.py").exists() and (out / "src" / "mynet.py").exists()
+    # (__pycache__ is the interpreter's, not run output; images set
+    # PYTHONDONTWRITEBYTECODE and mount the source read-only)
+    assert sorted(p.name for p in src.iterdir() if p.name != "__pycache__") == ["config.yaml", "mynet.py"]
+
+
+@pytest.mark.parametrize("leftover", ["config.yaml", "DONE", "FAILED", "PID", "metrics.csv",
+                                      "checkpoints", "events.out.tfevents.1.host"])
+def test_external_run_dir_in_use_is_refused_untouched(tmp_path, leftover):
+    config = write_config(tmp_path / "ro", {})
+    out = tmp_path / "used"
+    out.mkdir()
+    if leftover == "checkpoints":
+        (out / leftover).mkdir()
+    else:
+        (out / leftover).write_text("old\n")
+    (out / "DONE").write_text("exit=0\nsteps=7\n")
+    (out / "metrics.csv").write_text("step,val_loss\n1,0.5\n")
+    before = {p.name: (p.read_text() if p.is_file() else None) for p in out.iterdir()}
+    with pytest.raises(train.RunDirInUse, match="already holds a run"):
+        train.execute(config, mode="pretrain", run_dir=out)
+    assert {p.name: (p.read_text() if p.is_file() else None) for p in out.iterdir()} == before
+
+
+def test_external_run_dir_may_be_an_empty_mount(tmp_path):
+    config = write_config(tmp_path / "ro", {})
+    out = tmp_path / "empty"
+    out.mkdir()
+    (out / ".keep").write_text("")  # unrelated files are fine
+    assert train.execute(config, mode="ga", run_dir=out) == 0
+
+
+def test_external_run_dir_failure_keeps_config_and_failed(tmp_path):
+    config = write_config(tmp_path / "ro", {"mode": "nope"})
+    out = tmp_path / "bad"
+    assert train.execute(config, run_dir=out) == 1
+    assert "unknown mode" in (out / "FAILED").read_text()
+    assert (out / "config.yaml").read_text() == config.read_text()  # verbatim: it never parsed
+    assert not (out / "DONE").exists()
+
+
+def test_run_dir_equal_to_config_dir_keeps_rerun_semantics(tmp_path):
+    """Passing the config's own directory is the legacy in-place run."""
+    config = write_config(tmp_path / "same", {})
+    assert train.execute(config, mode="ga", run_dir=tmp_path / "same") == 0
+    assert train.execute(config, mode="ga", run_dir=tmp_path / "same") == 0  # rerun allowed
+
+
+def test_tensorboard_scalars_land_while_the_run_is_live(tmp_path, monkeypatch):
+    """Every metrics row is flushed to the event file at once (live board),
+    not after SummaryWriter's 120 s flush_secs."""
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+    seen = []
+    original = train.Runner.log
+
+    def spy(self, row):
+        original(self, row)
+        acc = EventAccumulator(str(self.run_dir))
+        acc.Reload()
+        seen.append(len(acc.Scalars("val_loss")) if "val_loss" in acc.Tags()["scalars"] else 0)
+
+    monkeypatch.setattr(train.Runner, "log", spy)
+    run_mode("pretrain", tmp_path / "live")
+    assert seen == [1, 2]

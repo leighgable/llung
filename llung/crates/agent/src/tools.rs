@@ -762,7 +762,109 @@ pub fn looks_like_tool_markup(text: &str) -> bool {
         || text.contains("</tool_call>")
         || text.contains("<function=")
         || text.contains("<tool name=")
+        || text.contains("<|open|call tool=")
         || text.lines().any(|l| l.trim_start().starts_with("TOOL {"))
+}
+
+/// The tool names in one markup syntax, in order of appearance.
+fn markup_names<'a>(text: &'a str, marker: &'a str) -> impl Iterator<Item = String> + 'a {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let pos = rest.find(marker)?;
+        rest = &rest[pos + marker.len()..];
+        let name: String = rest
+            .trim_start_matches(['"', '\''])
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == ':')
+            .collect();
+        Some(name)
+    })
+}
+
+/// Best-effort name of the tool a malformed reply tried to call, in any
+/// of the syntaxes the parser knows — for diagnostics in the failure
+/// feedback. Pseudo-wrappers (`<function=arguments>`, `<function=tool>`)
+/// are skipped; the real name lives in their JSON body.
+pub fn attempted_tool_name(text: &str) -> Option<String> {
+    for marker in ["<|open|call tool=", "<function=", "<tool name="] {
+        for name in markup_names(text, marker) {
+            if name.is_empty() || name == "arguments" || name == "tool" {
+                continue;
+            }
+            return Some(name);
+        }
+    }
+    // TOOL {"name": ...} or the bare-name TOOL landscape {...} form.
+    let mut search = text;
+    while let Some(pos) = search.find("TOOL") {
+        let rest = search[pos + 4..].trim_start();
+        if let Some(json) = extract_json_object(rest) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
+                if let Some(name) = value.get("name").and_then(|n| n.as_str()) {
+                    return Some(name.to_string());
+                }
+            }
+        }
+        // Truncated JSON (`TOOL {"name":"bash`, with no closing
+        // brace): pull the name out of the prefix.
+        if let Some(name) = rest.find("\"name\"").and_then(|p| {
+            let after = rest[p + 6..].trim_start().strip_prefix(':')?.trim_start();
+            let name: String = after
+                .trim_start_matches(['"', '\''])
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == ':')
+                .collect();
+            (!name.is_empty()).then_some(name)
+        }) {
+            return Some(name);
+        }
+        if let (Some(bare), _) = leading_ident(rest) {
+            return Some(bare.to_string());
+        }
+        search = &search[pos + 4..];
+    }
+    None
+}
+
+/// The feedback a model gets when its reply looked like a tool call but
+/// could not be parsed: WHAT was attempted and why it failed, not just
+/// the format. A model that hears only "use this format" repeats the
+/// same broken call (models follow their native format far more
+/// reliably than a taught one); naming the tool, its arguments, and the
+/// likely cause gives it something to correct. Unknown names get the
+/// valid list instead.
+pub fn malformed_tool_feedback(reply: &str, protocol: ToolProtocol) -> String {
+    let mut out = String::from(
+        "Your last reply looks like a tool call, but it could not be parsed, so nothing ran.",
+    );
+    match attempted_tool_name(reply) {
+        Some(name) if is_known_tool(&name) => {
+            let usage = tool_catalog()
+                .iter()
+                .find(|t| t.name == name)
+                .map(|t| t.usage)
+                .unwrap_or("");
+            out.push_str(&format!(
+                " You tried to call '{name}' — {usage} Likely causes: the reply was cut \
+                 off before the call was complete (keep it short), text was written after \
+                 the call, or an argument is missing or mis-typed."
+            ));
+        }
+        Some(name) => {
+            let names: Vec<&str> = available_tools().map(|t| t.name).collect();
+            out.push_str(&format!(
+                " There is no tool called '{name}'. The tools are: {}.",
+                names.join(", ")
+            ));
+        }
+        None => {}
+    }
+    out.push_str(&format!(
+        " Reply with exactly one complete tool call in exactly this format:\n{}\n\
+         or answer normally, without any tool markup.",
+        protocol.format()
+    ));
+    out
 }
 
 /// The prompt section describing the tool protocol to the model.
@@ -1084,10 +1186,17 @@ fn parse_tool_line(reply: &str) -> Option<ToolCall> {
 ///   <tool_call>{"name":"glob","arguments":{...}}</tool_call>       (Hermes / Qwen2.5)
 ///   <function=glob><parameter=pattern>**/*.csv</parameter></function> (Qwen3-coder)
 ///   <function=glob><function=arguments>{...}</function>              (SenseNova, seen live)
+///   <|open|call tool="glob" ... argument key="k" type="t" ...        (Kimi, seen live)
 ///
 /// The name must be in the catalog, so prose mentioning these tags
 /// doesn't trigger anything.
 fn parse_native_tool_call(reply: &str) -> Option<ToolCall> {
+    // Kimi/Moonshot internal tool markup leaking through as text (the
+    // provider served the special tokens decoded to <|open|/<|sep|/
+    // <|close| placeholders instead of native tool_calls).
+    if let Some(call) = parse_kimi_markup(reply) {
+        return Some(call);
+    }
     // <function=NAME> ... (parameters or a JSON object)
     let mut search = reply;
     while let Some(pos) = search.find("<function=") {
@@ -1164,6 +1273,65 @@ fn parse_native_tool_call(reply: &str) -> Option<ToolCall> {
         }
     }
     None
+}
+
+/// Kimi/Moonshot's internal tool-call format with its special tokens
+/// decoded to text (seen live from kimi-k3: the model wrote this, the
+/// provider passed it through as content, and the call was lost):
+///
+///   <|open|tools<|sep|<|open|call tool="zoom" index="1"<|sep|
+///   <|open|argument key="start" type="number"<|sep|56<|close|argument<|sep|
+///   <|open|argument key="end" type="number"<|sep|58<|close|argument<|sep|
+///   <|close|call<|sep|<|close|tools<|sep|<|close|message<|sep|
+///
+/// Values of string-typed parameters (per the tool's schema) stay raw
+/// text; other values that parse as JSON keep their type. Only the
+/// first call is taken — ToolCall is singular in this harness.
+fn parse_kimi_markup(reply: &str) -> Option<ToolCall> {
+    const OPEN_CALL: &str = "<|open|call tool=";
+    let pos = reply.find(OPEN_CALL)?;
+    let after = &reply[pos + OPEN_CALL.len()..];
+    let name: String = after
+        .trim_start_matches(['"', '\''])
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == ':')
+        .collect();
+    if !is_known_tool(&name) {
+        return None;
+    }
+    let strings = string_params(&name);
+    let mut map = serde_json::Map::new();
+    let mut rest = after;
+    const OPEN_ARG: &str = "<|open|argument key=";
+    while let Some(p) = rest.find(OPEN_ARG) {
+        rest = &rest[p + OPEN_ARG.len()..];
+        let Some(sep) = rest.find("<|sep|") else { break };
+        // Head is e.g. `start" type="number` — take the quoted key.
+        let key = rest[..sep]
+            .trim_start_matches(['"', '\''])
+            .split(['"', '\''])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        rest = &rest[sep + "<|sep|".len()..];
+        let end = rest.find("<|close|").unwrap_or(rest.len());
+        let raw = rest[..end].trim();
+        rest = &rest[end..];
+        let value = if strings.contains(&key) {
+            serde_json::Value::String(raw.to_string())
+        } else {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .unwrap_or_else(|_| serde_json::Value::String(raw.to_string()))
+        };
+        if !key.is_empty() {
+            map.insert(key, value);
+        }
+    }
+    Some(ToolCall {
+        name,
+        arguments: serde_json::Value::Object(map).to_string(),
+    })
 }
 
 /// Parameters the tool's schema declares as strings. Their XML values
@@ -1438,6 +1606,62 @@ mod tests {
         // Unknown tools and prose are not calls.
         assert!(parse_tool_call("<function=rm_rf>{}</function>").is_none());
         assert!(parse_tool_call("use <tool_call> tags to call tools").is_none());
+    }
+
+    #[test]
+    fn parses_kimi_markup() {
+        // Exactly what kimi-k3 emitted live (published as text before).
+        let reply = "<|open|tools<|sep|<|open|call tool=\"zoom\" index=\"1\"<|sep|\
+                     <|open|argument key=\"start\" type=\"number\"<|sep|56<|close|argument<|sep|\
+                     <|open|argument key=\"end\" type=\"number\"<|sep|58<|close|argument<|sep|\
+                     <|close|call<|sep|<|close|tools<|sep|<|close|message<|sep|";
+        let call = parse_tool_call(reply).expect("kimi markup");
+        assert_eq!(call.name, "zoom");
+        let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap();
+        assert_eq!(args["start"], 56);
+        assert_eq!(args["end"], 58);
+
+        // String-typed params stay raw text.
+        let reply = "<|open|call tool=\"grep\" index=\"1\"<|sep|\
+                     <|open|argument key=\"pattern\" type=\"string\"<|sep|fn main<|close|argument<|sep|\
+                     <|close|call<|sep|";
+        let call = parse_tool_call(reply).expect("kimi string arg");
+        assert_eq!(call.name, "grep");
+        let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap();
+        assert_eq!(args["pattern"], "fn main");
+
+        // No-argument call still parses; unknown tools do not.
+        let reply = "<|open|call tool=\"unwatch\" index=\"1\"<|sep|<|close|call<|sep|";
+        let call = parse_tool_call(reply).expect("kimi no-arg call");
+        assert_eq!(call.name, "unwatch");
+        assert_eq!(call.arguments, "{}");
+        assert!(parse_tool_call("<|open|call tool=\"rm_rf\" index=\"1\"<|sep|").is_none());
+        assert!(looks_like_tool_markup(reply));
+    }
+
+    #[test]
+    fn malformed_feedback_diagnoses_the_attempt() {
+        // A known tool: the feedback names it and its arguments.
+        let fb = malformed_tool_feedback(
+            "<|open|call tool=\"zoom\" index=\"1\"<|sep|<|open|argument key=\"start\"<|sep|abc",
+            ToolProtocol::Line,
+        );
+        assert!(fb.contains("'zoom'"), "{fb}");
+        assert!(fb.contains("start, end"), "{fb}");
+        assert!(fb.contains("cut off"), "{fb}");
+        assert!(fb.contains("TOOL {"), "{fb}");
+
+        // An unknown tool: the feedback lists the valid names.
+        let fb = malformed_tool_feedback("<function=rm_rf>", ToolProtocol::Line);
+        assert!(fb.contains("no tool called 'rm_rf'"), "{fb}");
+        assert!(fb.contains("zoom"), "{fb}");
+
+        // Names are found in every syntax; pseudo-wrappers are skipped.
+        assert_eq!(attempted_tool_name("<function=plot_device>").as_deref(), Some("plot_device"));
+        assert_eq!(attempted_tool_name("<tool name=\"grep\">").as_deref(), Some("grep"));
+        assert_eq!(attempted_tool_name("TOOL landscape {bad json").as_deref(), Some("landscape"));
+        assert_eq!(attempted_tool_name("TOOL {\"name\":\"bash\",").as_deref(), Some("bash"));
+        assert_eq!(attempted_tool_name("plain prose"), None);
     }
 
     #[test]

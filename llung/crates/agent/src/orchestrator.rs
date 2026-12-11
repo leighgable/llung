@@ -2667,13 +2667,7 @@ async fn generate_reply(
         }
         malformed_rounds += 1;
         tracing::warn!(agent = %ctx.self_name, "unparseable tool markup; feeding back the format");
-        let feedback = format!(
-            "Your last reply looks like a tool call, but it could not be \
-             parsed, so nothing ran. Reply with exactly one tool call in \
-             exactly this format:\n{}\nor answer normally, without any tool \
-             markup.",
-            protocol.format()
-        );
+        let feedback = crate::tools::malformed_tool_feedback(&reply, protocol);
         prompt = turn_prompt_feedback(
             ctx,
             &context,
