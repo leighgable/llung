@@ -6,7 +6,7 @@
 //
 // The backends render it:
 //   bwrap.rs     (Linux)  policy -> bubblewrap argv (+ systemd scope)
-//   seatbelt.rs  (macOS)  policy -> SBPL profile + sandbox-exec argv (A2)
+//   seatbelt.rs  (macOS)  policy -> SBPL profile + sandbox-exec argv
 // A new OS is a new backend, never a new caller: `bash.rs`, `repl.rs`
 // and `pdf.rs` only build a policy.
 //
@@ -53,15 +53,15 @@ pub struct Sandbox {
     /// The workspace path, if one was declared (also `chdir` and
     /// `$LLUNG_WORKSPACE`). Its writability lives in `binds`.
     pub(crate) workspace: Option<PathBuf>,
-    /// A fresh, empty `/tmp` for the child: bwrap mounts a tmpfs,
-    /// Seatbelt points `TMPDIR`/`HOME` at a per-session directory (A2).
+    /// A fresh, empty temp area for the child: bwrap mounts a tmpfs on
+    /// `/tmp`, Seatbelt points `TMPDIR`/`HOME` at a private directory.
     pub(crate) tmp: bool,
     /// GPU access. What that means is up to the backend: device nodes
-    /// and driver binds on Linux, the Metal sub-profile on macOS (A2).
+    /// and driver binds on Linux; the Seatbelt backend refuses it.
     pub(crate) gpu: bool,
     /// systemd-style memory limit ("512M"). Enforcement is the
-    /// backend's: a systemd scope or RLIMIT_AS on Linux, a footprint
-    /// watchdog on macOS (A4).
+    /// backend's: a systemd scope or RLIMIT_AS on Linux, a polling
+    /// footprint watchdog on macOS.
     pub(crate) memory_max: Option<String>,
     /// Always false for now: sandboxes have no network (bwrap
     /// `--unshare-all`, Seatbelt `(deny network*)`). Kept in the policy
@@ -72,8 +72,7 @@ pub struct Sandbox {
     /// Degraded-mode warning (non-Nix host), echoed into the tool output.
     pub(crate) degraded: Option<String>,
     // ── bwrap-only concepts. The Seatbelt backend ignores them (macOS
-    // has no /dev or /proc to create); they stay in the policy so the
-    // Linux rendering is unchanged. ──
+    // has no /dev or /proc to create). ──
     pub(crate) create_dev: bool,
     pub(crate) create_proc: bool,
 }
@@ -127,14 +126,17 @@ impl Sandbox {
                 sb.env.push(("PATH".into(), path_env));
             }
             closure::Runtime::Fallback => {
-                sb.degraded = Some(
-                    "non-Nix host: sandbox binds host /usr /bin /lib /etc read-only instead of a minimal store closure"
-                        .into(),
-                );
+                sb.degraded = Some(closure::fallback_warning());
                 for dir in closure::fallback_host_binds() {
                     sb.bind_ro(dir.clone(), dir);
                 }
-                sb.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+                sb.env.push(("PATH".into(), closure::fallback_path()));
+                // An interpreter venv stays read-only even inside a
+                // writable workspace.
+                #[cfg(target_os = "macos")]
+                for venv in closure::interpreter_venvs() {
+                    sb.bind_ro(venv.clone(), venv);
+                }
             }
         }
         // Nice-to-have companions (uv, git — see closure.rs): bound
@@ -204,8 +206,14 @@ impl Sandbox {
     }
 
     /// [`Self::bind_binary`] for an explicit path (a Nix store binary
-    /// named by an env override rather than found on PATH).
+    /// named by an env override rather than found on PATH). On macOS a
+    /// binary outside the Nix store is bound as a host binary instead.
     pub fn bind_binary_at(&mut self, path: &Path) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if !closure::in_nix_store(path) {
+            self.bind_host_binary(path);
+            return Ok(());
+        }
         let path = path.to_path_buf();
         for store_path in closure::store_closure(&path)? {
             self.bind_ro(store_path.clone(), store_path);
@@ -239,6 +247,25 @@ impl Sandbox {
         }
     }
 
+    /// Bind a binary that is not in the Nix store: every file its
+    /// symlink chain passes through, widened to the whole installation
+    /// where `closure::install_root` recognises one. Its directory goes
+    /// FIRST on the sandbox PATH, ahead of same-named system binaries.
+    #[cfg(target_os = "macos")]
+    fn bind_host_binary(&mut self, path: &Path) {
+        for hop in closure::symlink_chain(path) {
+            let bound = closure::install_root(&hop).unwrap_or(hop);
+            self.bind_ro(bound.clone(), bound);
+        }
+        if let Some(dir) = path.parent() {
+            let dir = dir.to_string_lossy().into_owned();
+            if let Some(entry) = self.env.iter_mut().find(|(k, _)| k == "PATH") {
+                let rest: Vec<&str> = entry.1.split(':').filter(|d| *d != dir).collect();
+                entry.1 = std::iter::once(dir.as_str()).chain(rest).collect::<Vec<_>>().join(":");
+            }
+        }
+    }
+
     /// Append a directory to the sandbox PATH env (deduped). Assumes
     /// `baseline()` ran (PATH env entry exists).
     pub fn add_path_dir(&mut self, dir: &Path) {
@@ -256,8 +283,7 @@ impl Sandbox {
     ///
     /// * Linux: OpenCL/GL driver dirs, GPU char devices, /dev/shm and
     ///   the sysfs view ROCm/HIP needs for device discovery (below).
-    /// * macOS (A2): the Metal sub-profile from spike S3 — no device
-    ///   nodes, no sysfs.
+    /// * macOS: the Seatbelt backend refuses a GPU policy.
     pub fn enable_gpu(&mut self) -> &mut Self {
         self.gpu = true;
         #[cfg(target_os = "linux")]
@@ -300,11 +326,8 @@ impl Sandbox {
     }
 
     /// Binds whose destination differs from their source. Only bwrap
-    /// can express these; other backends must refuse the policy
-    /// (plan A1: "make remapping a bwrap-only capability"). The Seatbelt
-    /// backend checks this in A2 — the only current remap user is the
-    /// repl test fixture that binds a script at `/opt`.
-    #[allow(dead_code)]
+    /// can express these; the Seatbelt backend refuses such a policy.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub(crate) fn remapped_binds(&self) -> Vec<&Bind> {
         self.binds.iter().filter(|b| b.src != b.dest).collect()
     }

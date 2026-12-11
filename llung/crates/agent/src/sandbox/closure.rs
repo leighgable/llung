@@ -6,6 +6,9 @@
 // and nothing else from the host. On non-Nix hosts (plain `cargo build`)
 // there are no store paths to bind, so we degrade: ro-bind the standard
 // host dirs (/usr /bin /lib /etc) and carry a warning in the output.
+// On macOS the degraded runtime is the system tools the Seatbelt profile
+// always allows, plus Homebrew's software directories and the Command
+// Line Tools; interpreters found on PATH are bound individually.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -112,12 +115,140 @@ pub fn resolve_runtime() -> Runtime {
 }
 
 /// Host directories bound read-only in Fallback mode (those that exist).
+#[cfg(not(target_os = "macos"))]
 pub fn fallback_host_binds() -> Vec<PathBuf> {
     ["/usr", "/bin", "/sbin", "/lib", "/lib64"]
         .iter()
         .map(PathBuf::from)
         .filter(|p| p.exists())
         .collect()
+}
+
+/// The Command Line Tools: the real `git`, `cc` and friends behind the
+/// `/usr/bin` shims.
+#[cfg(target_os = "macos")]
+const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
+
+/// Host directories bound read-only in Fallback mode (those that
+/// exist): Homebrew's software directories (not its `etc` and `var`)
+/// and the Command Line Tools.
+#[cfg(target_os = "macos")]
+pub fn fallback_host_binds() -> Vec<PathBuf> {
+    [
+        "/opt/homebrew/Cellar",
+        "/opt/homebrew/opt",
+        "/opt/homebrew/lib",
+        "/opt/homebrew/bin",
+        "/opt/homebrew/share",
+        "/opt/homebrew/Frameworks",
+        COMMAND_LINE_TOOLS,
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .filter(|p| p.exists())
+    .collect()
+}
+
+/// The sandbox PATH in Fallback mode.
+#[cfg(not(target_os = "macos"))]
+pub fn fallback_path() -> String {
+    "/usr/bin:/bin".into()
+}
+
+/// The sandbox PATH in Fallback mode. The Command Line Tools come
+/// first when installed: the `/usr/bin` developer shims do not work
+/// inside the sandbox.
+#[cfg(target_os = "macos")]
+pub fn fallback_path() -> String {
+    let tools = Path::new(COMMAND_LINE_TOOLS).join("usr/bin");
+    if tools.is_dir() {
+        format!("{}:/usr/bin:/bin", tools.display())
+    } else {
+        "/usr/bin:/bin".into()
+    }
+}
+
+/// Why the sandbox is in Fallback mode, for the tool output.
+#[cfg(not(target_os = "macos"))]
+pub fn fallback_warning() -> String {
+    "non-Nix host: sandbox binds host /usr /bin /lib /etc read-only instead of a minimal store closure".into()
+}
+
+/// Why the sandbox is in Fallback mode, for the tool output.
+#[cfg(target_os = "macos")]
+pub fn fallback_warning() -> String {
+    "non-Nix host: sandbox uses the host's system tools and Homebrew read-only instead of a pinned runtime".into()
+}
+
+/// True when `path` resolves into the Nix store.
+pub fn in_nix_store(path: &Path) -> bool {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .starts_with("/nix/store")
+}
+
+/// Every path a symlinked file passes through: `path` itself, then
+/// each symlink target in turn, ending at the real file. Paths are
+/// returned as written in the links (relative targets are joined to
+/// the resolved directory of the link).
+pub fn symlink_chain(path: &Path) -> Vec<PathBuf> {
+    let mut chain = vec![path.to_path_buf()];
+    let mut current = path.to_path_buf();
+    for _ in 0..32 {
+        let Ok(target) = std::fs::read_link(&current) else {
+            break;
+        };
+        let next = if target.is_absolute() {
+            target
+        } else {
+            let parent = current.parent().unwrap_or(Path::new("/"));
+            std::fs::canonicalize(parent)
+                .unwrap_or_else(|_| parent.to_path_buf())
+                .join(target)
+        };
+        chain.push(next.clone());
+        current = next;
+    }
+    chain
+}
+
+/// The self-contained installation a binary belongs to, when its
+/// layout is recognised: a Python venv or conda env (`<root>/bin/x`
+/// with `pyvenv.cfg` or `conda-meta` in the root), or a framework
+/// version (`X.framework/Versions/<v>`). `None` otherwise.
+pub fn install_root(binary: &Path) -> Option<PathBuf> {
+    let bin_dir = binary.parent()?;
+    if bin_dir.file_name().is_some_and(|n| n == "bin") {
+        let root = bin_dir.parent()?;
+        if root.join("pyvenv.cfg").is_file() || root.join("conda-meta").is_dir() {
+            return Some(root.to_path_buf());
+        }
+    }
+    let components: Vec<_> = binary.components().collect();
+    for (i, component) in components.iter().enumerate() {
+        let is_framework = component.as_os_str().to_string_lossy().ends_with(".framework");
+        let versioned = components.get(i + 1).is_some_and(|c| c.as_os_str() == "Versions");
+        if is_framework && versioned && components.len() > i + 3 {
+            return Some(components[..i + 3].iter().collect());
+        }
+    }
+    None
+}
+
+/// Python venvs that provide one of the REPL interpreters on the host
+/// PATH.
+#[cfg(target_os = "macos")]
+pub fn interpreter_venvs() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for name in ["python3", "torch-python", "cad-python"] {
+        let Some(root) = which(name).and_then(|path| install_root(&path)) else {
+            continue;
+        };
+        if root.join("pyvenv.cfg").is_file() && !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
 }
 
 #[cfg(test)]
@@ -149,6 +280,50 @@ mod tests {
         if which("uv").is_none() || which("git").is_none() {
             eprintln!("uv/git not on PATH; presence half of the assertion skipped");
         }
+    }
+
+    #[test]
+    fn symlink_chain_follows_absolute_and_relative_links() {
+        let dir = std::env::temp_dir().join(format!("llung-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real/bin")).unwrap();
+        std::fs::create_dir_all(dir.join("front/bin")).unwrap();
+        let real = dir.join("real/bin/tool-1.0");
+        std::fs::write(&real, "x").unwrap();
+        // relative link next to the real file, absolute link elsewhere
+        std::os::unix::fs::symlink("tool-1.0", dir.join("real/bin/tool")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real/bin/tool"), dir.join("front/bin/tool")).unwrap();
+
+        let chain = symlink_chain(&dir.join("front/bin/tool"));
+        assert_eq!(chain.len(), 3, "{chain:?}");
+        assert_eq!(chain[0], dir.join("front/bin/tool"));
+        assert_eq!(chain[1], dir.join("real/bin/tool"));
+        assert_eq!(
+            std::fs::canonicalize(&chain[2]).unwrap(),
+            std::fs::canonicalize(&real).unwrap()
+        );
+        // A plain file is its own chain.
+        assert_eq!(symlink_chain(&real), vec![real.clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_root_recognises_venvs_and_frameworks_only() {
+        let dir = std::env::temp_dir().join(format!("llung-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("venv/bin")).unwrap();
+        std::fs::write(dir.join("venv/pyvenv.cfg"), "home = /x\n").unwrap();
+        std::fs::create_dir_all(dir.join("plain/bin")).unwrap();
+
+        assert_eq!(install_root(&dir.join("venv/bin/python3")), Some(dir.join("venv")));
+        // An ordinary prefix is not widened to its parent directory.
+        assert_eq!(install_root(&dir.join("plain/bin/tool")), None);
+        assert_eq!(
+            install_root(Path::new("/L/Python.framework/Versions/3.14/bin/python3.14")),
+            Some(PathBuf::from("/L/Python.framework/Versions/3.14"))
+        );
+        assert_eq!(install_root(Path::new("/L/Python.framework/Versions")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

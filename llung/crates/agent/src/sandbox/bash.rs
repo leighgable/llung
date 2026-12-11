@@ -1,7 +1,7 @@
 // crates/agent/src/sandbox/bash.rs
 //
-// The `proc:bash` tool: run a shell command inside the bubblewrap
-// sandbox. Default policy: workspace mounted READ-ONLY (a failed write
+// The `proc:bash` tool: run a shell command inside the sandbox.
+// Default policy: workspace mounted READ-ONLY (a failed write
 // beats a rollback), wall-clock timeout, memory limit, combined output
 // cap. `writable=true` is where Phase 5's grant prompt hooks in.
 
@@ -56,8 +56,8 @@ pub async fn run(arguments_json: &str, places: &crate::places::Places) -> Result
     let writable = args.writable.unwrap_or(false);
     let workspace = places.workspace().to_path_buf();
 
-    // Escape hatch for hosts without bubblewrap (macOS dev, exotic
-    // CI): LLUNG_SANDBOX=off runs the command directly with the same
+    // Escape hatch for hosts where the sandbox backend cannot run:
+    // LLUNG_SANDBOX=off runs the command directly with the same
     // timeout, clearly labeled.
     if std::env::var("LLUNG_SANDBOX").as_deref() == Ok("off") {
         return run_unsandboxed(&args.cmd, Duration::from_secs(timeout_secs)).await;
@@ -102,6 +102,10 @@ pub async fn run(arguments_json: &str, places: &crate::places::Places) -> Result
     }
     if out.timed_out {
         text.push_str(&format!("bash: timed out after {timeout_secs}s\n"));
+        return Err(text);
+    }
+    if let Some(limit) = &out.killed_by_limit {
+        text.push_str(&format!("bash: killed: {limit}\n"));
         return Err(text);
     }
     let stdout = capped(&out.stdout);
@@ -189,15 +193,7 @@ mod tests {
     use super::*;
 
     fn skip_without_bwrap() -> bool {
-        if std::env::var("LLUNG_SANDBOX").as_deref() == Ok("off") {
-            eprintln!("LLUNG_SANDBOX=off; skipping");
-            return true;
-        }
-        if crate::sandbox::closure::which("bwrap").is_none() {
-            eprintln!("bubblewrap not on PATH; skipping");
-            return true;
-        }
-        false
+        crate::sandbox::backend_missing()
     }
 
     /// Run the tool end-to-end (argv → bwrap → output), in the current

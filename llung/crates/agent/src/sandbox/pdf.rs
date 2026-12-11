@@ -190,6 +190,9 @@ async fn exec_helper(
         if out.timed_out {
             return Err(format!("{tool}: timed out after {}s", TIMEOUT.as_secs()));
         }
+        if let Some(limit) = &out.killed_by_limit {
+            return Err(format!("{tool}: killed: {limit}"));
+        }
         (out.stdout, out.stderr, out.exit_code, None)
     };
     if code != Some(0) {

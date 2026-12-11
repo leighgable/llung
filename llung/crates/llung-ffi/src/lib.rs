@@ -743,6 +743,8 @@ impl Actor {
                 }
             }
         }
+        // Sandboxed tool processes do not die with the app on macOS.
+        let _ = tokio::task::spawn_blocking(agent::sandbox::shutdown).await;
         tracing::info!("llung-ffi actor stopped");
     }
 }

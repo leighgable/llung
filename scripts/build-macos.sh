@@ -8,19 +8,27 @@
 #
 # What works today on macOS (cargo only):
 #   - TUI/CLI chat peer, p2p, relay, remote agent control + permission
-#     approval (C1–C7): agents run on the Linux host, the Mac drives them.
-#   - wasm tools (runtime-tools bundled below), pdf helper (llung-pdf).
-#   - API keys in the login Keychain (A6): `/key set <provider>`. A
-#     rebuilt unsigned binary counts as a new app, so macOS asks before
+#     approval (C1–C7).
+#   - Local sandboxed agent tools (bash, python repl, pdf helper) under
+#     Seatbelt (`sandbox-exec`): reads limited to system tools,
+#     Homebrew's software directories and the agent's places; no
+#     network; memory and process-count limits by a polling watchdog.
+#     The python repl uses the `python3` found on PATH when llung
+#     starts, so put the interpreter's venv first:
+#       PATH="$PWD/.venv/python-tool/bin:$PATH" ./dist/llung-macos/llung
+#   - wasm tools (runtime-tools bundled below).
+#   - API keys in the login Keychain: `/key set <provider>`. A rebuilt
+#     unsigned binary counts as a new app, so macOS asks before
 #     releasing a stored key; LLUNG_<PROVIDER>_API_KEY skips the Keychain.
 #   - Local models: any OpenAI-compatible server. llama-server on :9931
 #     is the default (`llama-server -m model.gguf --port 9931 -ngl 99`,
 #     Metal); for LM Studio / Ollama set LLUNG_LLAMA_URL, e.g.
 #     LLUNG_LLAMA_URL=http://localhost:1234/v1 (see README).
-# What does NOT (plan Track A, not yet implemented):
-#   - Local sandboxed agent tools: seatbelt.rs is the A1 skeleton and
-#     refuses every run (rule 6). LLUNG_SANDBOX=off is the only explicit,
-#     unconfined escape hatch — do not use it on a machine you care about.
+# What does NOT:
+#   - GPU tools (`gpu:torch`, `gpu:futhark`): the macOS sandbox refuses
+#     a GPU policy.
+#   - A pinned runtime: without Nix the sandbox uses host tools and
+#     says so in every tool output ("[sandbox: degraded — …]").
 set -euo pipefail
 
 [ "$(uname -s)" = "Darwin" ] || { echo "error: macOS only (Linux: use the flake)"; exit 1; }
@@ -73,6 +81,6 @@ done
 
 echo
 echo "built: $dist/llung (TUI), $dist/llung-cli"
-echo "note:  local agent tools refuse until plan A2 (Seatbelt) lands;"
-echo "       spawn agents on the Linux host and drive them remotely."
+echo "note:  the python repl uses the python3 on PATH at launch, e.g."
+echo "       PATH=\"\$PWD/.venv/python-tool/bin:\$PATH\" $dist/llung"
 echo "keys:  /key set anthropic (Keychain), or export LLUNG_ANTHROPIC_API_KEY=…"

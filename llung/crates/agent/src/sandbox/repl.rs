@@ -1,7 +1,7 @@
 // crates/agent/src/sandbox/repl.rs
 //
 // Stateful REPL tool (SANDBOXES.md): long-running interpreters spawned
-// INSIDE the Phase 3 bubblewrap sandbox, with stdin/stdout piped across
+// INSIDE the sandbox, with stdin/stdout piped across
 // turns. One session per (agent, session-name) keeps its variables and
 // definitions between tool calls. Interpreters: python, chibi-scheme,
 // futhark, and torch (the fat ROCm torch closure, GPU sandbox, only via
@@ -16,11 +16,10 @@
 // uses the idle-read fallback: output is returned once stdout has been
 // quiet for a grace period.
 //
-// Isolation: each session's interpreter is its own bwrap child, and
-// `bwrap --new-session` makes it a session/group leader, so a runaway
-// (infinite loop, huge allocation — capped separately by the sandbox
-// memory limit) is killed via its process group without touching the
-// other interpreters.
+// Isolation: each session's interpreter is its own sandbox child and
+// leads its own process group (`bwrap --new-session` on Linux, the
+// Seatbelt backend's spawn on macOS), so a runaway is killed via its
+// process group without touching the other interpreters.
 
 use rand::rand_core::Rng;
 use serde::Deserialize;
@@ -630,7 +629,7 @@ fn session_env(agent_id: &str) -> Vec<(String, String)> {
 }
 
 impl ReplSession {
-    /// Spawn the interpreter inside a fresh bubblewrap sandbox with the
+    /// Spawn the interpreter inside a fresh sandbox with the
     /// toolchain closure bound and stdout merged with stderr.
     async fn spawn(
         agent: &str,
@@ -921,12 +920,24 @@ impl ReplSession {
         let _ = self.child.wait().await;
     }
 
+    /// The interpreter has live processes of its own besides itself:
+    /// the other live members of its process group. A child that
+    /// started its own session is not counted.
+    #[cfg(target_os = "macos")]
+    fn has_live_children(&self) -> bool {
+        let Some(pid) = self.child.id() else {
+            return false;
+        };
+        crate::sandbox::groups::live_pids(pid as i32).len() > 1
+    }
+
     /// The interpreter spawned live (non-zombie) processes of its own
     /// — e.g. a detached training driver (`Popen(driver.py)`). Such a
     /// session is working even while idle at the repl prompt, so the
     /// idle reaper leaves it alone. A quiet session's tree is exactly
     /// supervisor -> bwrap monitor -> interpreter (2 descendants); a
     /// third live descendant is interpreter-spawned work.
+    #[cfg(target_os = "linux")]
     fn has_live_children(&self) -> bool {
         let Some(pid) = self.child.id() else {
             return false;
@@ -940,6 +951,7 @@ impl ReplSession {
 }
 
 /// The process group `pid` belongs to, via /proc (None if it exited).
+#[cfg(target_os = "linux")]
 fn process_group_of(pid: i32) -> Option<i32> {
     // /proc/<pid>/stat: "pid (comm) state ppid pgrp ..." — comm may
     // contain spaces/parens, so parse only after the LAST ')'.
@@ -953,6 +965,7 @@ fn process_group_of(pid: i32) -> Option<i32> {
 
 /// Direct children of `pid`, via /proc (empty if it exited or the
 /// kernel hides children of other namespaces' processes).
+#[cfg(target_os = "linux")]
 fn children_of(pid: i32) -> Vec<i32> {
     std::fs::read_to_string(format!("/proc/{pid}/children"))
         .map(|s| {
@@ -973,6 +986,7 @@ fn children_of(pid: i32) -> Vec<i32> {
 /// monitor is a `--new-session` leader), then SIGKILL the supervisor
 /// itself, whose death triggers bubblewrap's `--die-with-parent` for
 /// whatever escaped the group signals.
+#[cfg(target_os = "linux")]
 fn kill_sandbox_tree(child_pid: u32) {
     let descendants = descendants_of(child_pid as i32, 4);
     for &pid in &descendants {
@@ -991,7 +1005,16 @@ fn kill_sandbox_tree(child_pid: u32) {
     }
 }
 
+/// Kill the sandbox a session child leads: the child is the leader of
+/// the sandbox's process group. Blocking for tens of milliseconds. A
+/// descendant that started its own session survives.
+#[cfg(target_os = "macos")]
+fn kill_sandbox_tree(child_pid: u32) {
+    crate::sandbox::groups::kill_group(child_pid as i32);
+}
+
 /// Descendants of `pid` (any depth up to `depth`), via /proc.
+#[cfg(target_os = "linux")]
 fn descendants_of(pid: i32, depth: usize) -> Vec<i32> {
     fn collect(pid: i32, out: &mut Vec<i32>, depth: usize) {
         if depth == 0 {
@@ -1008,6 +1031,7 @@ fn descendants_of(pid: i32, depth: usize) -> Vec<i32> {
 }
 
 /// Process state letter from /proc (None if it exited).
+#[cfg(target_os = "linux")]
 fn process_state_of(pid: i32) -> Option<char> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat.rsplit(')').next()?.split_whitespace().next()?.chars().next()
@@ -1390,15 +1414,7 @@ mod tests {
     use std::path::Path;
 
     fn skip_without_bwrap() -> bool {
-        if std::env::var("LLUNG_SANDBOX").as_deref() == Ok("off") {
-            eprintln!("LLUNG_SANDBOX=off; skipping");
-            return true;
-        }
-        if closure::which("bwrap").is_none() {
-            eprintln!("bubblewrap not on PATH; skipping");
-            return true;
-        }
-        false
+        crate::sandbox::backend_missing()
     }
 
     /// A scripted fake interpreter (sh): counts turns in `n` (state
@@ -1425,7 +1441,11 @@ done
     fn fake_config(script: &Path) -> SessionConfig {
         // Bound at /opt, NOT /tmp: baseline mounts a fresh tmpfs over
         // /tmp, which would shadow any bind underneath it.
+        #[cfg(target_os = "linux")]
         let in_sandbox = std::path::PathBuf::from("/opt/fake-repl.sh");
+        // Seatbelt cannot remap: the script is visible at its own path.
+        #[cfg(target_os = "macos")]
+        let in_sandbox = script.to_path_buf();
         SessionConfig {
             program: "sh".into(),
             args: vec![in_sandbox.to_string_lossy().into_owned()],
@@ -1593,6 +1613,33 @@ done
         // sessions) do not. Identifying the spinner by cmdline + CPU
         // time needs no manager lock and is immune to zombie state
         // (a killed spinner is reaped by init, not by us).
+        #[cfg(target_os = "macos")]
+        fn spinners() -> Vec<i32> {
+            let ps = std::process::Command::new("/bin/ps")
+                .args(["-axo", "pid=,time=,command="])
+                .output()
+                .expect("ps");
+            let mut out = Vec::new();
+            for line in String::from_utf8_lossy(&ps.stdout).lines() {
+                let mut fields = line.split_whitespace();
+                let (Some(pid), Some(time)) = (fields.next(), fields.next()) else {
+                    continue;
+                };
+                let command: Vec<&str> = fields.collect();
+                if !command.join(" ").contains("ython") || !command.windows(3).any(|w| w == ["-i", "-q", "-B"]) {
+                    continue;
+                }
+                // CPU time is [hours:]minutes:seconds.hundredths.
+                let seconds: f64 = time
+                    .split(':')
+                    .fold(0.0, |total, part| total * 60.0 + part.parse::<f64>().unwrap_or(0.0));
+                if seconds >= 1.0 {
+                    out.extend(pid.parse::<i32>().ok());
+                }
+            }
+            out
+        }
+        #[cfg(target_os = "linux")]
         fn spinners() -> Vec<i32> {
             let mut out = Vec::new();
             for entry in std::fs::read_dir("/proc").unwrap().flatten() {

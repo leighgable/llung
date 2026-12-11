@@ -1,14 +1,16 @@
 // crates/agent/src/sandbox/process.rs
 //
-// Shared process plumbing for every sandbox backend (plan A1): the
-// output cap, the wall-clock timeout, the piped-spawn helper and the
-// size parsing. What is NOT here is platform-specific by design:
+// Shared process plumbing for the sandbox backends: the output cap,
+// the result type and the size parsing for all of them; the wall-clock
+// run and the piped-spawn helper for the bwrap backend (Seatbelt has
+// its own, built on process groups). What is NOT here is
+// platform-specific by design:
 //
 //   * how the argv is built          -> bwrap.rs / seatbelt.rs
 //   * memory enforcement             -> Linux: systemd scope or
-//     RLIMIT_AS (bwrap.rs); macOS: a footprint watchdog (A4)
+//     RLIMIT_AS (bwrap.rs); macOS: a footprint watchdog (groups.rs)
 //   * process-group / namespace life -> Linux: bwrap's pid namespace
-//     and --die-with-parent; macOS: process groups (A3)
+//     and --die-with-parent; macOS: process groups (groups.rs)
 //
 // `spawn_and_wait` takes an already-rendered argv plus a backend-supplied
 // spawn hint, so a failure names the right tool ("is bubblewrap
@@ -31,6 +33,9 @@ pub struct SandboxOutput {
     pub duration: Duration,
     /// Degraded-mode warning (non-Nix host), echoed into the tool output.
     pub degraded: Option<String>,
+    /// Set when the backend killed the run for exceeding a resource
+    /// limit, e.g. "memory limit 512M exceeded".
+    pub killed_by_limit: Option<String>,
 }
 
 /// Parse a systemd-style size ("512M", "1G", "256K") into bytes.
@@ -130,6 +135,7 @@ pub async fn spawn_and_wait(
             timed_out: false,
             duration: start.elapsed(),
             degraded,
+            killed_by_limit: None,
         }),
         Err(_) => {
             let _ = child.kill().await;
@@ -140,6 +146,7 @@ pub async fn spawn_and_wait(
                 timed_out: true,
                 duration: start.elapsed(),
                 degraded,
+                killed_by_limit: None,
             })
         }
     }

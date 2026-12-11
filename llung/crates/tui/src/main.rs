@@ -233,6 +233,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // from Enter (multi-line messages); cleanup_sequence pops it.
     terminal::push_keyboard_enhancement();
     let result = run_tui(db_path, theme).await;
+    // Sandboxed tool processes do not die with the app on macOS.
+    let _ = tokio::task::spawn_blocking(agent::sandbox::shutdown).await;
 
     // ── Cleanup (also after errors) ──
     let _ = stdout().write_all(&terminal::cleanup_sequence());

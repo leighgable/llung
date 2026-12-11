@@ -214,7 +214,9 @@ sandbox/
 Render the spec into an SBPL profile and run
 `/usr/bin/sandbox-exec -p <profile> -D WORKSPACE=… -D RUNS=… -- sh -c …`.
 
-Profile skeleton (exact system allowlist comes from Spikes S2/S3):
+Profile skeleton. **S2 is done: the measured profile under
+`## Spike results` → S2 supersedes this sketch** (system allowlist, device
+files, POSIX IPC, scoped metadata). The GPU part still waits for S3.
 
 ```scheme
 (version 1)
@@ -245,17 +247,25 @@ Rules:
   function of the spec's *shape* and can be golden-tested like the bwrap argv.
 - **Canonicalize every path** (`/tmp` → `/private/tmp`, `/var` →
   `/private/var`, resolve symlinks): Seatbelt matches real paths.
-- **Rule order is semantics.** SBPL is last-match-wins; there is no
-  mount layering. Emit path rules parent-before-child (stable sort by
-  subpath depth, same idea as the bwrap argv layering) so an rw child
-  (`SessionConfig::rw_subdirs` in `repl.rs`) overrides its ro workspace
-  parent; `(deny network*)` and the GPU sub-profile come after the base
-  allows. Golden-test an overlapping ro-workspace + rw-subdir spec.
-- `file-read-metadata` is global in the skeleton only if S2 shows it
-  must be; prefer scoping it to the allowed subpaths. Seatbelt cannot
-  hide existence the way bwrap hides paths — even scoped metadata
-  allows directory listings inside allowed trees. Record the residual
-  leakage (e.g. `$HOME` top-level names) as an accepted parity gap.
+- **Rule order matters only between allow and deny** (S2). SBPL is
+  last-match-wins and there is no mount layering, but allows union: an
+  rw child (`SessionConfig::rw_subdirs` in `repl.rs`) inside an ro
+  workspace works in any order. A read-only path inside a writable
+  parent (an interpreter venv inside a writable workspace) needs an
+  explicit `(deny file-write* (subpath …))` emitted AFTER the parent's
+  allow. Still emit parent-before-child for determinism; `(deny
+  network*)` and the GPU sub-profile come after the base allows.
+  Golden-test ro-workspace + rw-subdir and rw-workspace + ro-subdir.
+- `file-read-metadata` is NOT global (S2): allow it on the literal
+  ancestors of every allowed path (one `-D` parameter each), plus the
+  fixed system literals in the S2 profile. With that, existence probes
+  outside the allowlist fail, so there is no `$HOME` name leakage.
+- **Resolve symlink chains** (S2): every symlink between a PATH entry
+  and the real interpreter gets a metadata literal, or exec falls
+  through to the `/usr/bin` Xcode shims.
+- **Child environment** (S2): `LANG=C`, `USER`/`LOGNAME` set (directory
+  services are denied), real tool directories ahead of `/usr/bin` on
+  PATH.
 - **Per-session tmp**: create `$TMPDIR/llung-sbx-<rand>` (0700), set
   `HOME`, `TMPDIR`, `TRITON_CACHE_DIR`-style vars to it, and remove it
   when the run/session ends. This stands in for bwrap's tmpfs `/tmp`.
@@ -290,6 +300,9 @@ macOS has none of these. In `process.rs` (cfg macos):
   and match that behaviour deliberately on macOS: either track launched
   pids via the `PID` file in the run dir and add them to the registry,
   or document that runs outlive the session. Write down the choice.
+  **Choice (see `A2-A4-NOTES.md`):** on macOS a detached run outlives
+  its REPL session and the app. It stays inside its Seatbelt sandbox
+  and is stopped with `cli.py stop` from the session that launched it.
 - Pids are global on macOS, so `cli.py status` can actually check
   liveness there. Make `RUNNING?` → `RUNNING`/`DEAD` a platform-aware
   improvement, not a divergence in the file contract.
@@ -300,16 +313,24 @@ macOS has none of these. In `process.rs` (cfg macos):
 - Memory: the polling watchdog from Spike S4, behind the same
   `memory_max("512M")` API. Report "killed: memory limit 512M
   exceeded" in `SandboxOutput` (add a `memory_killed: bool`).
-  Document that it is soft (it can overshoot between polls).
-- CPU time: `RLIMIT_CPU` via `pre_exec` (enforced on macOS).
-- Process count: NOT `RLIMIT_NPROC` — on macOS it is per-UID, counting
-  every process the user owns, so it either fails every spawn (user
-  already over the cap) or constrains nothing sandbox-relative. Linux
-  gets per-sandbox counting from the pid namespace; macOS has none.
-  Instead the S4 watchdog also counts the group's members each poll and
-  kills the group past a cap (e.g. 64). Soft, like memory: a fork bomb
-  can overshoot between polls; `RLIMIT_CPU` and the wall-clock timeout
-  bound the damage. Measure containment in S4.
+  Document that it is soft: S4 measured overshoot of about 10–13 GB/s
+  times the poll interval (3.3 GB at 250 ms, 0.6 GB at 50 ms), so poll
+  at 50–100 ms. Never pass `rlimit_as` to `process.rs` on macOS:
+  `setrlimit(RLIMIT_AS)` returns EINVAL and fails the spawn (S4).
+- **Group kills freeze first** (S4): `SIGSTOP` the group until its
+  member count is stable, then `SIGKILL`. A plain SIGKILL loop did not
+  contain a fork bomb. Applies to the watchdog, timeouts, session drop
+  and the shutdown registry (A3).
+- CPU time: `RLIMIT_CPU` via `pre_exec`. Enforced, but per process
+  (S4): it does not bound a group, only the wall-clock timeout does.
+- Process count: the S4 watchdog counts the group's members each poll
+  and kills the group past a cap (e.g. 64). Linux gets per-sandbox
+  counting from the pid namespace; macOS has none. `RLIMIT_NPROC` is
+  per-UID, so it cannot be the limit itself, but S4 showed it works as
+  a backstop: set it in `pre_exec` to the user's current process count
+  plus a margin so a fork bomb cannot reach `kern.maxprocperuid`
+  between polls. A child that starts its own session leaves the group
+  and is not counted (S4); see A3 on detached runs.
 - The systemd-scope / polkit code becomes `#[cfg(target_os = "linux")]`
   (`bwrap.rs::use_systemd_scope`, `scope_argv`, `scope_denied`, and the
   repaint logic in `tui/src/app.rs` around `repaint`).
@@ -399,7 +420,8 @@ macOS has none of these. In `process.rs` (cfg macos):
   read `~/.ssh` → denied; write outside runs/tmp → denied; `curl`
   / socket → denied; read the workspace → ok; write the runs dir → ok;
   timeout kills the whole group (child that forks a sleeper);
-  memory probe is killed; `sh -c ':(){ :|:& };:'` is contained by the
+  memory probe is killed; `sh -c 'b(){ b|b& };b'` (macOS `sh` rejects
+  `:` as a function name, S4) is contained by the
   watchdog's process-count cap (A4).
 - Repl tests in `repl.rs` (python/chibi/futhark/torch sessions) run on
   macOS unchanged; they already skip when interpreters are absent.
@@ -932,4 +954,181 @@ implement, but a FRONTIER pass over the diff is mandatory before merge
 
 ## Spike results
 
-_(append S1–S6 findings here)_
+Environment for S1, S2, S4: macOS 26.7.3 (25G342), Apple M3 Max, Xcode 27.2,
+SIP enabled, 2026-12-11. One machine, one OS version. Interpreter: a venv at
+`.venv/python-tool` on Homebrew Python 3.14.10 (no Nix on this Mac), so S2's
+"closure" is the venv plus the Homebrew Cellar. S3 and S6 are not done. S5 is
+partly covered: `scripts/build-xcframework.sh` builds the macOS slice and
+`swift build` of `apple/LlungKit` passes; the iOS slices stop at the `agent`
+crate (the open cfg split in `llung-client`); the hello app is not written.
+
+Denials are readable without sudo:
+`/usr/bin/log show --last 15s --style compact --predicate 'sender == "Sandbox"'`
+(`log` alone is a zsh builtin). `(debug deny)` was not needed.
+
+### S1 — Seatbelt under a hardened-runtime app: CONFIRMED
+
+A Rust binary inside `S1.app` spawning `/usr/bin/sandbox-exec -p <profile> /bin/echo ok`:
+
+| Signing | Result |
+|---|---|
+| ad-hoc + hardened runtime (`codesign --options runtime --sign -`) | child runs, prints `ok`, exit 0 |
+| same + `com.apple.security.app-sandbox` | `sandbox-exec: sandbox_apply: Operation not permitted`, exit 71; kernel logs `deny forbidden-sandbox-reinit` |
+
+- The non-Store distribution decision stands.
+- The profile quoted in S1 is too tight for macOS 26: `/bin/echo` dies with
+  SIGABRT. Adding `(allow sysctl-read)` and `(allow file-read* (literal "/"))`
+  fixes it (denials seen: `file-read-data /`, `sysctl-read kern.bootargs`,
+  `sysctl-read security.mac.lockdown_mode_state`).
+- Only ad-hoc signing was tested, not Developer ID + notarization (M4).
+
+### S2 — deny-default reads with a real interpreter: WORKS, allowlist recorded
+
+Final profile. All 37 checks of the battery pass (16 must-work, 21 must-be-denied):
+
+```scheme
+(version 1)
+(deny default)
+(allow process-fork)
+(allow process-exec)
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+(allow ipc-posix-sem)
+(allow ipc-posix-shm* (ipc-posix-name-regex #"^/psm_"))
+(allow file-read* (literal "/"))
+(allow file-read* (subpath "/usr/lib") (subpath "/System/Library") (subpath "/private/var/db/dyld"))
+(allow file-read* (subpath "/bin") (subpath "/usr/bin"))
+(allow file-read* (literal "/private/var/select/sh"))
+(allow file-read-metadata (literal "/etc") (literal "/var") (literal "/tmp") (subpath "/private/etc"))
+(allow file-read* (subpath (param "RO_0")) (subpath (param "RO_1")))      ; venv, /opt/homebrew/Cellar/python@3.14
+(allow file-read-metadata (literal (param "LINK_0")))                      ; /opt/homebrew/opt/python@3.14 (symlink)
+(allow file-read* (subpath (param "WORKSPACE")))
+(allow file-read* file-write* (subpath (param "RUNS")) (subpath (param "TMP")))
+(allow file-read* file-write-data (literal "/dev/null"))
+(allow file-read* (literal "/dev/urandom") (literal "/dev/random") (literal "/dev/zero"))
+(allow file-read* file-write-data (literal "/dev/stdin") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd"))
+(allow file-read* (subpath "/Library/Developer/CommandLineTools"))        ; only when git/cc are wanted
+(deny network*)
+; generated per run: scoped metadata on every ANCESTOR directory of an allowed path
+(allow file-read-metadata (literal (param "ANC_0")) (literal (param "ANC_1")) …)
+```
+
+Works under it: importing numpy, scipy, scikit-learn, pandas, plotly,
+matplotlib; `savefig` and CSV writes into runs; reading the workspace; BLAS
+threads; `multiprocessing` (spawn) and joblib/loky process pools;
+`shared_memory`; a piped `python3 -i` REPL; `sh` with ls, cat, grep, sed, awk,
+find, sort, tar, diff, date; git init/add/commit/log in runs (Command Line Tools
+binary). Environment used: `env -i`, `PATH=<venv>/bin:<CLT>/usr/bin:/usr/bin:/bin`,
+`HOME` = `TMPDIR` = `MPLCONFIGDIR` = the per-run tmp dir, `LANG=C`.
+
+Denied under it: reading or listing `$HOME`, `~/.ssh`, `~/.zshrc`,
+`~/Library/Keychains`, `/Users`, the rest of the repo; writes to the workspace,
+the venv, `/private/tmp`; rename/unlink in the workspace; symlink and hardlink
+escapes from runs; TCP out, loopback to the model server, DNS, bind/listen, unix
+sockets; signals to processes outside the sandbox; `ps` (lists nothing);
+`osascript`, `open`, `security`, `pbpaste`, `screencapture`, `defaults` (they
+exec but every mach-lookup is denied); pty allocation and `/dev/tty`.
+
+Findings that change A2 / A5:
+
+1. **No mach-lookup, iokit or global `file-read-metadata` is needed.** Metadata
+   scoped to the ancestors of each allowed path is enough (`realpath`, `getcwd`
+   need it). Existence probing is closed: `os.path.exists("~/.ssh")` returns
+   False. The plan's assumed parity gap (leaking `$HOME` top-level names) does
+   not exist with this profile.
+2. **Symlinked interpreters need each link allowed.** The venv's `python3`
+   points through `/opt/homebrew/opt/python@3.14` (a symlink) into the Cellar.
+   Without metadata access to that link, exec fails and PATH search falls
+   through to `/usr/bin/python3`, Apple's Xcode shim. A5 must resolve the chain
+   and emit one literal per link.
+3. **`/usr/bin` shims** (`git`, `cc`, `python3`) fail under the sandbox
+   (`/var/select/developer_dir`). Put the real Command Line Tools `usr/bin`
+   ahead of `/usr/bin` on PATH and allow that tree. git also needs the
+   `/private/etc` metadata rule (EPERM on `/etc/gitconfig` is fatal, ENOENT is not).
+4. **Rule order only matters between allow and deny.** A read-write child of a
+   read-only parent works in either order (allows union). A read-only child of
+   a read-write parent needs an explicit `(deny file-write* (subpath …))`
+   AFTER the parent's allow; before it, the write is allowed. The deny also
+   blocks renaming the protected directory. This is how a venv inside a
+   writable workspace stays read-only.
+5. **Paths must be canonical.** A `/tmp/…` parameter silently matches nothing
+   (fails closed). A parameter the profile references but the argv omits is a
+   compile error (fails closed). Quotes, spaces, `$`, `#` and parentheses in a
+   `-D` value are safe. `--` before the command is accepted.
+6. **Child stdio must be pipes.** With stdout redirected to a file outside the
+   allowlist, `cat` fails (`fstat` on the inherited fd is path-checked).
+   `process.rs` already uses pipes.
+7. **`/bin/sh` reads `/private/var/select/sh`** on every start; without the
+   literal rule each shell prints an error (it still runs).
+8. **`/dev/stdout`, `/dev/stderr`, `/dev/stdin`, `/dev/fd/N`** need their own
+   rule or common shell idioms and process substitution break.
+9. **POSIX IPC.** Semaphores are needed by `multiprocessing` and joblib; names
+   are library-specific (`/mp-…`, `/loky-…`, `/joblib-…`), so they are allowed
+   unfiltered (they carry no data). Shared memory is name-filtered to Python's
+   `/psm_` prefix; a foreign name is denied. torch will need its own prefix (S3/A8).
+10. **Directory services stay denied**: `getpwuid` fails and git cannot guess an
+    author. Set `USER`/`LOGNAME` and pass git identity explicitly.
+11. **Time zone is UTC inside the sandbox** (`/etc/localtime` unreadable), and
+    literal `/tmp/x` writes fail (use `$TMPDIR`). Linux gives a private tmpfs
+    `/tmp`, so scripts that hardcode `/tmp` behave differently on macOS.
+12. Overhead: about 5 ms per sandboxed exec (`/usr/bin/true` 1.8 ms plain,
+    7.1 ms under `sandbox-exec`).
+
+### S4 — memory and process-count watchdog: WORKS, with two corrections
+
+Prototype: child in its own process group; every poll, `proc_listpgrppids`
+then `proc_pid_rusage(RUSAGE_INFO_V4).ri_phys_footprint` summed over the group.
+All three are in the `libc` crate.
+
+Memory, limit 512 MB:
+
+| Probe | Poll | Footprint when caught |
+|---|---|---|
+| `bytearray(10**10)` (the plan's probe) | 250 ms | 2479 MB |
+| `b"x"*10**10` | 250 ms | 3278 MB |
+| same | 100 ms | 1283 MB |
+| same | 50 ms | 613 MB |
+| same | 20 ms | 861 MB (interpreter start-up dominates) |
+| +64 MB every 50 ms | 250 ms | 518 MB |
+| 8 children × 100 MB | 250 ms | 844 MB (group sum works) |
+
+Memory fills at roughly 10–13 GB/s on this machine, so overshoot is about
+that rate times the poll interval. After SIGKILL the group is empty within
+15–55 ms (longer with a larger footprint).
+
+Process count, cap 64, poll 250 ms:
+
+| Probe | Result |
+|---|---|
+| 300 background `sleep`s | caught at 301 processes, no leftovers |
+| real fork bomb, repeated `kill(-pgid, SIGKILL)` only | **NOT contained**: 418 kill rounds over 10 s, 290 processes still alive and re-forking |
+| real fork bomb, SIGSTOP rounds until the count is stable, then SIGKILL | contained: caught at 343, frozen at 410 after 9 rounds (162 ms), one kill round, no leftovers |
+
+Findings that change A3 / A4 / A9:
+
+1. **Kill by freezing first.** A SIGKILL loop loses to a fork bomb. Send
+   `SIGSTOP` to the group until the member count stops changing (stopped
+   processes cannot fork), then `SIGKILL`. Use this for every group kill.
+2. **`RLIMIT_AS` cannot be set at all**: `setrlimit` returns EINVAL
+   (`RLIMIT_DATA` and `RLIMIT_RSS` also refuse). `process.rs::spawn_and_wait`
+   turns a failed `setrlimit` into a spawn error, so on macOS it must be called
+   with `rlimit_as = None`.
+3. **`RLIMIT_NPROC` is a useful backstop after all.** It is per-UID, but set to
+   (the user's current process count + N) in `pre_exec` it capped a 300-process
+   storm at 60 and the fork bomb at about 400. It is soft both ways (other apps
+   starting or exiting move the headroom), so the watchdog stays primary. All
+   bomb runs here had it at +400; growth without it was not measured.
+4. **`RLIMIT_CPU` is enforced but per process** (SIGXCPU at 1.0 s; four
+   children each got their own second). It does not bound a group; only the
+   wall-clock timeout does.
+5. **The plan's fork-bomb string is a no-op on macOS**: `/bin/sh` rejects `:`
+   as a function name. Use `sh -c 'b(){ b|b& };b'`.
+6. **A child that starts its own session escapes.** A `start_new_session=True`
+   child holding 300 MB was invisible to the watchdog (limit 64 MB never
+   tripped) and survived the group kill. This is what `cli.py launch` does.
+   A3's decision on detached runs must cover accounting as well as lifetime.
+7. Not measured: CPU cost of polling, behaviour under memory pressure.
+
+Left on this machine by S1: an empty container directory
+`~/Library/Containers/dev.llung.spike.s1` (macOS refuses to delete its metadata
+file from a terminal; Finder can remove it).

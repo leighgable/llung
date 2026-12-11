@@ -12,7 +12,8 @@
 //                 piped spawn, size parsing.
 //   closure.rs    runtime resolution (Nix closure / bundle / fallback).
 //   bwrap.rs      Linux: policy -> bubblewrap argv (+ systemd scope).
-//   seatbelt.rs   macOS: policy -> SBPL profile + sandbox-exec (A2).
+//   seatbelt.rs   macOS: policy -> SBPL profile + sandbox-exec.
+//   groups.rs     macOS: process groups, resource watchdog, cleanup.
 //   bash.rs, repl.rs, pdf.rs   the callers — they build a policy and
 //                 never name a backend.
 //
@@ -30,6 +31,8 @@ pub mod torus;
 
 #[cfg(target_os = "linux")]
 pub mod bwrap;
+#[cfg(target_os = "macos")]
+pub(crate) mod groups;
 #[cfg(target_os = "macos")]
 pub mod seatbelt;
 
@@ -52,8 +55,11 @@ pub use spec::Sandbox;
 /// Lookup only — no sandbox or interpreter is started, so this needs no
 /// permission grant. Blocking: call it via `spawn_blocking`.
 /// Platform-neutral: on non-Nix hosts `resolve_runtime` takes its
-/// fallback path and this is near-instant.
+/// fallback path and this is near-instant. On macOS it also removes,
+/// once per process, what earlier app instances left behind.
 pub fn warm_up() {
+    #[cfg(target_os = "macos")]
+    groups::sweep_stale();
     if std::env::var("LLUNG_SANDBOX").as_deref() == Ok("off") {
         return; // tools run unsandboxed: nothing to resolve
     }
@@ -63,4 +69,34 @@ pub fn warm_up() {
     let _ = Sandbox::baseline("true", Vec::new());
     repl::warm_closures();
     tracing::debug!(elapsed = ?start.elapsed(), "sandbox warm-up done");
+}
+
+/// Kill every sandboxed process this app instance started and remove
+/// their temp directories. Blocking. Call on app exit: macOS has no
+/// die-with-parent, so sandboxed children outlive the app otherwise.
+/// Does nothing on Linux, where bubblewrap ties them to the app.
+pub fn shutdown() {
+    #[cfg(target_os = "macos")]
+    groups::shutdown();
+}
+
+/// True (with a note on stderr) when this host cannot run a sandboxed
+/// child: the sandbox is switched off or the backend's tool is missing.
+#[cfg(test)]
+pub(crate) fn backend_missing() -> bool {
+    if std::env::var("LLUNG_SANDBOX").as_deref() == Ok("off") {
+        eprintln!("LLUNG_SANDBOX=off; skipping");
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if closure::which("bwrap").is_none() {
+        eprintln!("bubblewrap not on PATH; skipping");
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if !std::path::Path::new("/usr/bin/sandbox-exec").exists() {
+        eprintln!("sandbox-exec not present; skipping");
+        return true;
+    }
+    false
 }

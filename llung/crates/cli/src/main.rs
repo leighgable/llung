@@ -623,6 +623,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         core.stop_agents("").await;
         drain(out, &mut core);
     }
+    // Sandboxed tool processes do not die with the app on macOS.
+    let _ = tokio::task::spawn_blocking(agent::sandbox::shutdown).await;
     Ok(())
 }
 

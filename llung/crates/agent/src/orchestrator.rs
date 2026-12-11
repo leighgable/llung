@@ -3671,15 +3671,7 @@ mod tests {
     }
 
     fn skip_without_bwrap() -> bool {
-        if std::env::var("LLUNG_SANDBOX").as_deref() == Ok("off") {
-            eprintln!("LLUNG_SANDBOX=off; skipping");
-            return true;
-        }
-        if crate::sandbox::closure::which("bwrap").is_none() {
-            eprintln!("bubblewrap not on PATH; skipping");
-            return true;
-        }
-        false
+        crate::sandbox::backend_missing()
     }
 
     fn ctx_with_perm() -> (AgentLoopContext, mpsc::Receiver<PermissionRequest>) {
