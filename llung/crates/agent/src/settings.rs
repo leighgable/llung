@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
-pub use agent_api::settings::Change;
+pub use agent_api::settings::{Change, InterpreterDir, Origin, Value, View};
 
 use crate::sandbox::closure::INTERPRETERS;
 
@@ -207,14 +207,6 @@ fn pick(var: &'static str, env: Option<String>, saved: &Option<String>) -> Optio
         .or_else(|| saved.clone().map(|v| (v, Source::Saved)))
 }
 
-fn describe_value(label: &str, value: Option<(String, Source)>, default: &str) -> String {
-    match value {
-        Some((v, Source::Env(var))) => format!("{label}{v}  (env {var})"),
-        Some((v, Source::Saved)) => format!("{label}{v}  (saved)"),
-        None => format!("{label}{default}  (default)"),
-    }
-}
-
 // ---------------------------------------------------------------- global
 
 /// `<config dir>/llung/runtime.json`, beside `places.json`. `None` in
@@ -273,35 +265,59 @@ pub fn interpreter_dirs() -> Vec<PathBuf> {
     saved().interpreter_dirs
 }
 
+/// The settings as they resolve now.
+pub fn view() -> View {
+    let st = state().read().unwrap_or_else(|e| e.into_inner());
+    let value = |var: &'static str, saved: &Option<String>, fallback: String| {
+        match pick(var, env(var), saved) {
+            Some((v, Source::Env(var))) => Value { value: Some(v), origin: Origin::Env(var.into()), fallback },
+            Some((v, Source::Saved)) => Value { value: Some(v), origin: Origin::Saved, fallback },
+            None => Value { value: None, origin: Origin::Default, fallback },
+        }
+    };
+    View {
+        server_url: value(URL_VAR, &st.saved.model_server_url, crate::interface::llama_base_url_from(None)),
+        model: value(MODEL_VAR, &st.saved.model, "the first model the server lists".into()),
+        tool_protocol: value(
+            PROTOCOL_VAR,
+            &st.saved.tool_protocol,
+            "from the model's chat template".into(),
+        ),
+        interpreter_dirs: st
+            .saved
+            .interpreter_dirs
+            .iter()
+            .map(|dir| InterpreterDir { path: dir.display().to_string(), missing: !dir.is_dir() })
+            .collect(),
+        load_error: st.load_error.clone(),
+    }
+}
+
+fn describe_value(label: &str, value: &Value) -> String {
+    match (&value.value, &value.origin) {
+        (Some(v), Origin::Env(var)) => format!("{label}{v}  (env {var})"),
+        (Some(v), _) => format!("{label}{v}  (saved)"),
+        (None, _) => format!("{label}{}  (default)", value.fallback),
+    }
+}
+
 /// One line per setting with its value and source, then a warning line
 /// when runtime.json could not be read.
 pub fn describe() -> Vec<String> {
-    let st = state().read().unwrap_or_else(|e| e.into_inner());
+    let view = view();
     let mut lines = vec![
-        describe_value(
-            "model server  ",
-            pick(URL_VAR, env(URL_VAR), &st.saved.model_server_url),
-            &crate::interface::llama_base_url(),
-        ),
-        describe_value(
-            "model         ",
-            pick(MODEL_VAR, env(MODEL_VAR), &st.saved.model),
-            "the first model the server lists",
-        ),
-        describe_value(
-            "tool protocol ",
-            pick(PROTOCOL_VAR, env(PROTOCOL_VAR), &st.saved.tool_protocol),
-            "from the model's chat template",
-        ),
+        describe_value("model server  ", &view.server_url),
+        describe_value("model         ", &view.model),
+        describe_value("tool protocol ", &view.tool_protocol),
     ];
-    if st.saved.interpreter_dirs.is_empty() {
+    if view.interpreter_dirs.is_empty() {
         lines.push("interpreters  found on PATH  (default)".into());
     }
-    for dir in &st.saved.interpreter_dirs {
-        let missing = if dir.is_dir() { "" } else { "  ✗ missing" };
-        lines.push(format!("interpreters  {}  (saved){missing}", dir.display()));
+    for dir in &view.interpreter_dirs {
+        let missing = if dir.missing { "  ✗ missing" } else { "" };
+        lines.push(format!("interpreters  {}  (saved){missing}", dir.path));
     }
-    if let Some(err) = &st.load_error {
+    if let Some(err) = &view.load_error {
         lines.push(format!("⚠ could not read the saved settings: {err}"));
     }
     lines

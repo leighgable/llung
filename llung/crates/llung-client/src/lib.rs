@@ -396,6 +396,51 @@ impl ClientCore {
         on_branch
     }
 
+    /// Focus the current topic's branch view and return its message
+    /// ids, oldest first: the context chain of the branch cursor, or of
+    /// the topic's tip when no cursor is set. An empty topic clears the
+    /// focus and returns nothing.
+    pub fn focus_topic_view(&mut self, db: &Database) -> Vec<String> {
+        self.ensure_dag(db);
+        let topic = self.current_topic.clone();
+        let resolved = {
+            let dag = self.dag.as_ref().expect("ensured");
+            self.branch_cursors
+                .get(&topic)
+                .cloned()
+                .or_else(|| dag.tip_of(&topic))
+                .map(|focus| {
+                    let ids: Vec<String> =
+                        dag.context_chain(&focus).iter().map(|m| m.id.clone()).collect();
+                    (focus, ids)
+                })
+        };
+        match resolved {
+            Some((focus, ids)) => {
+                self.focus_branch(&topic, focus);
+                ids
+            }
+            None => {
+                self.clear_branch(&topic);
+                Vec::new()
+            }
+        }
+    }
+
+    /// The newest `limit` messages of the current topic's branch view,
+    /// oldest first, and how many older ones the view holds. Focuses
+    /// the view like [`Self::focus_topic_view`].
+    pub fn topic_history(&mut self, db: &Database, limit: usize) -> (Vec<ChatMessage>, usize) {
+        let ids = self.focus_topic_view(db);
+        let earlier = ids.len().saturating_sub(limit);
+        let dag = self.dag.as_ref().expect("ensured");
+        let messages = ids[earlier..]
+            .iter()
+            .filter_map(|id| dag.nodes.get(id).map(|n| n.message.clone()))
+            .collect();
+        (messages, earlier)
+    }
+
     /// Flag the status row stale; the frontend recomputes it on its
     /// tick, coalescing bursts of incoming messages into one recompute.
     pub fn mark_status_dirty(&mut self) {

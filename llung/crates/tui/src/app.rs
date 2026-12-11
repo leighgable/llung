@@ -443,34 +443,14 @@ impl App {
     /// topic switches, and after every `/branch` move. When the focus
     /// is not the topic's tip, an indicator line marks the fork point.
     fn render_topic_view(&mut self, db: &Database) {
-        self.core.ensure_dag(db);
-        let topic = self.core.current_topic.clone();
-        // Resolve focus and the full linear id list of its branch (cheap
-        // string handles), dropping the DAG borrow before any mutation.
-        let resolved = {
-            let dag = self.core.dag.as_ref().expect("ensured");
-            self.core.branch_cursors
-                .get(&topic)
-                .cloned()
-                .or_else(|| dag.tip_of(&topic))
-                .map(|focus| {
-                    // The view is the same context chain agents read: the
-                    // branch, with parallel agent/tool chatter folded in;
-                    // explicit forks (human children off chain) stay out.
-                    let ids: Vec<String> =
-                        dag.context_chain(&focus).iter().map(|m| m.id.clone()).collect();
-                    (focus, ids)
-                })
-        };
-        let Some((focus, ids)) = resolved else {
+        let ids = self.core.focus_topic_view(db);
+        if ids.is_empty() {
             self.chat_panel.clear();
             self.view_ids.clear();
             self.view_start = 0;
-            self.core.clear_branch(&topic);
             self.core.refresh_status_if_dirty(db);
             return;
-        };
-        self.core.focus_branch(&topic, focus);
+        }
         self.view_ids = ids;
         // Ring buffer: only the trailing window is materialized; older
         // messages page in on scroll-up (see `load_older`).

@@ -184,16 +184,13 @@ default). Covered by `start_topic_comes_from_the_config` and
 
 ## Smaller notes
 
-- `llung/ios/Llung/{ContentView,CoreBridge,LlungApp}.swift` are 0-byte
-  placeholders from the original spike and are superseded by
-  `apple/LlungKit`. Left in place (deleting files is not B3's call);
-  suggest removing them in B4.
 - The bridge does NOT create accounts implicitly: with no being it
   emits `needsRegistration` and waits for `register(name:avatarPath:)`.
   `--headless`-style hosting is `ClientConfig.restoreAgents = true`
   (desktop); iOS passes `false`.
 - `FfiEvent.stream` collapses the four `AgentStream` variants into one
-  case with a `StreamState`, so Swift can drive one streaming view.
+  case with a `StreamState`, so Swift can drive one streaming view. It
+  carries the topic and the sender's id.
 - `snapshot()` blocks up to 30 s on the actor. If a long agent spawn
   (model probe) is in flight, a Swift call can wait; the timeout turns
   that into `FfiError.timeout` rather than a hang.

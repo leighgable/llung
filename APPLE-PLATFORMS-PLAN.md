@@ -548,6 +548,12 @@ standing / deny — maps to `PermissionAnswer`), API key entry
 is not App-Sandboxed), model server status (A7 supervisor), tool output
 panel (monospace; braille plots render fine in SF Mono).
 
+As built: the Swift package `apple/Llung` (`LlungUI` library for macOS
+and iOS, `Llung` macOS executable) and `scripts/build-macos-app.sh`,
+which assembles `dist/Llung.app`. The model server screen shows what
+the server at the saved URL lists; there is no supervisor. See
+`B4-NOTES.md`.
+
 ### B5. iOS
 
 - Same Swift package, same views where possible; no agent spawn UI.

@@ -75,6 +75,104 @@ pub fn for_input(text: &str, cursor: usize, dismissed_for: &str) -> Option<Compl
         .or_else(|| compact_completion(text, token, start, end))
 }
 
+/// Every slash command with a one-line description, in `/help` order.
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("/join", "switch to a topic"),
+    ("/invite", "invite peers to a topic"),
+    ("/agent", "spawn · allow · deny"),
+    ("/status", "what each local agent is doing"),
+    ("/stop", "abort an agent's running turn"),
+    ("/tools", "list tools or describe one"),
+    ("/grant", "standing tool grants"),
+    ("/compact", "history compressor"),
+    ("/key", "API keys per provider"),
+    ("/places", "where agents work"),
+    ("/workspace", "set the agents' workspace"),
+    ("/runs", "set the runs directory"),
+    ("/rw", "extra writable directories"),
+    ("/data", "read-only data directories"),
+    ("/modelserver", "the local model server"),
+    ("/interpreters", "interpreter directories"),
+    ("/attach", "send an image"),
+    ("/plot", "plot a CSV file"),
+    ("/branch", "navigate the chat tree"),
+    ("/remote", "answer a forwarded prompt"),
+    ("/remote-stop", "stop an agent on a host"),
+    ("/remote-revoke", "revoke a grant on a host"),
+    ("/help", "every command"),
+    ("/quit", "exit"),
+];
+
+/// Picker over [`COMMANDS`] while the cursor is in the first token and
+/// that token starts with `/`. Accepting an item replaces the token
+/// with the command name and a trailing space. Enter accepts unless
+/// the token already is a command name.
+pub fn for_command(text: &str, cursor: usize) -> Option<Completion> {
+    let (start, end) = token_span(text, cursor);
+    let token = &text[start..end];
+    if start != 0 || !token.starts_with('/') {
+        return None;
+    }
+    let mut scored: Vec<(u32, &(&str, &str))> = COMMANDS
+        .iter()
+        .filter_map(|c| fuzzy(&c.0[1..], &token[1..]).map(|score| (score, c)))
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    let items: Vec<Item> = scored
+        .into_iter()
+        .map(|(_, (name, detail))| Item {
+            label: name.to_string(),
+            detail: detail.to_string(),
+            replace: format!("{name} "),
+            keep_open: false,
+        })
+        .collect();
+    (!items.is_empty()).then_some(Completion {
+        replace_start: start,
+        replace_end: end,
+        title: "commands".into(),
+        items,
+        selected: 0,
+        enter_accepts: !COMMANDS.iter().any(|(name, _)| *name == token),
+    })
+}
+
+/// One backend an agent can be spawned on.
+#[derive(Clone, Debug)]
+pub struct BackendOption {
+    /// The `backend=` value.
+    pub name: String,
+    pub detail: String,
+    /// `(model id, annotation)` pairs for `model=`.
+    pub models: Vec<(String, String)>,
+    /// The provider whose API key the backend needs, if any.
+    pub key_provider: Option<String>,
+}
+
+/// The `/agent spawn` backends with their model ids.
+pub fn spawn_backends() -> Vec<BackendOption> {
+    BACKENDS
+        .iter()
+        .filter_map(|(name, detail)| {
+            let kind = BackendKind::parse(name)?;
+            Some(BackendOption {
+                name: name.to_string(),
+                detail: detail.to_string(),
+                models: models_for(kind)
+                    .iter()
+                    .map(|(id, note)| (id.to_string(), note.to_string()))
+                    .collect(),
+                key_provider: kind.key_provider().map(str::to_string),
+            })
+        })
+        .collect()
+}
+
+/// The `thinking=` values with their annotations.
+pub fn thinking_levels() -> Vec<(String, String)> {
+    THINKING.iter().map(|(name, note)| (name.to_string(), note.to_string())).collect()
+}
+
 /// Byte span of the whitespace-delimited token under the cursor.
 /// `cursor` is always on a char boundary (`crate::input::InputLine`
 /// maintains that invariant).
@@ -916,6 +1014,43 @@ mod tests {
         assert_eq!(c.selected, c.items.len() - 1);
         c.move_selection(1);
         assert_eq!(c.selected, first);
+    }
+
+    #[test]
+    fn command_picker_covers_the_first_token_only() {
+        let c = for_command("/mod", 4).expect("picker");
+        assert_eq!(c.items[0].label, "/modelserver");
+        assert_eq!(c.items[0].replace, "/modelserver ");
+        assert_eq!((c.replace_start, c.replace_end), (0, 4));
+        assert!(c.enter_accepts);
+        // A complete command name submits on Enter.
+        assert!(!for_command("/status", 7).expect("picker").enter_accepts);
+        // Arguments, plain text and unknown fragments open nothing.
+        assert!(for_command("/join lab", 9).is_none());
+        assert!(for_command("hello", 5).is_none());
+        assert!(for_command("/zzzz", 5).is_none());
+        // The bare slash lists everything.
+        assert_eq!(for_command("/", 1).expect("picker").items.len(), COMMANDS.len());
+    }
+
+    #[test]
+    fn every_catalog_command_is_in_the_help() {
+        let help = crate::commands::help_text().join("\n");
+        for (name, _) in COMMANDS.iter().filter(|(name, _)| *name != "/help") {
+            assert!(help.contains(name), "{name} missing from /help");
+        }
+    }
+
+    #[test]
+    fn spawn_catalog_lists_backends_with_models() {
+        let backends = spawn_backends();
+        assert_eq!(backends.len(), BACKENDS.len());
+        assert!(backends.iter().all(|b| !b.models.is_empty()));
+        let kimi = backends.iter().find(|b| b.name == "kimi").expect("kimi");
+        assert_eq!(kimi.key_provider.as_deref(), Some("kimi"));
+        let local = backends.iter().find(|b| b.name == "llamacpp").expect("llamacpp");
+        assert_eq!(local.key_provider, None);
+        assert_eq!(thinking_levels().len(), 3);
     }
 
     #[test]

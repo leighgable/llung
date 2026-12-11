@@ -53,6 +53,18 @@ their workspace). Logs go to `~/.local/state/llung/llung.log`
 torch research interpreter is devShell-only. The python research env is
 `packages.python-env`.
 
+### The macOS app
+
+`Llung.app` is a SwiftUI front end on the same Rust core, and opens the
+same account as the tui. Build it on a Mac with Xcode and rustup:
+
+    ./scripts/build-macos-app.sh        # → dist/Llung.app
+    open dist/Llung.app
+
+The model server, interpreters, agent places, API keys and relays are
+under Settings (⌘,). Run the app or the tui, not both at once: they
+share one account database.
+
 ### Agent places: workspace, runs, data
 
 Agents work with three kinds of directory, each with its own rules:

@@ -37,7 +37,7 @@ pub fn llama_base_url() -> String {
 
 /// `llama_base_url` for a given override: blank means unset, a
 /// trailing `/` is dropped so `{base}/models` never doubles it.
-fn llama_base_url_from(override_url: Option<String>) -> String {
+pub(crate) fn llama_base_url_from(override_url: Option<String>) -> String {
     override_url
         .map(|u| u.trim().trim_end_matches('/').to_string())
         .filter(|u| !u.is_empty())

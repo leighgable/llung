@@ -91,6 +91,43 @@ mod imp {
         Ok(ChangeReport { changes: report.changes, warnings: report.warnings })
     }
 
+    /// The agent places as they resolve now.
+    pub fn places_view() -> Option<agent_api::places::View> {
+        use agent_api::places::PlaceView;
+        let places = agent::places::current();
+        let place = |path: &std::path::Path, source: agent::places::Source| PlaceView {
+            path: path.display().to_string(),
+            source: source.label(),
+            missing: !path.is_dir(),
+        };
+        let list = |places: &[agent::places::Place]| -> Vec<PlaceView> {
+            places.iter().map(|p| place(&p.path, p.source)).collect()
+        };
+        Some(agent_api::places::View {
+            workspace: place(places.workspace(), places.workspace.source),
+            runs: place(places.runs(), places.runs.source),
+            rw: list(&places.rw),
+            data: list(&places.data),
+            load_error: agent::places::load_error(),
+        })
+    }
+
+    /// The runtime settings as they resolve now.
+    pub fn runtime_view() -> Option<agent_api::settings::View> {
+        Some(agent::settings::view())
+    }
+
+    /// Ask the local model server which models it serves, waiting at
+    /// most five seconds.
+    pub async fn model_server_status() -> Option<agent_api::settings::ServerStatus> {
+        let url = agent::interface::llama_base_url();
+        let query = agent::interface::models_at(&url);
+        let models = tokio::time::timeout(std::time::Duration::from_secs(5), query)
+            .await
+            .unwrap_or_default();
+        Some(agent_api::settings::ServerStatus { url, models, pinned: agent::settings::model() })
+    }
+
     /// Bytes of the budgeted summary-tree view an agent would read for
     /// `messages`, computed with the rule-based summarizer (no model
     /// call).
@@ -142,6 +179,21 @@ mod imp {
     /// Refuses: this device has no runtime settings.
     pub fn runtime_change(_change: agent_api::settings::Change) -> Result<ChangeReport, String> {
         Err(UNSUPPORTED.to_string())
+    }
+
+    /// `None`: this device has no agent places.
+    pub fn places_view() -> Option<agent_api::places::View> {
+        None
+    }
+
+    /// `None`: this device has no runtime settings.
+    pub fn runtime_view() -> Option<agent_api::settings::View> {
+        None
+    }
+
+    /// `None`: this device uses no local model server.
+    pub async fn model_server_status() -> Option<agent_api::settings::ServerStatus> {
+        None
     }
 
     /// `None`: no agent reads a compressed view on this device.

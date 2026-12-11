@@ -12,3 +12,6 @@ __pycache__/
 experiments/docs/*
 experiments/models/*
 .DS_Store
+
+# Build output of scripts/build-macos*.sh
+dist/
