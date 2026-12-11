@@ -646,18 +646,16 @@ pub fn tool_available(name: &str) -> bool {
     unavailable_reason(name).is_none()
 }
 
-/// The torch trainer interpreter (flake: torch-interp) is on PATH.
-/// Probed once: PATH is fixed for the life of the process.
+/// The torch trainer interpreter (flake: torch-interp) is in a saved
+/// interpreter directory or on PATH.
 pub fn torch_available() -> bool {
-    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AVAILABLE.get_or_init(|| crate::sandbox::closure::which("torch-python").is_some())
+    crate::sandbox::closure::which("torch-python").is_some()
 }
 
 /// The cad interpreter (flake: cad-interp, in llung-research/llung-cad)
-/// is on PATH. Probed once, like torch.
+/// is in a saved interpreter directory or on PATH.
 pub fn cad_available() -> bool {
-    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AVAILABLE.get_or_init(|| crate::sandbox::closure::which("cad-python").is_some())
+    crate::sandbox::closure::which("cad-python").is_some()
 }
 
 /// The catalog minus tools this install cannot run: what the model is

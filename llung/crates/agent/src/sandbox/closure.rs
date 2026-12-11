@@ -44,16 +44,30 @@ fn closure_cache() -> &'static Mutex<HashMap<PathBuf, Vec<PathBuf>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Resolve a binary name against the PATH environment variable.
+/// The interpreter binaries REPL sessions run.
+pub const INTERPRETERS: &[&str] =
+    &["python3", "torch-python", "cad-python", "chibi-scheme", "futhark"];
+
+/// Resolve a binary name: an interpreter in the saved interpreter
+/// directories first, then any name on the PATH environment variable.
 pub fn which(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    let saved = if INTERPRETERS.contains(&name) {
+        crate::settings::interpreter_dirs()
+    } else {
+        Vec::new()
+    };
+    which_in(name, &saved, std::env::var_os("PATH").as_deref())
+}
+
+/// The first `name` that is a file in `first`, then in the directories
+/// of the PATH-style `path`.
+fn which_in(name: &str, first: &[PathBuf], path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    first
+        .iter()
+        .cloned()
+        .chain(path.into_iter().flat_map(std::env::split_paths))
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Full Nix store closure of a store path (cached per session).
@@ -235,8 +249,8 @@ pub fn install_root(binary: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Python venvs that provide one of the REPL interpreters on the host
-/// PATH.
+/// Python venvs that provide one of the REPL interpreters `which`
+/// finds.
 #[cfg(target_os = "macos")]
 pub fn interpreter_venvs() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -324,6 +338,27 @@ mod tests {
         );
         assert_eq!(install_root(Path::new("/L/Python.framework/Versions")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn which_searches_the_given_directories_before_the_path() {
+        let root = std::env::temp_dir().join(format!("llung-which-{}", std::process::id()));
+        let (first, on_path) = (root.join("first"), root.join("path"));
+        for dir in [&first, &on_path] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(on_path.join("python3"), "").unwrap();
+        std::fs::write(on_path.join("sh"), "").unwrap();
+        let path = std::env::join_paths([&on_path]).unwrap();
+
+        let dirs = vec![first.clone()];
+        assert_eq!(which_in("python3", &dirs, Some(&path)), Some(on_path.join("python3")));
+        std::fs::write(first.join("python3"), "").unwrap();
+        assert_eq!(which_in("python3", &dirs, Some(&path)), Some(first.join("python3")));
+        assert_eq!(which_in("sh", &dirs, Some(&path)), Some(on_path.join("sh")));
+        assert_eq!(which_in("python3", &dirs, None), Some(first.join("python3")));
+        assert_eq!(which_in("absent", &dirs, Some(&path)), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

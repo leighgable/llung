@@ -22,6 +22,15 @@ the server lists several models, `LLUNG_LLAMA_MODEL=<id>` picks one;
 servers without llama-server's `/props` get the compact `TOOL` line
 format unless `LLUNG_TOOL_PROTOCOL` says otherwise.
 
+The same three values can be saved instead of exported, which is what
+an app launched without a shell needs: `/modelserver url <url>`,
+`/modelserver model <id>`, `/modelserver protocol <line|xml|hermes>`
+(`reset` in place of a value removes it). `/interpreters add <path>`
+saves a Python venv (or any directory holding an interpreter) whose
+interpreters agents use ahead of the ones on `PATH`. Both are stored in
+`~/.config/llung/runtime.json`; the environment variables win over the
+saved values.
+
 The server runs in llama-server router mode: next to SenseNova it serves
 SmolVLM (`smolvlm` preset, fetched from HF on first start), which
 compresses agent history into a 32k-byte view. Override with

@@ -97,7 +97,7 @@ fn file_completion(text: &str, token: &str, start: usize, end: usize) -> Option<
     let token_idx = text[..start].split(' ').filter(|t| !t.is_empty()).count();
     let command_path = (matches!(command, "/attach" | "/plot" | "/workspace" | "/runs")
         && token_idx == 1)
-        || (matches!(command, "/data" | "/rw") && token_idx == 2);
+        || (matches!(command, "/data" | "/rw" | "/interpreters") && token_idx == 2);
     if !mention && !command_path {
         return None;
     }

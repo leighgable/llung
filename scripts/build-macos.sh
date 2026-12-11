@@ -13,17 +13,19 @@
 #     Seatbelt (`sandbox-exec`): reads limited to system tools,
 #     Homebrew's software directories and the agent's places; no
 #     network; memory and process-count limits by a polling watchdog.
-#     The python repl uses the `python3` found on PATH when llung
-#     starts, so put the interpreter's venv first:
-#       PATH="$PWD/.venv/python-tool/bin:$PATH" ./dist/llung-macos/llung
+#     The python repl uses the `python3` of a saved interpreter
+#     directory, else the one on PATH. Save the venv once from inside
+#     llung:
+#       /interpreters add .venv/python-tool
 #   - wasm tools (runtime-tools bundled below).
 #   - API keys in the login Keychain: `/key set <provider>`. A rebuilt
 #     unsigned binary counts as a new app, so macOS asks before
 #     releasing a stored key; LLUNG_<PROVIDER>_API_KEY skips the Keychain.
 #   - Local models: any OpenAI-compatible server. llama-server on :9931
 #     is the default (`llama-server -m model.gguf --port 9931 -ngl 99`,
-#     Metal); for LM Studio / Ollama set LLUNG_LLAMA_URL, e.g.
-#     LLUNG_LLAMA_URL=http://localhost:1234/v1 (see README).
+#     Metal); for LM Studio / Ollama save its URL from inside llung,
+#     e.g. `/modelserver url http://localhost:1234/v1`, or export
+#     LLUNG_LLAMA_URL (see README).
 # What does NOT:
 #   - GPU tools (`gpu:torch`, `gpu:futhark`): the macOS sandbox refuses
 #     a GPU policy.
@@ -81,6 +83,7 @@ done
 
 echo
 echo "built: $dist/llung (TUI), $dist/llung-cli"
-echo "note:  the python repl uses the python3 on PATH at launch, e.g."
-echo "       PATH=\"\$PWD/.venv/python-tool/bin:\$PATH\" $dist/llung"
+echo "note:  point agents at a Python venv and a model server once, inside llung:"
+echo "       /interpreters add .venv/python-tool"
+echo "       /modelserver url http://localhost:1234/v1"
 echo "keys:  /key set anthropic (Keychain), or export LLUNG_ANTHROPIC_API_KEY=…"

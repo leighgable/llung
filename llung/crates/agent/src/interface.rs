@@ -23,19 +23,20 @@ type MediaLookupFn = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
 pub const LLAMA_DEFAULT_PORT: u16 = 9931;
 
 /// Base URL of the local OpenAI-compatible model server for the
-/// `llamacpp` backend: `LLUNG_LLAMA_URL` when set (the full base,
-/// INCLUDING the `/v1` suffix — e.g. `http://localhost:1234/v1` for LM
-/// Studio, `http://localhost:11434/v1` for Ollama), else llama-server
-/// on `LLAMA_DEFAULT_PORT`. Only the two default-construction sites
-/// (`from_kind`, `from_config`) read it: an explicit port passed to
-/// `llamacpp(port)` or a spawn line's `model_url` is never overridden.
+/// `llamacpp` backend: `LLUNG_LLAMA_URL` when set, else the saved
+/// model-server URL (`settings::model_server_url`), else llama-server
+/// on `LLAMA_DEFAULT_PORT`. The value is the full base, INCLUDING the
+/// `/v1` suffix — e.g. `http://localhost:1234/v1` for LM Studio,
+/// `http://localhost:11434/v1` for Ollama. Only the two
+/// default-construction sites (`from_kind`, `from_config`) read it: an
+/// explicit port passed to `llamacpp(port)` or a spawn line's
+/// `model_url` is never overridden.
 pub fn llama_base_url() -> String {
-    llama_base_url_from(std::env::var("LLUNG_LLAMA_URL").ok())
+    llama_base_url_from(crate::settings::model_server_url())
 }
 
-/// `llama_base_url` minus the environment read (testable without
-/// mutating process-wide state): blank means unset, a trailing `/` is
-/// dropped so `{base}/models` never doubles it.
+/// `llama_base_url` for a given override: blank means unset, a
+/// trailing `/` is dropped so `{base}/models` never doubles it.
 fn llama_base_url_from(override_url: Option<String>) -> String {
     override_url
         .map(|u| u.trim().trim_end_matches('/').to_string())
@@ -368,16 +369,13 @@ impl OpenAiCompatible {
         Self::new(format!("http://localhost:{port}/v1"), Self::llama_fallback_model())
     }
 
-    /// Fallback model id for the local llama-server, when the server
-    /// can't be queried (yet). `LLUNG_LLAMA_MODEL` overrides it
-    /// (mirrors `LLM_MODEL` in agent_chat.rs). Discovery at spawn
-    /// (`discover_model`) normally replaces this with the live id —
-    /// llama-server identifies models by their full GGUF path.
+    /// Model id for the local model server before it has been queried:
+    /// `LLUNG_LLAMA_MODEL`, else the saved model id
+    /// (`settings::model`), else `LLAMA_FALLBACK_MODEL`. Discovery at
+    /// spawn (`discover_model`) keeps this id when the server lists it
+    /// and otherwise replaces it with a served one.
     pub fn llama_fallback_model() -> String {
-        std::env::var("LLUNG_LLAMA_MODEL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| LLAMA_FALLBACK_MODEL.into())
+        crate::settings::model().unwrap_or_else(|| LLAMA_FALLBACK_MODEL.into())
     }
 
     /// llama.cpp llama-server on the sensenova-loop fork (the default
@@ -387,8 +385,7 @@ impl OpenAiCompatible {
     }
 
     /// The `llamacpp` backend as agents get it by default: the local
-    /// server at `llama_base_url()` (`LLUNG_LLAMA_URL`, else
-    /// llama-server on :9931) with the fallback model id.
+    /// server at `llama_base_url()` with `llama_fallback_model()`.
     pub fn llamacpp_default() -> Self {
         Self::new(llama_base_url(), Self::llama_fallback_model())
     }

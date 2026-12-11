@@ -5,6 +5,7 @@ pub mod orchestrator;
 pub mod paths;
 pub mod places;
 pub mod sandbox;
+pub mod settings;
 pub mod tools;
 pub mod watch;
 pub mod web;

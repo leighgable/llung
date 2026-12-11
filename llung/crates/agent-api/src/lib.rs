@@ -11,6 +11,7 @@ pub mod effects;
 pub mod models;
 pub mod permissions;
 pub mod places;
+pub mod settings;
 pub mod status;
 pub mod stream;
 

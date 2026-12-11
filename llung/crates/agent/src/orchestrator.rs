@@ -1125,16 +1125,16 @@ async fn take_turn(ctx: &mut AgentLoopContext, admitted: Admitted) {
     }
 }
 
-/// Pick the tool-call format to teach: `LLUNG_TOOL_PROTOCOL` if set,
-/// else whatever the model's own chat template uses (llama-server
+/// Pick the tool-call format to teach: `LLUNG_TOOL_PROTOCOL` or the
+/// saved tool protocol (`settings::tool_protocol`) if set, else
+/// whatever the model's own chat template uses (llama-server
 /// `/props`), else the compact TOOL line. Resolved once per agent; an
 /// unreachable server is retried next turn.
 async fn resolve_tool_protocol(ctx: &mut AgentLoopContext) {
     if ctx.tool_protocol.is_some() {
         return;
     }
-    if let Some(p) = std::env::var("LLUNG_TOOL_PROTOCOL")
-        .ok()
+    if let Some(p) = crate::settings::tool_protocol()
         .and_then(|v| crate::tools::ToolProtocol::parse(&v))
     {
         ctx.tool_protocol = Some(p);

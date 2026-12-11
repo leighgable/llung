@@ -234,6 +234,45 @@ impl ClientCore {
         }
     }
 
+    /// `/modelserver`, `/interpreters`: the runtime settings.
+    pub fn runtime_show(&mut self) -> Vec<String> {
+        let mut lines = vec!["Runtime (model server · interpreters):".to_string()];
+        for line in crate::local::runtime_lines() {
+            lines.push(format!("  {line}"));
+        }
+        lines.push(
+            "  change: /modelserver url|model|protocol <value>|reset · /interpreters add|rm <path>"
+                .to_string(),
+        );
+        lines
+    }
+
+    /// `/modelserver …`, `/interpreters add|rm`: apply, save, and
+    /// report. Nothing is published to the network.
+    pub fn runtime_change(&mut self, change: agent_api::settings::Change) {
+        use agent_api::settings::Change;
+        let scope = match change {
+            Change::AddInterpreter(_) | Change::RemoveInterpreter(_) => {
+                "interpreter sessions started from now on use it; running sessions keep theirs"
+            }
+            _ => "agents spawned from now on use it; running agents keep theirs",
+        };
+        match crate::local::runtime_change(change) {
+            Err(e) => self.notice(format!("✗ {e}")),
+            Ok(report) => {
+                if report.changes.is_empty() {
+                    self.notice("runtime settings unchanged");
+                }
+                for c in &report.changes {
+                    self.notice(format!("✓ {c} — {scope}"));
+                }
+                for w in &report.warnings {
+                    self.notice(format!("⚠ {w}"));
+                }
+            }
+        }
+    }
+
     /// `/grant pending`: the prompt queue, as display lines.
     pub fn grant_pending_lines(&self) -> Vec<String> {
         if let Some(req) = &self.pending_perm {

@@ -1,8 +1,8 @@
 //! Agent hosting on this machine: the tool catalogue, the directories
-//! agents work in, locally run tools and the sandbox. Desktop targets
-//! do this through the `agent` crate. iOS hosts no agents: listings
-//! there say so, tools and place changes are refused, and the rest are
-//! no-ops.
+//! agents work in, the runtime settings (model server, interpreters),
+//! locally run tools and the sandbox. Desktop targets do this through
+//! the `agent` crate. iOS hosts no agents: listings there say so,
+//! tools and changes are refused, and the rest are no-ops.
 
 /// Whether this build can host agents.
 pub const SUPPORTED: bool = cfg!(not(target_os = "ios"));
@@ -10,8 +10,8 @@ pub const SUPPORTED: bool = cfg!(not(target_os = "ios"));
 /// What a request to host an agent is told where `SUPPORTED` is false.
 pub const UNSUPPORTED: &str = "agents run on a desktop peer";
 
-/// What a change to the agent places did.
-pub struct PlacesReport {
+/// What a change to the agent places or the runtime settings did.
+pub struct ChangeReport {
     pub changes: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -20,7 +20,7 @@ pub use imp::*;
 
 #[cfg(not(target_os = "ios"))]
 mod imp {
-    use super::PlacesReport;
+    use super::ChangeReport;
     use agent_api::places::Change;
     use llung_core::network::message::ChatMessage;
 
@@ -74,9 +74,21 @@ mod imp {
     }
 
     /// Apply `change` to the live agent places and save it.
-    pub fn places_change(change: Change) -> Result<PlacesReport, String> {
+    pub fn places_change(change: Change) -> Result<ChangeReport, String> {
         let report = agent::places::change(change)?;
-        Ok(PlacesReport { changes: report.changes, warnings: report.warnings })
+        Ok(ChangeReport { changes: report.changes, warnings: report.warnings })
+    }
+
+    /// One line per runtime setting (model server URL, model id, tool
+    /// protocol, interpreter directories) with its value and source.
+    pub fn runtime_lines() -> Vec<String> {
+        agent::settings::describe()
+    }
+
+    /// Apply `change` to the runtime settings and save it.
+    pub fn runtime_change(change: agent_api::settings::Change) -> Result<ChangeReport, String> {
+        let report = agent::settings::change(change)?;
+        Ok(ChangeReport { changes: report.changes, warnings: report.warnings })
     }
 
     /// Bytes of the budgeted summary-tree view an agent would read for
@@ -98,7 +110,7 @@ mod imp {
 
 #[cfg(target_os = "ios")]
 mod imp {
-    use super::{PlacesReport, UNSUPPORTED};
+    use super::{ChangeReport, UNSUPPORTED};
     use agent_api::places::Change;
     use llung_core::network::message::ChatMessage;
 
@@ -118,7 +130,17 @@ mod imp {
     }
 
     /// Refuses: this device has no agent places.
-    pub fn places_change(_change: Change) -> Result<PlacesReport, String> {
+    pub fn places_change(_change: Change) -> Result<ChangeReport, String> {
+        Err(UNSUPPORTED.to_string())
+    }
+
+    /// One line saying this device has no runtime settings.
+    pub fn runtime_lines() -> Vec<String> {
+        vec![format!("none on this device — {UNSUPPORTED}")]
+    }
+
+    /// Refuses: this device has no runtime settings.
+    pub fn runtime_change(_change: agent_api::settings::Change) -> Result<ChangeReport, String> {
         Err(UNSUPPORTED.to_string())
     }
 
