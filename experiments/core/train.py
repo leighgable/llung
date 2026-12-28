@@ -125,7 +125,10 @@ the resolved config; the agent polls it, sentinels are idempotent IPC):
     metrics.csv            mode columns + task metrics, header first
     events.out.tfevents.*  TensorBoard scalars, flushed every row
                            (`cli.py board` serves them live)
-    checkpoints/step_N.pt  + latest.pt (state_dict + config + step)
+    checkpoints/step_N.pt  + latest.pt (state_dict + config + step);
+                           train.checkpoint_dir redirects these (e.g. an
+                           external drive), and a latest.pt MIRROR always
+                           lands here so resume survives an absent drive
     meta.json              provenance: argv, resolved config, versions
     src/                   snapshot of the plug-in source files
     PID                    "<pid>\\n<pid namespace>" of the trainer
@@ -239,6 +242,12 @@ DEFAULTS = {
         "guards": [],  # [{metric, above|below, streak, window, abort}] -> GuardTrip
         "checkpoint_every": 5,
         "keep_checkpoints": 0,  # keep only the newest N step_*.pt (0 = all)
+        "checkpoint_dir": None,  # step_*.pt + latest.pt here instead of
+                                # run/checkpoints (e.g. an external drive);
+                                # a local latest.pt mirror is ALWAYS written
+                                # to run/checkpoints/ so resume survives an
+                                # absent drive; keep_checkpoints prunes the
+                                # checkpoint_dir copies
     },
     "distill": {
         "teacher_checkpoint": None,  # path to a .pt written by this engine
@@ -995,8 +1004,16 @@ class Runner:
             self.csv.writeheader()
         self.guards = _Guards(self.cfg["train"], self.fields)
         self.tb = SummaryWriter(log_dir=str(run_dir))
-        self.ckpt_dir = run_dir / "checkpoints"
-        self.ckpt_dir.mkdir(exist_ok=True)
+        ckpt = self.cfg["train"].get("checkpoint_dir")
+        self.ckpt_dir = Path(ckpt).expanduser() if ckpt else run_dir / "checkpoints"
+        self.ckpt_dir.mkdir(parents=True, exist_ok=True)
+        # Local mirror dir for latest.pt: resume reads THIS path, so a
+        # run whose checkpoint_dir lives on an external drive still
+        # resumes with the drive absent. When checkpoint_dir is unset
+        # the mirror path equals ckpt_dir and the mirror write is
+        # skipped (same file).
+        self.local_ckpt_dir = run_dir / "checkpoints"
+        self.local_ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     def log(self, row: dict) -> None:
         row = {"step": self.step, "wall": round(time.time() - self.t0, 3), **row}
@@ -1025,8 +1042,19 @@ class Runner:
             **({"optimizer": opt.state_dict()} if opt is not None else {}),
             **(extra or {}),
         }
-        torch.save(state, self.ckpt_dir / f"step_{self.step}.pt")
-        torch.save(state, self.ckpt_dir / "latest.pt")
+        # Write-then-rename: a crash mid-save must not corrupt the
+        # resume point (os.replace is atomic on POSIX).
+        for dest in (self.ckpt_dir / f"step_{self.step}.pt",
+                     self.ckpt_dir / "latest.pt"):
+            tmp = dest.with_suffix(dest.suffix + ".tmp")
+            torch.save(state, tmp)
+            os.replace(tmp, dest)
+        # Local latest.pt mirror (skipped when it IS the primary).
+        if self.local_ckpt_dir != self.ckpt_dir:
+            mirror = self.local_ckpt_dir / "latest.pt"
+            tmp = mirror.with_suffix(".pt.tmp")
+            torch.save(state, tmp)
+            os.replace(tmp, mirror)
         keep = int(self.cfg["train"].get("keep_checkpoints", 0))
         if keep > 0:
             steps = sorted(self.ckpt_dir.glob("step_*.pt"), key=lambda p: int(p.stem.split("_")[1]))

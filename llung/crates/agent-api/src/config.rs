@@ -163,12 +163,16 @@ impl ModelProfile {
 
     /// Frontier models with large context windows (Claude, 200k tokens).
     /// ~400 KB of history (~100k tokens) stays verbatim — no summarizer
-    /// calls until a topic outgrows it.
+    /// calls until a topic outgrows it. One tool result is fed back at
+    /// 12k chars: a full frontier model can follow a truncated result
+    /// and `read` for more, and 16k × 24 steps of full-file dumps is
+    /// what pushed a research topic to 269% of its context budget
+    /// (2026-12-28 deepseek runaway).
     pub fn frontier() -> Self {
         Self {
             context_budget: 400_000,
             max_tool_steps: 24,
-            tool_feedback_chars: 16_000,
+            tool_feedback_chars: 12_000,
             full_transcript: true,
             transcript_chars: 120_000,
             see_own_images: true,

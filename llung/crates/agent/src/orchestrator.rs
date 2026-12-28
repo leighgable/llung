@@ -1664,6 +1664,35 @@ fn summarize_output(output: &str) -> String {
     output.lines().next().unwrap_or("").chars().take(80).collect()
 }
 
+/// Cap on a tool result PUBLISHED to the topic (chars). The full
+/// output still goes back to the model (truncated separately by
+/// `profile.tool_feedback_chars`); the published copy is what enters
+/// the compressed history and the human's chat view, and a runaway
+/// `cat`/`sed` through `bash` would otherwise land there whole —
+/// dozens of 20 KB results per turn is what pushed a research topic
+/// to 269% of its context budget (2026-12-28).
+const PUBLISHED_TOOL_CHARS: usize = 24_000;
+
+/// Publish-side truncation: head + tail with an elision marker, so the
+/// chat view keeps both the beginning (what the tool answered) and the
+/// end (where it finished, e.g. the traceback or exit state).
+fn cap_published_tool_output(content: &str) -> String {
+    let chars: Vec<char> = content.chars().collect();
+    if chars.len() <= PUBLISHED_TOOL_CHARS {
+        return content.to_string();
+    }
+    let head = PUBLISHED_TOOL_CHARS * 3 / 4;
+    let tail = PUBLISHED_TOOL_CHARS - head;
+    let mut out: String = chars[..head].iter().collect();
+    out.push_str(&format!(
+        "\n… [{} of {} chars elided; the full output was fed back to the model] …\n",
+        chars.len() - head - tail,
+        chars.len()
+    ));
+    out.extend(chars[chars.len() - tail..].iter());
+    out
+}
+
 /// Publish `text` to the topic on behalf of the agent and log it in the
 /// DAG so it joins the compressed history.
 ///
@@ -2512,7 +2541,8 @@ async fn generate_reply(
             result_summary: summary.clone(),
             error,
         };
-        publish(ctx, response, Some(call_id), content.clone(), None).await?;
+        let published = cap_published_tool_output(&content);
+        publish(ctx, response, Some(call_id), published, None).await?;
         step_log.push(format!(
             "{tool_name}: {summary}{}",
             if error { " (FAILED)" } else { "" }
@@ -2803,6 +2833,23 @@ fn create_self_grant(manifest: &Manifest, supervisor: &SupervisorKey) -> Grant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_tool_output_caps_with_head_and_tail() {
+        let short = "all fine";
+        assert_eq!(cap_published_tool_output(short), short);
+
+        let long: String = (0..30_000).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let capped = cap_published_tool_output(&long);
+        assert!(capped.len() < long.len(), "must shrink: {}", capped.len());
+        assert!(capped.starts_with(&long[..100]));
+        assert!(capped.ends_with(&long[long.len() - 100..]));
+        assert!(capped.contains("elided"));
+        // The marker reports the right elided count: total - head - tail.
+        let head = PUBLISHED_TOOL_CHARS * 3 / 4;
+        let tail = PUBLISHED_TOOL_CHARS - head;
+        assert!(capped.contains(&format!("{} of 30000 chars elided", 30_000 - head - tail)));
+    }
     use crate::aukora::security::secure_execute_agent_tool;
     use crate::aukora::kernel::{Manifest, ReceiptStatus, compute_sha256};
 

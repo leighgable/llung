@@ -802,6 +802,11 @@ pub fn looks_like_tool_markup(text: &str) -> bool {
         || text.contains("<|DSML|")
         // Deepseek streams DSML with FULLWIDTH bars (｜, U+FF5C), not ASCII.
         || text.contains("<｜")
+        // Degenerate DSML echoes can lack the '<' entirely (seen live:
+        // thousands of `| DSML | invoke>` lines) — publish those and the
+        // DSML-trained model imitates them.
+        || text.lines().filter(|l| l.contains("DSML")).count() >= 2
+        || text.lines().any(|l| l.contains("DSML") && l.contains('>'))
         || text.lines().any(|l| l.trim_start().starts_with("TOOL {"))
 }
 
@@ -1749,6 +1754,29 @@ mod tests {
         let call = parse_tool_call("TOOL {\"name\": \"landscape\"}").expect("no-arg call");
         assert_eq!(call.name, "landscape");
         assert_eq!(call.arguments, "{}");
+    }
+
+    #[test]
+    fn deepseek_incident_regressions() {
+        // The two failing messages from node.db (2026-12-22 18:17/18:19,
+        // published raw instead of executed): fullwidth DOUBLE bars,
+        // ` calls>` wrapper, whole-args `arguments` parameter.
+        let msg = "\n\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"bash\">\n\
+             <｜｜DSML｜｜ parameter name=\"arguments\" string=\"false\">{\"cmd\": \"ls -la /x\"}\
+             </｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+        let call = parse_tool_call(msg).expect("double-fullwidth-bar DSML should parse");
+        assert_eq!(call.name, "bash");
+
+        // The 2026-12-28 19:05 incident: the model degenerated into a
+        // repetition of `| DSML | invoke>` lines (no '<' before DSML).
+        // It must not parse, but it MUST be caught by the markup guard
+        // — otherwise it publishes as prose and the model imitates it.
+        let flood = "| DSML | invoke>\n".repeat(500);
+        assert!(parse_tool_call(&flood).is_none());
+        assert!(
+            looks_like_tool_markup(&flood),
+            "DSML echo lines without '<' must count as tool markup"
+        );
     }
 
     #[test]

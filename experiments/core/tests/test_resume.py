@@ -123,6 +123,32 @@ def test_env_chunk_steps_wins_over_config(tmp_path):
     assert (run_dir / "CHUNKED").exists()
 
 
+def test_external_checkpoint_dir_resumes_from_local_mirror(tmp_path):
+    """train.checkpoint_dir redirects step_*.pt/latest.pt (e.g. an
+    external drive); the local latest.pt mirror lets resume continue
+    with the drive absent; keep_checkpoints prunes the external dir."""
+    torch = pytest.importorskip("torch")
+    ext = tmp_path / "drive" / "ckpt"
+    run_dir = tmp_path / "run"
+    config = write_config(run_dir, {"train": {"checkpoint_dir": str(ext),
+                                              "keep_checkpoints": 1,
+                                              "chunk_steps": 1}})
+    assert train.execute(config) == 2  # chunk stop at step 1 of 2
+    assert (ext / "latest.pt").is_file()
+    assert (run_dir / "checkpoints" / "latest.pt").is_file()
+    assert len(list(ext.glob("step_*.pt"))) == 1, "keep_checkpoints prunes the external dir"
+    assert not list(ext.glob("*.tmp")) and not list((run_dir / "checkpoints").glob("*.tmp")), \
+        "write-then-rename must not leave .tmp files"
+    mirror = torch.load(run_dir / "checkpoints" / "latest.pt",
+                        map_location="cpu", weights_only=False)
+    assert mirror["step"] == 1
+
+    # Drive absent: resume continues from the local mirror alone.
+    ext.rename(tmp_path / "drive_gone")
+    assert train.execute(config, resume=True) == 0
+    assert (run_dir / "DONE").exists()
+
+
 def test_resume_refuses_done(tmp_path):
     run_dir = tmp_path / "done"
     config = write_config(run_dir, _overrides())

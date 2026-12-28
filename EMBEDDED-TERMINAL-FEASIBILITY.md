@@ -152,3 +152,21 @@ Gate: if spike (1) fails (no usable upstream artifact and a Zig pin we
 can't cheaply satisfy), pivot to `alacritty_terminal` — the pane/widget
 layer above the VT handle is written against a small trait either way,
 so the pivot cost is the wrapper (~300 lines), not the integration.
+
+## 7. Design considerations for shared agent/human repl
+
+How It Fits Your Architecture
+
+ • Headless State Engine. libghostty-vt does not draw to the screen or spawn processes; it simply consumes raw bytes from your sandboxed PTYs (Python, Scheme, Futhark) and exposes an in-memory cell grid, cursor state, scrollback, and style attributes.
+ • Embedding Inside Your TUI. Because it exposes the exact cell grid (characters, foreground/background colors, bold/italic flags) via ghostty/render.h and ghostty/screen.h, you can read a rectangular slice of the virtual terminal and paint it directly into a pane or widget inside your existing TUI framework (e.g., Ratatui, Bubble Tea, Textual, or custom).
+ • Multiplayer & Agent "Pair Programming". Since the terminal state lives in memory as structured data rather than being locked inside a GUI window:
+  	• Shared Input. Both you (via your TUI's key encoder) and the agent (via programmatic   input) can write bytes to the same underlying REPL PTY.
+	  • Agent Vision. The agent can inspect the clean screen text or semantic prompt marks (OSC 133, which libghostty-vt tracks) via ghostty/formatter.h without dealing with raw ANSI escape noise.
+	  • P2P Sync. You can sync either the raw PTY byte stream across your P2P chat layer (so peers run their own libghostty-vt instance locally with zero-latency resizing) or broadcast formatted screen diffs.
+
+Practical Caveats & Things to Wire Up
+
+While libghostty-vt handles the hardest part (terminal state and escape sequence parsing), you are still responsible for the plumbing around it:
+ 1. PTY Management. You must spawn and manage the pseudo-terminals (openpty/forkpty or language equivalents) for your Python, Scheme, and Futhark sandboxes and pipe their stdout/stderr into ghostty_terminal_vt_write().
+ 2. Input Re-encoding. When your TUI has focus on the embedded REPL pane, your TUI framework will intercept keystrokes first. You will need to use libghostty-vt's key/mouse encoders (ghostty/key.h, ghostty/mouse.h) to translate those events back into VT escape sequences to send to the REPL's PTY.
+ 3. Nested Terminal Quirks. Running a terminal emulator inside another terminal (your host TUI) requires translating colors (e.g., downgrading truecolor if the outer terminal doesn't support it) and ensuring your outer TUI reserves a dedicated hotkey (like Ctrl+Space or Esc) to unfocus the REPL pane so you don't get trapped inside readline/vim modes.

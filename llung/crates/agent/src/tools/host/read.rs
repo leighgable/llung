@@ -12,12 +12,15 @@ use std::io::Read as _;
 use std::path::PathBuf;
 
 /// Caps keep a huge file (or a runaway offset) from blowing up the
-/// model's context. 400 lines is ~2x a chat panel and ~1/4 of a
+/// model's context. 300 lines is ~1.5x a chat panel and ~1/5 of a
 /// typical source file; the truncation footer tells the model exactly
-/// which offset continues the file.
-const MAX_LINES: usize = 400;
+/// which offset continues the file. The byte cap binds on minified or
+/// generated files where the line count alone would still flood the
+/// history (a 23 KB result × dozens of reads is what pushed a research
+/// topic to 269% of its context budget, 2026-12-28).
+const MAX_LINES: usize = 300;
 const MAX_LINE_BYTES: usize = 2 * 1024;
-const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 struct ReadArgs {
@@ -26,7 +29,7 @@ struct ReadArgs {
     /// First line to show, 1-based. Default 1.
     #[serde(default)]
     offset: Option<usize>,
-    /// How many lines at most. Default 400 (the cap); pass fewer for
+    /// How many lines at most. Default 300 (the cap); pass fewer for
     /// a quick peek — it is always cheaper than a bash sed.
     #[serde(default)]
     limit: Option<usize>,
@@ -185,10 +188,10 @@ mod tests {
         let out = read(&dir.0.join("big.log"), None, None).unwrap();
         assert!(out.contains("big.log (1000 lines)"), "got: {out}");
         assert!(out.contains("    1│line 1\n"), "got: {out}");
-        assert!(out.contains("  400│line 400\n"), "got: {out}");
-        assert!(!out.contains("  401│"), "capped at 400: {out}");
-        assert!(out.contains("showing lines 1-400"), "got: {out}");
-        assert!(out.contains("offset=401"), "got: {out}");
+        assert!(out.contains("  300│line 300\n"), "got: {out}");
+        assert!(!out.contains("  301│"), "capped at 300: {out}");
+        assert!(out.contains("showing lines 1-300"), "got: {out}");
+        assert!(out.contains("offset=301"), "got: {out}");
 
         let rest = read(&dir.0.join("big.log"), Some(401), Some(10)).unwrap();
         assert!(rest.contains("  401│line 401\n"), "got: {rest}");

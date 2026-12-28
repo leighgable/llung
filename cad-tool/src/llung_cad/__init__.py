@@ -15,6 +15,9 @@ Two ways to make geometry:
   booleans on thousands of triangle faces are slow and fragile. Load it
   with :func:`mesh_load`, then :func:`mesh_cut` / :func:`mesh_union` /
   :func:`mesh_intersect` (manifold3d). Cutters can be build123d solids.
+  For 3D printing / CNC of a finished mesh, :func:`stl_to_step`
+  reverse-engineers a B-rep (sew triangles, unify coplanar faces) and
+  writes a STEP file.
 
 Always finish with :func:`save`: it writes STL (+ STEP for B-rep) and a
 4-view PNG preview under ``$LLUNG_RUNS_DIR/cad/`` and prints the size,
@@ -42,6 +45,7 @@ __all__ = [
     "to_manifold",
     "from_manifold",
     "mesh_load",
+    "stl_to_step",
     "mesh_check",
     "mesh_repair",
     "mesh_cut",
@@ -245,6 +249,93 @@ def _summary(st: dict) -> str:
     elif "bodies" in st:
         parts.append(f"{st['bodies']} body(ies)")
     return " · ".join(parts)
+
+
+def stl_to_step(
+    stl: str | os.PathLike,
+    step: str | os.PathLike | None = None,
+    *,
+    linear_tol: float = 1e-4,
+    angular_tol: float = 1e-2,  # ~0.57°; merges nearly coplanar triangles
+) -> Path:
+    """Convert an STL mesh to a STEP B-rep; returns the .step path.
+
+    Reverse-engineers solid geometry from the triangulation: sew the
+    triangles into a shell, unify coplanar faces and collinear edges
+    (so a cube becomes 6 faces, not thousands of triangles), promote
+    the shell to a solid when watertight, then write STEP via
+    OpenCascade. For 3D printing / CNC of a mesh you only have as STL.
+
+    ``step`` defaults to ``OUT/<stl-stem>.step`` (``$LLUNG_RUNS_DIR/cad``).
+    ``angular_tol`` trades face count against fidelity: larger merges
+    more nearly-coplanar triangles (``ConcatBSplines`` stays off — much
+    faster on flat triangle soups)."""
+    from OCP.BRep import BRep_Builder
+    from OCP.BRepBuilderAPI import (
+        BRepBuilderAPI_MakeEdge,
+        BRepBuilderAPI_MakeFace,
+        BRepBuilderAPI_MakeSolid,
+        BRepBuilderAPI_MakeWire,
+        BRepBuilderAPI_Sewing,
+    )
+    from OCP.IFSelect import IFSelect_RetDone
+    from OCP.RWStl import RWStl
+    from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+    from OCP.TopAbs import TopAbs_SHELL
+    from OCP.TopoDS import TopoDS
+
+    src = Path(stl).expanduser()
+    if not src.exists():
+        raise FileNotFoundError(f"{src} not found (relative paths resolve against {Path.cwd()})")
+    dst = Path(step).expanduser() if step is not None else _target(src.stem).with_suffix(".step")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    triangulation = RWStl.ReadFile_s(str(src))
+    if triangulation is None:
+        raise ValueError(f"could not read STL file: {src}")
+
+    sewing = BRepBuilderAPI_Sewing(linear_tol)
+    for i in range(1, triangulation.NbTriangles() + 1):
+        tri = triangulation.Triangle(i)
+        n1, n2, n3 = tri.Get()
+        e1 = BRepBuilderAPI_MakeEdge(triangulation.Node(n1), triangulation.Node(n2)).Edge()
+        e2 = BRepBuilderAPI_MakeEdge(triangulation.Node(n2), triangulation.Node(n3)).Edge()
+        e3 = BRepBuilderAPI_MakeEdge(triangulation.Node(n3), triangulation.Node(n1)).Edge()
+        wire = BRepBuilderAPI_MakeWire(e1, e2, e3).Wire()
+        sewing.Add(BRepBuilderAPI_MakeFace(wire, True).Face())
+    sewing.Perform()
+    shape = sewing.SewedShape()
+
+    unifier = ShapeUpgrade_UnifySameDomain(shape, True, True, False)
+    unifier.SetLinearTolerance(linear_tol)
+    unifier.SetAngularTolerance(angular_tol)
+    unifier.SetSafeInputMode(False)  # no defensive copy; input is throwaway
+    unifier.AllowInternalEdges(False)  # strip internal triangle edges
+    unifier.Build()
+    shape = unifier.Shape()
+
+    if shape.ShapeType() == TopAbs_SHELL:
+        solid = BRepBuilderAPI_MakeSolid(TopoDS.Shell(shape))
+        if solid.IsDone():
+            shape = solid.Solid()
+
+    writer = STEPControl_Writer()
+    writer.Transfer(shape, STEPControl_AsIs)
+    if writer.Write(str(dst)) != IFSelect_RetDone:
+        raise RuntimeError(f"failed to write STEP file to {dst}")
+
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_SHELL as _SHELL
+    from OCP.TopExp import TopExp_Explorer
+
+    exp = TopExp_Explorer(shape, TopAbs_FACE)
+    n_faces = 0
+    while exp.More():
+        n_faces += 1
+        exp.Next()
+    kind = "shell (not watertight)" if shape.ShapeType() == _SHELL else "solid"
+    print(f"converted {src.resolve()} -> {dst} ({kind}, {n_faces} faces)")
+    return dst
 
 
 def mesh_check(obj: Any, quiet: bool = False) -> dict:
