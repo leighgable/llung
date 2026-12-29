@@ -26,10 +26,6 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # llama-cpp = {
-    #   url = "github:ggml-org/llama.cpp";
-    #   inputs.nixpkgs.follows = "nixpkgs";
-    # };
     llama-cpp = {
       url = "github:ggml-org/llama.cpp";
       inputs.nixpkgs.follows = "nixpkgs";
