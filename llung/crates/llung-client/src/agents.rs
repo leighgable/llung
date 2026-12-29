@@ -781,14 +781,25 @@ impl ClientCore {
             // Declared history compressor (None backend = rules default,
             // which spawn already applied — only send when configured).
             if entry.compressor_backend.is_some() {
+                let (respond, rx) = tokio::sync::oneshot::channel();
                 let _ = tx
                     .send(agent_api::AgentCommand::SetCompressor {
                         config: agent_api::CompressorConfig {
                             backend: entry.compressor_backend.clone(),
                             model: entry.compressor_model.clone(),
                         },
+                        respond,
                     })
                     .await;
+                // A saved-but-now-broken compressor (missing key, dead
+                // backend) must not fail the spawn: log and continue.
+                tokio::spawn(async move {
+                    match rx.await {
+                        Ok(Err(e)) => tracing::warn!("saved compressor not applied: {e}"),
+                        Ok(Ok(desc)) => tracing::info!(compressor = %desc, "compressor applied"),
+                        Err(_) => {}
+                    }
+                });
             }
         }
     }
@@ -879,11 +890,39 @@ impl ClientCore {
                 self.notice(format!("no local agent named '{name}'"));
                 continue;
             };
-            if tx.send(agent_api::AgentCommand::SetCompressor { config: cfg.clone() }).await.is_err() {
+            let (respond, rx) = tokio::sync::oneshot::channel();
+            if tx.send(agent_api::AgentCommand::SetCompressor { config: cfg.clone(), respond }).await.is_err() {
                 self.notice(format!("{name}: agent loop unreachable"));
-            } else {
-                self.notice(format!("{name}: compact {}", cfg.describe()));
+                continue;
             }
+            // The agent answers with what it ACTUALLY applied: a
+            // missing API key or unknown backend leaves the old
+            // compressor in place, and the notice must say so —
+            // claiming "compact nvidia/..." while the spinner still
+            // says ollama/gemma4:31b is what made /compact feel
+            // hard-coded.
+            match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+                Ok(Ok(Ok(desc))) => self.notice(format!("{name}: compact {desc}")),
+                Ok(Ok(Err(e))) => {
+                    let current = self.compact_status_line(&name).await;
+                    self.notice(format!("{name}: compressor NOT changed ({e}); still on {current}"));
+                }
+                _ => self.notice(format!("{name}: compressor query timed out")),
+            }
+        }
+    }
+
+    /// One line naming the compressor an agent currently runs, for the
+    /// failure branch of `/compact` (best effort; "unknown" on timeout).
+    async fn compact_status_line(&mut self, name: &str) -> String {
+        let Some(tx) = self.agent_grant_txs.get(name) else { return "unknown".into() };
+        let (respond, rx) = tokio::sync::oneshot::channel();
+        if tx.send(agent_api::AgentCommand::GetCompressor { respond }).await.is_err() {
+            return "unknown".into();
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(2), rx).await {
+            Ok(Ok(cfg)) => cfg.describe(),
+            _ => "unknown".into(),
         }
     }
 

@@ -38,8 +38,11 @@ pub enum AgentCommand {
     ListAuthorized { respond: oneshot::Sender<Vec<String>> },
     /// Set the history compressor (`/compact`). Rebuilds it, swaps it in
     /// (a running compactor keeps the old one until it finishes), clears
-    /// the cached view, and persists the choice.
-    SetCompressor { config: CompressorConfig },
+    /// the cached view, and persists the choice. `respond` gets the
+    /// applied `CompressorConfig::describe()` line, or the reason the
+    /// compressor was left unchanged (unknown backend, missing API key)
+    /// — the UI must not claim success the agent did not apply.
+    SetCompressor { config: CompressorConfig, respond: oneshot::Sender<Result<String, String>> },
     /// Report the persisted compressor choice (`/compact` with no args).
     GetCompressor { respond: oneshot::Sender<CompressorConfig> },
     /// Move the agent to another model backend (`/agent spawn` with the

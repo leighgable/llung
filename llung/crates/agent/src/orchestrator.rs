@@ -275,10 +275,10 @@ impl AgentLoopContext {
         perm_tx: mpsc::Sender<PermissionRequest>,
     ) -> Self {
         // No compressor model configured? The agent's own backend takes
-        // the job — it IS the history compressor.
+        // the job — it IS the history compressor (labeled as such).
         if !compressor.is_model_backed() {
             if let Some(dup) = backend.try_duplicate() {
-                compressor.upgrade_to_model(dup);
+                compressor.upgrade_to_model(dup, format!("{:?}/{}", config.backend, config.model));
             }
         }
         // Kernel state is persisted per being-id: consumed nonces, the
@@ -881,9 +881,9 @@ async fn handle_agent_command(ctx: &mut AgentLoopContext, cmd: AgentCommand) {
             list.sort();
             let _ = respond.send(list);
         }
-        AgentCommand::SetCompressor { config } => {
+        AgentCommand::SetCompressor { config, respond } => {
             let budget = ctx.profile.context_budget;
-            match crate::history::build_compressor(&config, budget, ctx.memo_store.clone()).await {
+            let applied = match crate::history::build_compressor(&config, budget, ctx.memo_store.clone()).await {
                 Ok(comp) => {
                     ctx.compressor = std::sync::Arc::new(comp);
                     // The cached view came from the old model/budget.
@@ -896,11 +896,14 @@ async fn handle_agent_command(ctx: &mut AgentLoopContext, cmd: AgentCommand) {
                         config.model.as_deref(),
                     );
                     tracing::info!(agent = %ctx.self_name, compressor = %config.describe(), "compressor set");
+                    Ok(config.describe())
                 }
                 Err(e) => {
                     tracing::warn!(agent = %ctx.self_name, "could not set compressor: {e}");
+                    Err(e)
                 }
-            }
+            };
+            let _ = respond.send(applied);
             sync_status(ctx);
         }
         AgentCommand::GetCompressor { respond } => {
@@ -4818,7 +4821,8 @@ mod tests {
             backend: Some("llamacpp".into()),
             model: Some("inkling-small".into()),
         };
-        handle_agent_command(&mut ctx, AgentCommand::SetCompressor { config: cfg.clone() }).await;
+        let (respond, _rx) = tokio::sync::oneshot::channel();
+        handle_agent_command(&mut ctx, AgentCommand::SetCompressor { config: cfg.clone(), respond }).await;
         assert!(ctx.compressor.is_model_backed(), "configured compressor is model-backed");
         assert_eq!(
             ctx.db.compressor_config_load(&agent).unwrap(),
@@ -4831,13 +4835,40 @@ mod tests {
         assert_eq!(rx.await.unwrap(), cfg);
 
         // Back to rules.
+        let (respond, _rx) = tokio::sync::oneshot::channel();
         handle_agent_command(
             &mut ctx,
-            AgentCommand::SetCompressor { config: crate::history::CompressorConfig::default() },
+            AgentCommand::SetCompressor { config: crate::history::CompressorConfig::default(), respond },
         )
         .await;
         assert!(!ctx.compressor.is_model_backed());
         assert_eq!(ctx.db.compressor_config_load(&agent).unwrap(), Some((None, None)));
+    }
+
+    #[tokio::test]
+    async fn set_compressor_failure_keeps_old_and_reports() {
+        let (mut ctx, _backend, _rx) = scripted_ctx(vec![]);
+
+        // A working compressor first.
+        let good = crate::history::CompressorConfig {
+            backend: Some("llamacpp".into()),
+            model: Some("inkling-small".into()),
+        };
+        let (respond, rx) = tokio::sync::oneshot::channel();
+        handle_agent_command(&mut ctx, AgentCommand::SetCompressor { config: good, respond }).await;
+        assert!(rx.await.unwrap().is_ok());
+        let before = ctx.compressor.display_name();
+
+        // An unknown backend: the agent must answer Err and NOT swap.
+        let bad = crate::history::CompressorConfig {
+            backend: Some("nvidia".into()),
+            model: Some("nemotron".into()),
+        };
+        let (respond, rx) = tokio::sync::oneshot::channel();
+        handle_agent_command(&mut ctx, AgentCommand::SetCompressor { config: bad, respond }).await;
+        let err = rx.await.unwrap().expect_err("unknown backend must be reported");
+        assert!(err.contains("nvidia"), "error names the backend: {err}");
+        assert_eq!(ctx.compressor.display_name(), before, "old compressor untouched");
     }
 
     /// Plan C7: `cli.py launch` drops a request line in the runs dir;

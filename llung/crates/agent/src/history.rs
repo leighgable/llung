@@ -185,9 +185,13 @@ impl HistoryCompressor {
 
     /// Adopt a chat backend for compression when the embedder configured
     /// a rule-based summarizer only. No-op when already model-backed.
-    pub fn upgrade_to_model(&mut self, backend: Box<dyn Backend>) {
+    /// `label` names the adopting model (e.g. "Ollama/gemma4:31b") for
+    /// UI attribution — without it the compressor spinner shows a bare
+    /// "HistoryCompressor", hiding whose model does the work.
+    pub fn upgrade_to_model(&mut self, backend: Box<dyn Backend>, label: impl Into<String>) {
         if !self.is_model_backed() && !self.pinned_rules {
             self.backend = Box::new(ModelSummarizer::new(backend));
+            self.label = Some(label.into());
         }
     }
 
@@ -1188,11 +1192,12 @@ mod tests {
             }
         }
         let mut pinned = HistoryCompressor::rules_only(1_000);
-        pinned.upgrade_to_model(Box::new(Never));
+        pinned.upgrade_to_model(Box::new(Never), "test/pinned");
         assert!(!pinned.is_model_backed());
         let mut plain = HistoryCompressor::new(Box::new(HeadlineSummarizer::new()), 1_000);
-        plain.upgrade_to_model(Box::new(Never));
+        plain.upgrade_to_model(Box::new(Never), "test/model");
         assert!(plain.is_model_backed(), "an unpinned rule-based compressor still upgrades");
+        assert_eq!(plain.display_name(), "HistoryCompressor (test/model)");
     }
 
     #[tokio::test]
