@@ -290,6 +290,164 @@
       # The ROCm set: existing outputs (python-env, research) keep it.
       pythonSets = forAllSystems (system: mkPythonSets system "rocm");
 
+      # the genesis world interpreter.
+      simWorkspace = uv2nix.lib.workspace.loadWorkspace {
+        workspaceRoot = ./sim-tool;
+      };
+
+      simNativeLibs =
+        pkgs: with pkgs; [
+          libGL
+          libglvnd
+          libGLU
+          mesa
+          vulkan-loader
+          libX11
+          libxext
+          libxrender
+          libxi
+          libxcursor
+          libxrandr
+          libxinerama
+          libxxf86vm
+          wayland
+          libxkbcommon
+          zlib
+          stdenv.cc.cc.lib
+        ];
+
+      simPythonSets = forAllSystems (
+        system:
+        let
+          inherit (sharedFor system) pkgs;
+          python = pkgs.python314;
+          hacks = pkgs.callPackage pyproject-nix.build.hacks { };
+          backend = gpuBackendFor system;
+
+          torchFrom = if backend == "rocm" then python.pkgs.torchWithRocm else python.pkgs.torch;
+
+          simFixups =
+            final: prev:
+            let
+              addSimLibs =
+                pkg:
+                pkg.overrideAttrs (old: {
+                  buildInputs =
+                    (old.buildInputs or [ ])
+                    ++ simNativeLibs pkgs
+                    ++ [
+                      pkgs.zlib
+                      pkgs.glfw
+                      pkgs.libgcc.lib
+                    ];
+                  autoPatchelfIgnoreMissingDeps = [
+                    "libcuda.so.1"
+                    "libnvidia-ml.so.1"
+                    "libamdhip64.so"
+                    "libnvrtc.so.12"
+                    "libnvJitLink.so.12"
+                  ];
+                });
+            in
+            {
+              torch =
+                (hacks.nixpkgsPrebuilt {
+                  from = python.pkgs.torch;
+                  prev = prev.torch;
+                }).overrideAttrs
+                  (old: {
+                    passthru = (old.passthru or { }) // {
+                      dependencies = lib.filterAttrs (
+                        name: _: !(lib.hasPrefix "nvidia-" name || lib.hasPrefix "cuda-" name)
+                      ) (old.passthru.dependencies or { });
+                    };
+                  });
+
+              genesis-world = addSimLibs prev.genesis-world;
+            }
+            // lib.optionalAttrs (prev ? libigl) {
+              # patchelf 0.15.2 corrupts igl/pyigl_core.abi3.so: its DT_INIT stub
+              # shares the header page of the RX segment, and --set-rpath clobbers
+              # it with padding → segfault at dlopen. Ship the wheel unpatched;
+              # libstdc++ resolves via LD_LIBRARY_PATH in the sim-python wrapper.
+              libigl = prev.libigl.overrideAttrs (old: {
+                dontAutoPatchelf = true;
+              });
+            }
+            // lib.optionalAttrs (prev ? mujoco-core) {
+              mujoco-core = addSimLibs prev.mujoco-core;
+            }
+            // lib.optionalAttrs (prev ? mujoco-studio) {
+              mujoco-studio = (addSimLibs prev.mujoco-studio).overrideAttrs (old: {
+                buildInputs = (old.buildInputs or [ ]) ++ lib.optional (final ? mujoco-core) final.mujoco-core;
+                postFixup =
+                  (old.postFixup or "")
+                  + lib.optionalString (final ? mujoco-core) ''
+                    addAutoPatchelfSearchPath "${final.mujoco-core}/${python.sitePackages}/mujoco"
+                  '';
+              });
+            }
+            // lib.optionalAttrs (prev ? numba) {
+              numba = prev.numba.overrideAttrs (old: {
+                buildInputs = (old.buildInputs or [ ]) ++ [
+                  pkgs.tbb
+                  pkgs.libgcc.lib
+                ];
+              });
+            }
+            // lib.optionalAttrs (prev ? gs-madrona) {
+              gs-madrona = addSimLibs prev.gs-madrona;
+            }
+            // lib.optionalAttrs (prev ? pymeshlab) {
+              pymeshlab = (addSimLibs prev.pymeshlab).overrideAttrs (old: {
+                buildInputs = (old.buildInputs or [ ]) ++ [
+                  pkgs.e2fsprogs
+                  pkgs.p11-kit
+                  pkgs.gmp
+                  pkgs.fontconfig
+                  pkgs.freetype
+                  pkgs.libgpg-error
+                ];
+              });
+            };
+        in
+        (pkgs.callPackage pyproject-nix.build.packages {
+          inherit python;
+        }).overrideScope
+          (
+            lib.composeManyExtensions [
+              pyproject-build-systems.overlays.wheel
+              (simWorkspace.mkPyprojectOverlay { sourcePreference = "wheel"; })
+              simFixups
+            ]
+          )
+      );
+
+      simFor =
+        system:
+        let
+          inherit (sharedFor system) pkgs;
+          env = simPythonSets.${system}.mkVirtualEnv "llung-sim-env" simWorkspace.deps.default;
+          libPath = pkgs.lib.makeLibraryPath (
+            simNativeLibs pkgs
+            ++ [
+              pkgs.stdenv.cc.cc.lib
+              pkgs.libgcc.lib
+              pkgs.zlib
+              pkgs.glfw
+            ]
+          );
+        in
+        pkgs.runCommand "sim-interp" { passthru = { inherit env; }; } ''
+          mkdir -p $out/bin
+          cat > $out/bin/sim-python <<EOF
+          #!${pkgs.runtimeShell}
+          export LD_LIBRARY_PATH="${libPath}\''${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+          exec ${env}/bin/python3 "\$@"
+          EOF
+          chmod +x $out/bin/sim-python
+        '';
+
       # The cad tool's interpreter: build123d (B-rep CAD on OpenCascade),
       # manifold3d + trimesh (mesh booleans for existing STLs) and the
       # llung_cad helpers. Its OWN uv project (./cad-tool, own uv.lock):
@@ -681,6 +839,7 @@
           research ? false,
           cad ? research,
           backend ? "rocm",
+          sim ? research,
         }:
         let
           inherit (sharedFor system) pkgs python_tool;
@@ -717,7 +876,8 @@
             ]
             ++ lib.optionals stdenv.hostPlatform.isLinux [ bubblewrap ]
             ++ lib.optionals research [ rs.torch-interp ]
-            ++ lib.optionals cad [ (cadFor system) ];
+            ++ lib.optionals cad [ (cadFor system) ]
+            ++ lib.optionals sim [ (simFor system) ];
           wrapArgs = [
             "--prefix PATH : ${lib.makeBinPath sandboxRuntime}"
           ]
@@ -846,6 +1006,7 @@
                 virtualenv
                 rs.torch-interp
                 (cadFor system)
+                (simFor system)
                 llama-cpp-gpu
               ];
               env = {
@@ -978,6 +1139,8 @@
           cad-python = cadFor system;
           # The pdf_read helper on its own (`nix run .#llung-pdf -- x.pdf`).
           llung-pdf = llungPdfFor system;
+          sim-python = simFor system;
+
           llung-relay = llungRelayFor system;
           # Phase 3: the curated source tree baked into mux-cmhc images
           # ($out/opt/llung/{experiments,config.yaml}). Verify a store-path

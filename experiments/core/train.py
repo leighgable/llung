@@ -258,6 +258,44 @@ DEFAULTS = {
     # What core/monitor.py alerts on (cli.py status). Empty watch = legacy
     # (val_loss / gen_best); see monitor.py's docstring.
     "monitor": copy.deepcopy(monitor.DEFAULT_MONITOR),
+    # HierarchicalActiveVisiTraining.md three-stage active-agent pipeline
+    # (mode "hrl"). Trainers live in core/hrl/; these are their knobs. The
+    # env/teacher/demo factories resolve like model/task plug-ins.
+    "hrl": {
+        "env": {"factory": None},        # EnvironmentAdapter (vectorized, auto-reset)
+        "teacher": {"factory": None},    # TeacherAdapter (None: no labels/shaping)
+        "demo": {"factory": None},       # DemoSource: offline oracle episodes for A
+        "objectives": ["actor_bc", "gaze_bc", "closure"],
+        "stages": ["a", "b", "c"],
+        # True: advance only when a stage's gates pass (gates REQUIRED per
+        # stage). False: run each stage's budget and advance regardless.
+        "auto_advance": True,
+        "stage_a": {
+            "epochs": 10, "batch_sequences": 8, "lr": 1e-3, "weight_decay": 0.0,
+            "grad_clip": 10.0, "teacher_gaze_mix": [1.0, 0.0], "gaze_weight": 1.0,
+            "closure_weight": 1.0, "eval_every": 1, "eval_episodes": 20,
+            "eval_live": True,       # False: offline Stage A, holdout metrics only
+            "gates": {},                 # min_validation_success / min_holdout_acc / ...
+        },
+        "stage_b": {
+            "max_iterations": 10, "rollout_steps": 256, "shard_keep": 20,
+            "oracle_action_probability": [0.5, 0.0], "lr": 5e-4, "weight_decay": 0.0,
+            "epochs_per_iteration": 2, "batch_sequences": 4, "grad_clip": 10.0,
+            "gaze_weight": 1.0, "closure_weight": 1.0,
+            "eval_every": 1, "eval_episodes": 20, "gates": {},
+        },
+        "stage_c": {
+            "updates": 50, "rollout_length": 128, "ppo_epochs": 4, "minibatches": 4,
+            "clip_epsilon": 0.2, "gamma": 0.99, "gae_lambda": 0.95,
+            "entropy_coef": 0.01, "value_coef": 0.5, "max_grad_norm": 0.5,
+            "lr": 3e-4, "weight_decay": 0.0, "critic_warmup_updates": 5,
+            "freeze_patterns": [],       # globs on parameter names, frozen for
+            "freeze_sensing_steps": 0,   # the first N updates (0: never)
+            "auxiliary_bc_weight": [0.1, 0.0], "gaze_bc_weight": [0.1, 0.0],
+            "closure_weight": 1.0, "potential_coef": 0.0, "target_kl": None,
+            "eval_every": 5, "eval_episodes": 20, "gates": {},
+        },
+    },
 }
 
 MODE_COLUMNS = {
@@ -265,20 +303,31 @@ MODE_COLUMNS = {
     "distill": ["epoch", "train_loss", "val_loss", "distill_loss", "grad_norm", "lr", "peak_mem_mb"],
     "ga": ["generation", "gen_best", "gen_mean", "gen_std", "sigma"],
     "rl": ["rollouts", "reward_mean", "reward_max", "reward_min", "policy_loss", "entropy"],
+    # HierarchicalActiveVisiTraining.md: the A->B->C pipeline logs one row
+    # per epoch/iteration/update; eval columns fill in on eval steps.
+    "hrl": ["stage", "iteration", "train_loss", "actor_bc", "gaze_bc", "closure",
+            "holdout_acc", "value_loss", "ppo_loss", "entropy", "kl", "clip_frac",
+            "explained_var", "grad_norm", "lr", "val_return", "val_success",
+            "val_ep_len", "val_gaze_err", "correction_rate"],
 }
 MODES = tuple(MODE_COLUMNS)
 
+def _merge_into(base: dict, over: dict) -> dict:
+    """Recursive dict merge: nested sections (train.*, hrl.stage_*) fill in
+    per-key over the defaults instead of replacing the whole section, so a
+    config may set hrl.stage_c.lr without spelling out every stage key."""
+    for key, value in (over or {}).items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            _merge_into(base[key], value)
+        else:
+            base[key] = value
+    return base
+
 
 def merge_config(raw: dict) -> dict:
-    """Plain dict over DEFAULTS (one level deep); unknown keys are kept
-    (the agent adds its own knobs and reads them back in patches)."""
-    cfg = copy.deepcopy(DEFAULTS)
-    for key, value in (raw or {}).items():
-        if isinstance(value, dict) and isinstance(cfg.get(key), dict):
-            cfg[key].update(value)
-        else:
-            cfg[key] = value
-    return cfg
+    """Plain dict over DEFAULTS; unknown keys are kept (the agent adds its
+    own knobs and reads them back in patches)."""
+    return _merge_into(copy.deepcopy(DEFAULTS), raw or {})
 
 
 def _phase_blocks(phase: dict) -> list[tuple[int, int]]:
@@ -607,7 +656,12 @@ class Experiment:
 
     def __init__(self, cfg: dict, search: Sequence[Path], device: str):
         self.cfg, self.device = cfg, device
-        self.task, task_src = build(cfg["task"], search, BUILTIN_TASKS, seed=int(cfg["seed"]))
+        if cfg["mode"] == "hrl":
+            # The hrl pipeline builds its env/teacher/demo adapters itself
+            # (core/hrl); the engine only owns the model.
+            self.task, task_src = None, None
+        else:
+            self.task, task_src = build(cfg["task"], search, BUILTIN_TASKS, seed=int(cfg["seed"]))
         model, model_src = build(cfg["model"], search)
         if not isinstance(model, torch.nn.Module):
             raise TypeError(f"model.factory returned {type(model).__name__}, not a torch.nn.Module")
@@ -620,7 +674,7 @@ class Experiment:
             self.init_report = apply_init(model, cfg["init"], search, self.sources)
             print(self.init_report, flush=True)
         self.model = model.to(device)
-        self.val = to_device(self.task.val, device)
+        self.val = None if self.task is None else to_device(self.task.val, device)
 
     @property
     def n_params(self) -> int:
@@ -667,7 +721,11 @@ class Experiment:
     @torch.no_grad()
     def evaluate(self) -> tuple[float, dict]:
         """Validation loss + task metrics on the fixed val batch, in chunks
-        of train.eval_batch_size (metrics are chunk-size-weighted means)."""
+        of train.eval_batch_size (metrics are chunk-size-weighted means).
+        hrl mode has no task val batch; stages evaluate through
+        hrl.evaluate on the environment adapter instead."""
+        if self.cfg["mode"] == "hrl":
+            return 0.0, {}
         was_training = self.model.training
         self.model.eval()
         x, y = self.val
@@ -1061,11 +1119,12 @@ class Runner:
             for old in steps[:-keep]:
                 old.unlink(missing_ok=True)
 
-    def chunk_stop(self, opt: torch.optim.Optimizer) -> None:
+    def chunk_stop(self, opt: torch.optim.Optimizer, extra: dict | None = None) -> None:
         """Raise ChunkStop when the chunk budget is spent (modes call this
-        after logging each step; the snapshot lives in checkpoints/)."""
+        after logging each step; the snapshot lives in checkpoints/).
+        `extra` rides into the checkpoint (hrl stage-controller state)."""
         if self.chunk_limit and self.step >= self.chunk_limit:
-            self.checkpoint(opt=opt)
+            self.checkpoint(opt=opt, extra=extra)
             print(f"chunk stop at step {self.step} (budget {self.chunk_limit}); "
                   "resume to continue", flush=True)
             raise ChunkStop(self.step)
@@ -1414,6 +1473,31 @@ def load_teacher(cfg: dict, search: Sequence[Path], device: str) -> torch.nn.Mod
     return teacher
 
 
+def run_hrl(r: Runner) -> None:
+    """The three-stage active-agent pipeline (HierarchicalActiveVisiTraining.md).
+    Builds the env/teacher/demo adapters from the hrl config section and
+    hands control to hrl.controller; every stage logs through the same
+    Runner (metrics.csv rows, checkpoints, guards, chunk budget)."""
+    import hrl.controller
+
+    search = search_path(r.run_dir / "config.yaml")
+    hcfg = r.cfg["hrl"]
+    env, _ = build(hcfg["env"], search)
+    teacher = None
+    if (hcfg.get("teacher") or {}).get("factory"):
+        teacher, _ = build(hcfg["teacher"], search)
+    demo = None
+    if (hcfg.get("demo") or {}).get("factory"):
+        demo, _ = build(hcfg["demo"], search)
+    state = (r.resume_ckpt or {}).get("hrl")
+    try:
+        hrl.controller.run_pipeline(hcfg, r.model, env, demo, teacher, r, state=state)
+    finally:
+        close = getattr(env, "close", None)
+        if callable(close):
+            close()
+
+
 # ---------------------------------------------------------- entry points
 
 class Stopped(Exception):
@@ -1577,6 +1661,8 @@ def execute(config, mode: str | None = None, device: str | None = None,
             run_ga(r)
         elif cfg["mode"] == "rl":
             run_rl(r)
+        elif cfg["mode"] == "hrl":
+            run_hrl(r)
         elif cfg["train"].get("phases"):
             run_phases(r)
         else:
@@ -1612,6 +1698,93 @@ def execute(config, mode: str | None = None, device: str | None = None,
             signal.signal(signal.SIGTERM, old_handler)
 
 
+def _check_hrl(cfg: dict, config_path: Path, exp: Experiment) -> str:
+    """Dry run for mode hrl: build the env/teacher/demo adapters, run one
+    demonstration batch through forward_sequence (+ backward), and verify
+    the controller's gate config. Writes nothing. Live sims may set
+    `skip_in_check` on the adapter to avoid spawning renderers here."""
+    import hrl.adapters
+    import hrl.batch
+    import hrl.objectives
+    from hrl.stages import KNOWN_GATES
+
+    search = search_path(config_path)
+    hcfg = cfg["hrl"]
+    lines, warnings = [], []
+    env, _ = build(hcfg["env"], search)
+    try:
+        caps = hrl.adapters.capabilities_of(exp.model)
+        lines.append(f"env:     {hcfg['env']['factory']}  (num_envs {env.num_envs}, "
+                     f"max_episode_steps {env.max_episode_steps}, version {getattr(env, 'version', '?')})")
+        demo = teacher = None
+        if (hcfg.get("teacher") or {}).get("factory"):
+            teacher, _ = build(hcfg["teacher"], search)
+            lines.append(f"teacher: {hcfg['teacher']['factory']}  (version {getattr(teacher, 'version', '?')})")
+        if (hcfg.get("demo") or {}).get("factory"):
+            demo, _ = build(hcfg["demo"], search)
+
+        exp.model.train()
+        if demo is not None:
+            seq = next(iter(demo.sample_sequences(min(int(hcfg['stage_a']['batch_sequences']), 2), step=0)))
+            seq = seq.to(exp.device)
+            out = exp.model.forward_sequence(
+                seq.observations, seq.goals, actions=seq.actions,
+                initial_state=seq.initial_state, reset_mask=seq.reset_mask,
+                teacher_gaze=seq.teacher_gaze, teacher_mix=1.0, stochastic_gaze=False)
+            registry = hrl.objectives.default_registry()
+            terms = registry.terms_for(hcfg.get("objectives") or ["actor_bc"], caps, {}, "check")
+            loss, parts = hrl.objectives.weighted_total(
+                terms, progress=0.0, batch=seq, model_outputs=out, agent=exp.model, stage="a")
+            loss.backward()
+            exp.model.zero_grad(set_to_none=True)
+            rendered = "   ".join(f"{k} {v:.4g}" for k, v in parts.items())
+            lines.append(f"demo batch: T={seq.T} B={seq.B}   imitation: {rendered}")
+            if seq.teacher_actions is None:
+                warnings.append("demo source provides no teacher_actions -- Stage A has nothing to clone")
+            # Replay-agreement probe: evaluate_actions must reproduce a fresh
+            # act()'s log-prob on the same observations (plan 3.2 invariant 4).
+            with torch.no_grad():
+                probe = exp.model.act(seq.observations[0], None if seq.goals is None else seq.goals[0],
+                                      deterministic_gaze=True)
+                re_eval = exp.model.evaluate_actions(
+                    seq.observations[:1], None if seq.goals is None else seq.goals[:1],
+                    probe["action"].unsqueeze(0),
+                    initial_state=seq.initial_state,
+                    reset_mask=seq.reset_mask[:1], stochastic_gaze=False)
+                agree = torch.allclose(re_eval["action_log_prob"][0], probe["action_log_prob"],
+                                       atol=1e-5)
+            lines.append(f"replay log-prob agreement: {'ok' if agree else 'MISMATCH'}")
+            if not agree:
+                warnings.append("evaluate_actions() does not reproduce act() log-probs -- "
+                                "PPO ratios will be wrong")
+        elif not getattr(env, "skip_in_check", False):
+            ts = env.reset()
+            state = exp.model.initial_state(env.num_envs, device=exp.device) \
+                if caps["recurrent_state"] else hrl.adapters.NULL_STATE
+            with torch.no_grad():
+                out = exp.model.act(ts.observation.to(exp.device),
+                                    None if ts.goal is None else ts.goal.to(exp.device),
+                                    state=state, reset_mask=torch.ones(env.num_envs, dtype=torch.bool))
+            lines.append(f"live env step: observation {describe(ts.observation)} -> "
+                         f"action {tuple(out['action'].shape)} logits {tuple(out['action_logits'].shape)}")
+        if teacher is None:
+            warnings.append("no teacher: Stages A/B need hrl.demo or hrl.teacher; "
+                            "Stage C loses potential shaping and aux BC labels")
+        for name in (hcfg.get("stages") or ["a", "b", "c"]):
+            gates = (hcfg.get(f"stage_{name}") or {}).get("gates") or {}
+            unknown = set(gates) - KNOWN_GATES
+            if unknown:
+                warnings.append(f"stage_{name}: unknown gate(s) {sorted(unknown)}")
+            lines.append(f"stage_{name} gates: {gates or '(none -- auto_advance must be false)'}")
+        lines.append("capabilities: " + ", ".join(k for k, v in caps.items() if v))
+    finally:
+        close = getattr(env, "close", None)
+        if callable(close):
+            close()
+    lines += [f"WARNING: {w}" for w in warnings] or ["ok"]
+    return "\n".join(lines)
+
+
 def check(config, mode: str | None = None, device: str | None = None) -> str:
     """Dry run: build task + model, one val forward (+ one backward for
     gradient modes). Writes nothing. Raises on any contract violation;
@@ -1620,6 +1793,8 @@ def check(config, mode: str | None = None, device: str | None = None) -> str:
     cfg = load_config(config_path, mode, device)
     seed_everything(int(cfg["seed"]))
     exp = Experiment(cfg, search_path(config_path), pick_device(cfg["device"]))
+    if cfg["mode"] == "hrl":
+        return _check_hrl(cfg, config_path, exp)
     x, y = exp.val
     t0 = time.perf_counter()
     val_loss, metrics = exp.evaluate()

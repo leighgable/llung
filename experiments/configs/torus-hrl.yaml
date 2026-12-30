@@ -1,0 +1,124 @@
+# Three-stage training of the hierarchical active-vision agent on the torus
+# sequence maze (HierarchicalActiveVisiTraining.md). Stage A warms up on the
+# recorded oracle dataset; Stages B/C drive the live genesis sim.
+#
+#   python core/cli.py check configs/torus-hrl.yaml
+#   python core/cli.py launch configs/torus-hrl.yaml        (detached)
+#   python core/cli.py status torus-hrl
+#
+# Gates are EXAMPLE thresholds -- tune them per run (plan 8: thresholds are
+# experiment metadata). auto_advance: true requires every enabled stage to
+# declare gates; set auto_advance: false for fixed-budget research runs.
+
+seed: 0
+device: auto
+mode: hrl
+
+model:
+  factory: models/hierarchical_active_agent.py:HierarchicalActiveActorCritic
+  obs_channels: 3
+  num_actions: 9            # tasks/torus.py: 3 speeds x 3 turn rates
+  goal_dim: 8               # [one_hot(target_idx) x4, proprio x4]
+  d_model: 64
+  d_latent: 32
+  d_context: 16
+  d_agent: 64
+  num_cells: 16
+  d_readout: 8
+  num_mc_samples: 24
+  num_fixations: 4
+  num_sde_steps: 4
+  vision_span: [0.30, 0.30]
+  routing_radius: 0.25
+  max_gaze_delta: 0.35
+  persistent_field: true
+
+hrl:
+  env:
+    factory: tasks/torus.py:TorusLiveEnv
+    grid_size: 10
+    sequence: ABCB
+    wrong_tile_mode: reset
+    img_size: 64
+    num_envs: 2             # one genesis subprocess per env
+    max_episode_steps: 200
+    dt: 0.1
+    resample_every: 1       # fresh layout every episode
+  teacher:
+    factory: tasks/torus.py:TorusTeacher
+    grid_size: 10
+    sequence: ABCB
+    wrong_tile_mode: reset
+    num_fixations: 4
+  demo:
+    factory: tasks/torus.py:TorusOracleDemos
+    path: /run/media/leigh/MEDIA/torus_abcb_nav_32ep.pt
+    num_fixations: 4
+    sequence_length: 32      # bounds the closed-field horizon per chunk
+  objectives: [actor_bc, gaze_bc, closure]
+  stages: [a, b, c]
+  auto_advance: true
+
+  stage_a:
+    epochs: 30
+    batch_sequences: 4      # episodes per optimizer step (T up to 200)
+    lr: 1.0e-3
+    teacher_gaze_mix: [1.0, 0.0]   # decay teacher forcing by validation
+    gaze_weight: 1.0
+    closure_weight: 1.0
+    eval_every: 5
+    eval_episodes: 16
+    eval_live: true         # false = offline Stage A (holdout gates only; no sim)
+    gates:
+      min_holdout_acc: 0.5          # example: actor clones half the oracle actions
+      min_validation_success: 0.0
+
+  stage_b:
+    max_iterations: 20
+    rollout_steps: 256
+    shard_keep: 20
+    oracle_action_probability: [0.5, 0.0]
+    lr: 5.0e-4
+    epochs_per_iteration: 2
+    batch_sequences: 4
+    eval_every: 1
+    eval_episodes: 16
+    gates:
+      min_validation_success: 0.6   # example: learner closes 60% of episodes alone
+
+  stage_c:
+    updates: 100
+    rollout_length: 128
+    ppo_epochs: 4
+    minibatches: 4
+    clip_epsilon: 0.2
+    gamma: 0.99
+    gae_lambda: 0.95
+    entropy_coef: 0.01
+    value_coef: 0.5
+    max_grad_norm: 0.5
+    lr: 3.0e-4
+    critic_warmup_updates: 5
+    freeze_patterns:              # sensing stack frozen for the first updates
+      - fovea.*
+      - sde.*
+      - gaze_policy.*
+      - sensory_projection.*
+      - field_init
+    freeze_sensing_steps: 50
+    auxiliary_bc_weight: [0.1, 0.0]
+    gaze_bc_weight: [0.1, 0.0]
+    closure_weight: 1.0
+    potential_coef: 0.5           # Phi = -0.5 * BFS distance (reward adapter)
+    target_kl: null
+    eval_every: 10
+    eval_episodes: 16
+    gates:
+      min_improvement: 0.0        # example: non-worse than stage_b_best return
+
+monitor:
+  watch:
+    - {metric: val_success, goal: max, patience: 5, min_delta: 0.05}
+    - {metric: holdout_acc, goal: max, patience: 5, min_delta: 0.02}
+  spikes: [grad_norm]
+  show: [val_success, holdout_acc, correction_rate, explained_var]

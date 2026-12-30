@@ -59,6 +59,7 @@ class Mode(str, Enum):
     ga = "ga"
     rl = "rl"
     vpo = "vpo"
+    hrl = "hrl"  # three-stage active-agent pipeline (core/hrl, HierarchicalActiveVisiTraining.md)
 
 
 RunArg = Annotated[str, typer.Argument(help="Run id, run directory, or config.yaml path.")]
