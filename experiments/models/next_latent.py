@@ -5,6 +5,8 @@ import torch.nn.functional as F
 from scipy.spatial import Delaunay
 from torch import nn
 
+from engram import EngramZeroSlot
+
 """
     Based on "Next-Latent Prediction Transformers Learn Compact World Models" by
     J. Teoh, 2025.
@@ -112,6 +114,7 @@ class NextLatSimplicialHead(nn.Module):
         dt: float = 0.15,
         eprop_lr: float = 2e-4,
         kl_weight: float = 0.5,
+        d_mem: int = 256,
     ):
         super().__init__()
         self.k_latent = k_latent
@@ -119,6 +122,8 @@ class NextLatSimplicialHead(nn.Module):
         self.dt = dt
         self.eprop_lr = eprop_lr
         self.kl_weight = kl_weight
+        self.eprop_on = True
+        self.d_model = d_model
 
         self.register_buffer("B1", B1)
         self.register_buffer("B2", B2)
@@ -146,6 +151,7 @@ class NextLatSimplicialHead(nn.Module):
 
         # Lightweight slot demultiplexer: unpacks predicted h_hat into W subword slots
         self.slot_demux = nn.Linear(d_model, mux_width * d_model, bias=False)
+        self.engram_slot = EngramZeroSlot(d_model, d_mem=d_mem)
 
     def simplicial_encode(self, h_r: torch.Tensor, mux_act: torch.Tensor) -> torch.Tensor:
         u_r = F.gelu(self.encoder_in(torch.cat([h_r, mux_act], dim=-1)))
@@ -162,7 +168,7 @@ class NextLatSimplicialHead(nn.Module):
     def forward_train(
         self,
         h_loops: torch.Tensor,       # (B_tot, R, d_model) states across R reasoning loops
-        mux_embeds: torch.Tensor,    # (B_tot, d_model) multiplexed action embeddings
+        mux_embeds: torch.Tensor,    # (B_tot, [R,] d_model) multiplexed action embeddings
         lm_head: nn.Module,          # Shared Transformer unembedding head (d_model -> V)
         slot_weights: torch.Tensor = None,  # Optional (B_tot, W) MUX superposition weights
     ):
@@ -173,6 +179,10 @@ class NextLatSimplicialHead(nn.Module):
         B_tot, R, d_model = h_loops.shape
         W = self.mux_width
         device = h_loops.device
+        if R < 2:
+            zero = h_loops.sum() * 0.0
+            return zero, {"nextlat_pred_err": 0.0, "nextlat_kl": 0.0,
+                          "nextlat_D_norm": torch.linalg.matrix_norm(self.D, ord=2).item()}
 
         if slot_weights is None:
             slot_weights = torch.full((B_tot, W), 1.0 / W, device=device, dtype=torch.float32)
@@ -182,6 +192,11 @@ class NextLatSimplicialHead(nn.Module):
         with torch.amp.autocast("cuda", enabled=False):
             h_f32 = h_loops.float()
             act_f32 = mux_embeds.float()
+            if act_f32.ndim not in (2, 3):
+                raise ValueError(f"mux_embeds must be (B,D) or (B,R,D), got {tuple(act_f32.shape)}")
+            if act_f32.ndim == 3 and act_f32.shape[:2] != (B_tot, R):
+                raise ValueError(f"mux_embeds must align with h_loops (B,R): "
+                                 f"{tuple(act_f32.shape)} vs {tuple(h_f32.shape)}")
 
             z_r = torch.zeros(B_tot, self.k_latent, device=device, dtype=torch.float32)
             elig_trace = torch.zeros(B_tot, self.k_latent, self.k_latent, device=device, dtype=torch.float32)
@@ -190,24 +205,33 @@ class NextLatSimplicialHead(nn.Module):
             total_kl_loss = 0.0
 
             for r in range(R - 1):
-                z_enc = self.simplicial_encode(h_f32[:, r], act_f32)
+                # condition transition r -> r+1 on incoming MUX step r+1
+                # with stop-grad on target action
+                if act_f32.ndim == 3:
+                    act_step = act_f32[:, r + 1].detach()
+                else:  # legacy fixed-action fallback
+                    act_step = act_f32.detach()
+                z_enc = self.simplicial_encode(h_f32[:, r], act_step)
                 g_z = self.grad_U(z_r)
 
-                # Full-covariance anisotropic drift step across loop depth
-                z_next = z_r + self.dt * (-(g_z @ self.D.T) + z_enc)
+                # E-prop mutates the buffer after this forward. Autograd must
+                # retain the transition's own snapshot, not aliased self.D.
+                D_local = self.D.detach().clone()
+                z_next = z_r + self.dt * (-(g_z @ D_local.T) + z_enc)
                 h_hat_next = self.readout(z_next)
                 h_target = h_f32[:, r + 1].detach()
 
                 # latent state trajectory loss
-                total_latent_loss = total_latent_loss + F.smooth_l1_loss(h_hat_next, h_target)
+                l1_step = F.smooth_l1_loss(h_hat_next, h_target)
+                total_latent_loss = total_latent_loss + l1_step
 
                 # multi-slot demultiplexed KL self-distillation
                 # unpack both predicted and target latents into (B_tot, W, d_model)
+                # Anchor target logits directly to h_target (prevents slot_demux collapse)
                 pred_slots = self.slot_demux(h_hat_next).view(B_tot, W, d_model)
                 with torch.no_grad():
-                    targ_slots = self.slot_demux(h_target).view(B_tot, W, d_model)
-                    targ_logits = lm_head(targ_slots.to(h_loops.dtype)).float()
-                    targ_probs = F.softmax(targ_logits, dim=-1)  # (B_tot, W, V)
+                    targ_logits = lm_head(h_target.to(h_loops.dtype)).float()
+                    targ_probs = F.softmax(targ_logits, dim=-1).unsqueeze(1).expand(B_tot, W, -1)
 
                 pred_logits = lm_head(pred_slots.to(h_loops.dtype)).float()
                 pred_log_probs = F.log_softmax(pred_logits, dim=-1)
@@ -217,30 +241,55 @@ class NextLatSimplicialHead(nn.Module):
                 weighted_kl = (slot_kl * slot_weights).sum(dim=-1).mean()
                 total_kl_loss = total_kl_loss + weighted_kl
 
-                # online e-prop update for drift matrix D
-                with torch.no_grad():
-                    decay = 1.0 - self.dt * torch.diagonal(self.D).unsqueeze(0).unsqueeze(-1)
-                    elig_trace = decay.clamp(0.0, 0.99) * elig_trace - self.dt * g_z.unsqueeze(1)
+                # online e-prop update for drift matrix D. Dry/eval calls
+                # must not mutate it, or chunk/resume trajectories diverge.
+                if torch.is_grad_enabled() and self.eprop_on:
+                    with torch.no_grad():
+                        decay = 1.0 - self.dt * torch.diagonal(self.D).unsqueeze(0).unsqueeze(-1)
+                        elig_trace = decay.clamp(0.0, 0.99) * elig_trace - self.dt * g_z.unsqueeze(1)
 
-                    # backproject multi-slot vocabulary error through lm_head & slot_demux
-                    prob_diff = (F.softmax(pred_logits, dim=-1) - targ_probs) * slot_weights.unsqueeze(-1)
-                    slot_h_err = (prob_diff @ lm_head.weight.float()).reshape(B_tot, W * d_model)
-                    demux_vocab_err = slot_h_err @ self.slot_demux.weight.float()
+                        # backproject multi-slot vocabulary error through lm_head & slot_demux
+                        prob_diff = (F.softmax(pred_logits, dim=-1) - targ_probs) * slot_weights.unsqueeze(-1)
+                        slot_h_err = (prob_diff @ lm_head.weight.float()).reshape(B_tot, W * d_model)
+                        demux_vocab_err = slot_h_err @ self.slot_demux.weight.float()
 
-                    h_err = ((h_hat_next - h_target) + self.kl_weight * demux_vocab_err) / B_tot
-                    L_signal = h_err @ self.readout.weight  # (B_tot, K)
+                        h_err = ((h_hat_next - h_target) + self.kl_weight * demux_vocab_err) / B_tot
+                        L_signal = h_err @ self.readout.weight  # (B_tot, K)
 
-                    delta_D = -self.eprop_lr * torch.einsum("bi,bij->ij", L_signal, elig_trace)
-                    self.D.add_(0.5 * (delta_D + delta_D.T))
+                        delta_D = -self.eprop_lr * torch.einsum("bi,bij->ij", L_signal, elig_trace)
+                        self.D.add_(0.5 * (delta_D + delta_D.T))
 
-                    spec_norm = torch.linalg.matrix_norm(self.D, ord=2)
-                    if spec_norm > 1.2:
-                        self.D.mul_(1.2 / spec_norm)
+                        spec_norm = torch.linalg.matrix_norm(self.D, ord=2)
+                        if spec_norm > 1.2:
+                            self.D.mul_(1.2 / spec_norm)
 
                 z_r = z_next.detach()
                 elig_trace = elig_trace.detach()
 
-        return (total_latent_loss + self.kl_weight * total_kl_loss) / (R - 1)
+        denom = max(R - 1, 1)
+        loss = (total_latent_loss + self.kl_weight * total_kl_loss) / denom
+        metrics = {
+            "nextlat_pred_err": float((total_latent_loss / denom).detach()),
+            "nextlat_kl": float((total_kl_loss / denom).detach()),
+            "nextlat_D_norm": torch.linalg.matrix_norm(self.D, ord=2).item(),
+        }
+        return loss, metrics
+
+    def forward(
+        self,
+        h_loops: torch.Tensor,
+        mux_embeds: torch.Tensor,
+        lm_head: nn.Module,
+        slot_weights: torch.Tensor | None = None,
+        return_metrics: bool = False,
+    ):
+        loss, metrics = self.forward_train(
+            h_loops=h_loops,
+            mux_embeds=mux_embeds,
+            lm_head=lm_head,
+            slot_weights=slot_weights,
+        )
+        return (loss, metrics) if return_metrics else loss
 
     @torch.no_grad()
     def step_and_check_halt(
@@ -259,7 +308,7 @@ class NextLatSimplicialHead(nn.Module):
             act_f32 = mux_embeds.float()
 
             if z_r is None:
-                z_r = torch.zeros(h_f32.shape, self.k_latent, device=h_r.device, dtype=torch.float32)
+                z_r = torch.zeros(h_f32.shape[0], self.k_latent, device=h_r.device, dtype=torch.float32)
 
             z_enc = self.simplicial_encode(h_f32, act_f32)
             g_z = self.grad_U(z_r)

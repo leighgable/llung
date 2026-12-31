@@ -504,7 +504,9 @@ class LatentLM(nn.Module):
     # teacher forcing
     def forward_continuous(self, q_ids: torch.Tensor, answer_ids: torch.Tensor, use_cache: bool = True,
                            n_latents: int | None = None, bptt: int | None = None, return_sources: bool = False,
-                           return_mux_logits: bool = False, mux_tau: float = 1.0):
+                           return_mux_logits: bool = False, mux_tau: float = 1.0,
+                           return_ntp: bool = False, append_eot: bool = True,
+                           engram_mem: torch.Tensor | None = None):
         """Run the latent loop. q_ids: [B, Lq] should END with <bot>.
         answer_ids: [B, La] discrete answer tokens.
         Returns latents [B, K, D], answer_logits [B, La, V], h_answer [B, D].
@@ -529,6 +531,15 @@ class LatentLM(nn.Module):
         so gradients flow as before, and prefix sliding masks the middle.
         Identical results to use_cache=False (re-running the trunk on the whole
         sequence for every latent), at a fraction of the cost.
+
+        NTP: ``return_ntp=True`` returns ``(prompt_hidden, answer_hidden,
+        latents)`` without materializing vocabulary logits. ``append_eot=False``
+        joins the continuation directly to the latent boundary for raw-text
+        next-token training; the default True preserves the MUX format.
+
+        ENGRAM: when a NextLat head installed ``engram_slot`` on the core, it
+        transforms ``q_emb`` immediately after token lookup, once at k=0.
+        Recurrent latent tokens and the answer pass never re-apply it.
         """
         K = int(n_latents if n_latents is not None else self.cfg.n_latents)
         if K < 1:
@@ -538,14 +549,17 @@ class LatentLM(nn.Module):
             raise ValueError("truncated BPTT is defined on the KV-cache path (use_cache=True)")
         P = self.prefix_length(q_ids)
         q_emb = self.tok_emb(q_ids)
-        tail = torch.cat([self._eot(q_ids), self.tok_emb(answer_ids)[:, :-1]], dim=1)
+        if getattr(self, "engram_slot", None) is not None:
+            q_emb = self.engram_slot(q_emb, engram_mem)  # k=0, once per loop
+        answer_tail = self.tok_emb(answer_ids)[:, :-1]
+        tail = torch.cat([self._eot(q_ids), answer_tail], dim=1) if append_eot else answer_tail
         latents, sources = [], []
         z_nl = None  # NextLat cortical state for predictive injection
         if use_cache:
             from transformers import DynamicCache
 
             cache = DynamicCache()
-            h = self.trunk(q_emb, P, cache)
+            h_prompt = h = self.trunk(q_emb, P, cache)
             grad_on = torch.is_grad_enabled()
             for k in range(K):                             # the loop: same trunk,
                 with torch.set_grad_enabled(grad_on and k >= first_grad):  # LOOP: truncation
@@ -566,8 +580,11 @@ class LatentLM(nn.Module):
             h = self.trunk(torch.cat([x.unsqueeze(1), tail], dim=1), P, cache)
         else:
             embeds = q_emb
+            h_prompt = None
             for k in range(K):                             # the loop: same trunk,
                 h = self.trunk(embeds, P)                  # recurrently applied
+                if k == 0:
+                    h_prompt = h
                 sources.append(h[:, -1])
                 x = self.to_latent(h[:, -1])               # new latent token
                 if self.nextlat_inject is not None:        # predictive residual injection
@@ -582,8 +599,10 @@ class LatentLM(nn.Module):
                 embeds = torch.cat([embeds, x.unsqueeze(1)], dim=1)   # feed back
             h = self.trunk(torch.cat([embeds, tail], dim=1), P)
         h_ans = h[:, -answer_ids.shape[1]:]            # positions predicting answer
-        answer_logits = self.lm_head(h_ans)
         stacked_latents = torch.stack(latents, dim=1)
+        if return_ntp:
+            return h_prompt, h_ans, stacked_latents
+        answer_logits = self.lm_head(h_ans)
         # Return based on flags (keep backward compatibility)
         if return_sources and return_mux_logits:
             # Weight-tied projection for distillation: latents [B, K, D] -> logits [B, K, V]
@@ -595,6 +614,26 @@ class LatentLM(nn.Module):
             mux_logits = F.linear(stacked_latents, self.tok_emb.weight) / mux_tau
             return stacked_latents, answer_logits, h_ans[:, 0], mux_logits
         return stacked_latents, answer_logits, h_ans[:, 0]
+
+    def forward_ntp(self, ids: torch.Tensor, prefix: int,
+                    n_latents: int | None = None, bptt: int | None = None,
+                    engram_mem: torch.Tensor | None = None):
+        """Raw-window NTP through the latent loop, without an inserted EOT.
+
+        ``ids`` includes the final target token. The first ``prefix`` tokens
+        form the prompt; the rest are teacher-forced after K latent steps.
+        Returns prompt hidden states, continuation hidden states, and latents.
+        Drop ``prompt_hidden[:, -1]`` and concatenate the first two outputs to
+        obtain one hidden state for every target in ``ids[:, 1:]`` (the looped
+        boundary predicts the first continuation token, so it is not duplicated).
+        """
+        p = int(prefix)
+        if ids.ndim != 2 or not 1 <= p < ids.shape[1]:
+            raise ValueError(f"NTP prefix must be in [1, ids length); got {p} for {tuple(ids.shape)}")
+        return self.forward_continuous(
+            ids[:, :p], ids[:, p:], n_latents=n_latents, bptt=bptt,
+            return_ntp=True, append_eot=False, engram_mem=engram_mem,
+        )
 
     def forward_discrete(self, q_ids: torch.Tensor, trace_ids: torch.Tensor,
                          answer_ids: torch.Tensor):
@@ -696,7 +735,8 @@ class LatentLM(nn.Module):
 
     # ---- inference --------------------------------------------------------- #
     @torch.no_grad()
-    def generate(self, q_ids: torch.Tensor, max_new_tokens: int, cache=None, n_latents: int | None = None) -> torch.Tensor:
+    def generate(self, q_ids: torch.Tensor, max_new_tokens: int, cache=None,
+                 n_latents: int | None = None, engram_mem: torch.Tensor | None = None) -> torch.Tensor:
         """Greedy: K latent steps, <eot>, then answer tokens, all incremental.
         LOOP: ``n_latents`` = K (default cfg.n_latents) -- with stochastic-depth
         training, more steps at test time can buy accuracy.
@@ -716,7 +756,10 @@ class LatentLM(nn.Module):
                 from transformers import DynamicCache
 
                 cache = DynamicCache()
-        h = self.trunk(self.tok_emb(q_ids), P, cache)
+        q_emb = self.tok_emb(q_ids)
+        if getattr(self, "engram_slot", None) is not None:
+            q_emb = self.engram_slot(q_emb, engram_mem)  # k=0, once per generation
+        h = self.trunk(q_emb, P, cache)
         K = int(n_latents if n_latents is not None else self.cfg.n_latents)
         z_r = None  # NextLat cortical state (early halting + predictive injection)
         for k in range(K):

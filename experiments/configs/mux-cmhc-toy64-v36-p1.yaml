@@ -28,7 +28,12 @@ model:
   gamma_ramp: 150
   global_loss: relative
   loop_sampler: fixed
+  loop_mean: 4
   loop_bptt: 4
+  # Recurrent raw-window NTP: enable and set loop_sampler: poisson for
+  # stochastic depth. ntp_prefix=64 matches the toy task's prompt length.
+  ntp_loop: false
+  ntp_prefix: 64
   mux_normalize: true
   mux_temperature: 0.2
   step_emb_scale: 0.02

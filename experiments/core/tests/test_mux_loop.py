@@ -16,11 +16,13 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS.parent))
 EXPERIMENTS = TESTS.parent.parent
 sys.path.insert(0, str(EXPERIMENTS))
+sys.path.insert(0, str(EXPERIMENTS / "models"))
 
 import codetok  # noqa: E402
 from conftest import write_config  # noqa: E402
@@ -202,6 +204,143 @@ def test_check_passes(tmp_path):
     report = train.check(write_config(tmp_path / "chk", _config(tmp_path)))
     assert "ok" in report, report
     assert "train step [jepa k=2]:" in report
+
+
+def test_ntp_stochastic_depth_run(tmp_path):
+    cfg = _config(tmp_path)
+    phases = [{"name": "ntp", "steps": 8, "lr": 0.005}]
+    cfg["train"]["phases"] = phases
+    cfg["task"]["phases"] = phases
+    cfg["model"].update({
+        "ntp_loop": True,
+        "ntp_prefix": 8,
+        "loop_sampler": "uniform",
+        "loop_min": 1,
+        "loop_max": 4,
+        "loop_bptt": 2,
+        "n_latents": 3,
+    })
+    run_dir = tmp_path / "stochastic_ntp"
+    config = write_config(run_dir, cfg)
+    assert train.execute(config) == 0, (run_dir / "FAILED").read_text()
+    rows = _rows(run_dir)
+    assert {r["phase"] for r in rows} == {"ntp"}
+    assert {r["K"] for r in rows} == {"0"}, "the curriculum stays flat; the model samples depth"
+    depths = [int(float(r["train_loops"])) for r in rows]
+    assert set(depths) <= {1, 2, 3, 4} and len(set(depths)) > 1
+    assert {r["val_loops"] for r in rows} == {"3.0"}, "validation uses fixed n_latents"
+    assert all(float(r["train_H_latent"]) >= 0 for r in rows)
+
+    # Depth draws come from torch RNG: a resumed process must continue the
+    # same sampler stream, not restart it or consume a draw in its dry call.
+    chunked = tmp_path / "stochastic_ntp_chunked"
+    cfg["train"]["chunk_steps"] = 3
+    config = write_config(chunked, cfg)
+    assert train.execute(config) == 2
+    for _ in range(3):
+        if train.execute(config, resume=True) == 0:
+            break
+    assert (chunked / "DONE").exists()
+    assert _strip(_rows(chunked)) == _strip(rows)
+
+
+def test_nextlat_action_embeddings_match_mux_targets(tmp_path):
+    from transformer import chunk_spans, mux_targets, positional_weights
+
+    cfg = _config(tmp_path)
+    cfg["model"]["gamma"] = 0.0  # must not affect positional action weights
+    cfg["model"]["rho"] = 0.65
+    config = write_config(tmp_path / "actions", cfg)
+    model, _ = train.build(cfg["model"], train.search_path(config))
+    trace = torch.randint(3, 2000, (2, 10))
+    matching, matching_mask, _ = chunk_spans(trace, 3, model.core.cfg.max_span, model.core.pad_id)
+    stale, stale_mask, _ = chunk_spans(trace, 2, model.core.cfg.max_span, model.core.pad_id)
+    batches = [
+        {"trace": trace},
+        {"trace": trace, "spans": matching, "span_mask": matching_mask},
+        {"trace": trace, "spans": stale, "span_mask": stale_mask},
+    ]
+    expected_spans, expected_mask, _ = chunk_spans(
+        trace, 3, model.core.cfg.max_span, model.core.pad_id)
+    targets = mux_targets(expected_spans, expected_mask, model.core.cfg)
+    expected = targets @ model.core.tok_emb.weight
+    expected_slot_w = positional_weights(
+        model.core.cfg.weighting, model.h["nextlat"]["mux_width"], model.core.cfg.rho,
+        model.core.cfg.lam, model.core.cfg.rotary_base).unsqueeze(0).expand(2, -1)
+    for batch in batches:
+        actual, slot_w = model._build_mux_action_embeds(batch, 3)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(slot_w, expected_slot_w)
+
+
+def test_ntp_nextlat_observer_then_core_ramp(tmp_path):
+    cfg = _config(tmp_path)
+    cfg["model"].update({
+        "ntp_loop": True, "ntp_prefix": 8,
+        "loop_sampler": "fixed", "n_latents": 2,
+    })
+    cfg["model"]["heads"]["nextlat"].update({
+        "ntp": True, "observer_frac": 0.2, "ramp_frac": 0.3,
+        "eprop_warmup_lr": 0.0,
+    })
+    config = write_config(tmp_path / "nextlat_warmup", cfg)
+    model, _ = train.build(cfg["model"], train.search_path(config))
+    assert model.core.engram_slot is model.nextlat_head.engram_slot
+    model.train()
+    ids = torch.randint(3, 2000, (2, 25))
+    seen_requires_grad = []
+    original_forward = model.nextlat_head.forward
+
+    def record_forward(*args, **kwargs):
+        seen_requires_grad.append(kwargs["h_loops"].requires_grad)
+        return original_forward(*args, **kwargs)
+
+    model.nextlat_head.forward = record_forward
+    before_D = model.nextlat_head.D.clone()
+    model.set_loop_context(phase="ntp", k=0, block=0, block_steps=10)
+    loss, parts = model.training_loss(ids, ids[:, 1:])
+    assert parts["nextlat_observer"] == 1.0
+    assert parts["nextlat_w"] == pytest.approx(0.1)
+    assert seen_requires_grad[-1] is False
+    loss.backward()
+    assert model.nextlat_head.encoder_in.weight.grad is not None
+    assert torch.equal(model.nextlat_head.D, before_D), "observer D warmup is disabled"
+
+    model.zero_grad(set_to_none=True)
+    model.set_loop_context(phase="ntp", k=0, block=2, block_steps=10)
+    loss, parts = model.training_loss(ids, ids[:, 1:])
+    assert parts["nextlat_observer"] == 0.0
+    assert parts["nextlat_w"] == pytest.approx(0.1 / 3.0)
+    assert seen_requires_grad[-1] is True
+    assert model.nextlat_head.eprop_lr == pytest.approx(2e-4)
+    loss.backward()
+
+    model.set_loop_context(phase="ntp", k=0, block=4, block_steps=10)
+    weight, observer = model._ntp_nextlat_policy()
+    assert weight == pytest.approx(0.1) and observer is False
+
+
+def test_ntp_nextlat_warmup_run_uses_phase_progress(tmp_path):
+    cfg = _config(tmp_path)
+    phases = [{"name": "ntp", "steps": 6, "lr": 0.005}]
+    cfg["train"]["phases"] = phases
+    cfg["task"]["phases"] = phases
+    cfg["model"].update({
+        "ntp_loop": True, "ntp_prefix": 8,
+        "loop_sampler": "fixed", "n_latents": 2,
+    })
+    cfg["model"]["heads"]["nextlat"].update({
+        "ntp": True, "observer_frac": 1 / 3, "ramp_frac": 1 / 3,
+        "eprop_warmup_lr": 0.0,
+    })
+    run_dir = tmp_path / "nextlat_warmup_run"
+    assert train.execute(write_config(run_dir, cfg)) == 0, (run_dir / "FAILED").read_text()
+    rows = _rows(run_dir)
+    assert [float(r["train_nextlat_observer"]) for r in rows] == [1, 1, 0, 0, 0, 0]
+    assert [float(r["train_nextlat_w"]) for r in rows] == pytest.approx(
+        [0.1, 0.1, 0.05, 0.1, 0.1, 0.1])
+    assert all(float(r["train_nextlat_loss"]) >= 0 for r in rows)
+    assert rows[0]["train_nextlat_D_norm"] == rows[1]["train_nextlat_D_norm"]
 
 
 def test_chunked_run_matches_uninterrupted(tmp_path):

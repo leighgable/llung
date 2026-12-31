@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 import torch
+import torch.nn.functional as F
 from hypothesis import given, settings, strategies as st
 
 MODELS = Path(__file__).resolve().parents[1]
@@ -68,6 +69,27 @@ def test_fixed_sampler_and_eval_mode_use_n_latents():
     assert {T.sample_loops(T.Cfg(**TINY)) for _ in range(20)} == {4}
     with pytest.raises(ValueError, match="unknown loop_sampler"):
         T.sample_loops(T.Cfg(**TINY, loop_sampler="nope"))
+
+
+def test_forward_ntp_keeps_every_target_and_trains_the_loop():
+    m = model()
+    ids = torch.randint(3, 97, (2, 13))
+    h_prompt, h_answer, latents = m.forward_ntp(ids, prefix=5, n_latents=3, bptt=2)
+    assert h_prompt.shape == (2, 5, 32)
+    assert h_answer.shape == (2, 8, 32)
+    assert latents.shape == (2, 3, 32)
+    h = torch.cat([h_prompt[:, :-1], h_answer], dim=1)
+    assert h.shape == (2, 12, 32)  # exactly ids[:, 1:].shape
+    loss = F.cross_entropy(m.lm_head(h).reshape(-1, 97), ids[:, 1:].reshape(-1))
+    loss.backward()
+    assert m.feedback.proj.weight.grad.abs().sum() > 0
+    assert m.step_emb.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("prefix", [0, -1, 13, 14])
+def test_forward_ntp_rejects_a_bad_prefix(prefix):
+    with pytest.raises(ValueError, match="NTP prefix"):
+        model().forward_ntp(torch.randint(3, 97, (2, 13)), prefix=prefix)
 
 
 # ----------------------------------------------------------- chunk_spans

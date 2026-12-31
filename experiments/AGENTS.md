@@ -57,9 +57,25 @@ python core/cli.py stop  <run>
   names are the **metrics.csv column names** (`train_H_latent`, not
   `H_latent`). Trips land in FAILED under the abort name.
 - `train.chunk_steps` + `cli.py launch` = runs that survive watchdogs.
-- Phase `ntp` = plain NTP (heads untouched); phase `jepa` = the v35
-  composite; phase `distill` = composite minus JEPA. Head knobs live in
-  `model.heads.*`; rig knobs in `model.loop.*` (defaults = v35).
+- Phase `ntp` = window NTP (JEPA untouched; NextLat opt-in below); phase
+  `jepa` = the v35 composite; phase `distill` = composite minus JEPA. Head
+  knobs live in `model.heads.*`; rig knobs in `model.loop.*` (defaults = v35).
+- Stochastic-depth NTP: set `model.ntp_loop: true` and use the existing
+  `model.loop_sampler` / `loop_mean` / `loop_min` / `loop_max` / `loop_bptt`.
+  `model.ntp_prefix` sets the raw-window prompt length (default: half);
+  `model.n_latents` fixes validation depth. The engine's phase `K` stays 0;
+  actual depth is in `train_loops` and `val_loops`. Example: `ntp_loop: true`,
+  `ntp_prefix: 384`, `loop_sampler: poisson`, `loop_mean: 4`, `loop_bptt: 4`.
+- NextLat NTP warmup: `heads.nextlat: {ntp: true, w: 0.1, observer_frac: 0.05,
+  ramp_frac: 0.10, eprop_warmup_lr: 0.0}`. Observer steps train the head on
+  detached latents with warm D LR (0 disables updates); later steps undetach
+  and linearly ramp `w` to target. Requires `train.phases` for warmup progress;
+  inspect `train_nextlat_observer`, `train_nextlat_w`, and `train_nextlat_D_norm`.
+- Engram placeholder: `heads.nextlat.d_mem` (default 256) reserves
+  `EngramZeroSlot.mem_proj/gate_scale`; the head shares the slot with core.
+  Core applies it immediately after prompt token embedding, exactly once at
+  k=0 in continuous NTP/MUX and generation. Zero memory + zero gate = exact
+  identity; recurrent latent and answer tokens never re-apply it.
 
 ## Discipline that keeps you out of loops
 
