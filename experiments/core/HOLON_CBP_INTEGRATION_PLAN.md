@@ -1,0 +1,463 @@
+# Architecture-agnostic HOLON + continual backprop integration
+
+Status: draft implementation plan. No training behavior changes are implied by
+this document.
+
+## Goal and non-goals
+
+Add two opt-in capabilities to the existing `core/train.py` engine:
+
+1. Route disjoint, glob-selected portions of any `nn.Module` to HOLON while
+   the remaining parameters stay on AdamW/Adam/SGD.
+2. Run contribution-utility continual backpropagation (CBP) on model-declared
+   feed-forward units, with optimizer-state repair, metrics, exact resume, and
+   no architecture tests in core.
+
+The first integration uses HOLON's **zero-hook iterable-parameter mode**. Full
+module-mode KFAC is deferred: passing the whole model to `HOLON(model)` would
+attach hooks and internal AdamW routing outside the engine's explicit ownership
+rules. The public full-mode optimizer remains available for direct use.
+
+Non-goals for the first patch:
+
+- No cmHC-, MUX-, transformer-, or layer-name conditionals in core.
+- No inference of `up/gate/down` relationships from module names.
+- No CBP for attention matrices, embeddings, convolutions, or arbitrary neuron
+  dimensions; the initial CBP protocol covers ordinary and gated linear MLPs.
+- No in-place conversion of the completed `mux-cmhc-250m` run. Experiments warm
+  start from its weights in new run directories with fresh optimizer/CBP state.
+
+## Current constraints found in the tree
+
+- `train.make_optimizer()` returns one torch optimizer. `run_pretrain()`,
+  `run_phases()`, and `run_rl()` each call `zero_grad()`, global gradient
+  clipping, and one `step()`.
+- `train.param_groups` already provides first-match-wins name globs, per-group
+  `weight_decay` and `lr_mult`, a required catch-all, and construction-time
+  validation. Extend this mechanism rather than adding a second router.
+- `Runner.checkpoint()` stores one `optimizer` payload. `chunk_stop()` uses the
+  same path, so an optimizer-like composition can preserve the checkpoint API.
+- Model `save_aux()`/`load_aux()` is for model-side state. CBP utility, ages,
+  fractional replacement counters, and totals are trainer-side state and need a
+  separate versioned payload.
+- `train_part_names()` performs a train-mode, no-grad dry call in every process.
+  The CBP sketch currently checks only `module.training`; used unchanged, that
+  dry call would incorrectly advance utility and age. Hooks must also require
+  `torch.is_grad_enabled()`.
+- The usage sketch has undefined imports/functions and uses `Holon` although the
+  implementation exports `HOLON`. Treat both sketches as algorithm references,
+  not importable trainer modules.
+- The latest run is `~/.local/share/llung/runs/mux-cmhc-250m` (20,874,852
+  parameters; “250m” is its token budget). Its four trunk MLPs are
+  `core.blocks.{0..3}.ff`: `ff.0` is the up projection and `ff.2` is the GELU
+  down projection. This topology belongs in a `MuxLoop` adapter, never in core.
+
+## Design
+
+### 1. One optimizer-like training stack
+
+Add `experiments/core/optimization.py` with an `OptimizerStack` that implements
+the small optimizer protocol the engine already uses:
+
+- `param_groups`: a stable, flattened view over all owned optimizers, so the
+  existing epoch and per-block LR scheduling loops remain unchanged.
+- `zero_grad(set_to_none=True)`: delegate to every optimizer.
+- `step()`: call every optimizer once, then call CBP once. This ordering makes
+  recycling impossible before gradient clipping or between microbatches.
+- `state_dict()` / `load_state_dict()`: save a versioned named optimizer list,
+  routing fingerprint, and optional CBP state.
+- `metrics()`: return post-step CBP counters and per-algorithm LR diagnostics.
+- `reset_parameter_indices()`: repair only the optimizer that owns a parameter.
+- `close()`: remove CBP hooks and call `HOLON.close()` where applicable.
+
+Keep the legacy fast path exact: without HOLON, mixed routing, or CBP,
+`make_optimizer()` returns the same torch optimizer type and state schema as
+today. Construct `OptimizerStack` only when a new feature needs it. Existing
+configs and old resume files therefore retain their behavior.
+
+All optimizers are stepped before CBP. Gradient clipping remains one global
+call over `model.parameters()`, not one clip per optimizer.
+
+### 2. Extend parameter routing, preserving old configs
+
+Allow an optional `optimizer` and `options` on each `train.param_groups` rule:
+
+```yaml
+train:
+  optimizer: adamw                 # fallback algorithm, as today
+  param_groups:
+    - match: "core.blocks.*.ff.*.weight"
+      optimizer: holon
+      weight_decay: 0.01
+      lr_mult: 1.0
+      options:
+        momentum: 0.95
+        hypergrad_lr: 0.06
+        use_kfac: false
+    - match: "*"
+      optimizer: adamw             # may be omitted; inherits train.optimizer
+      weight_decay: 0.01
+      lr_mult: 1.0
+```
+
+Rules remain first-match-wins and are evaluated once at construction. Build one
+named optimizer per rule that selects an algorithm; empty rules, uncovered
+parameters, duplicate ownership, unknown algorithms/options, and unknown keys
+fail loudly. A tied parameter appears once, following `named_parameters()`'s
+existing de-duplication.
+
+`train.lr`, phase LR, warmup, cosine schedule, and each rule's `lr_mult` retain
+their current meanings for every algorithm. Do not allow `options.lr` or
+`options.weight_decay`; those values must come from the scheduled group fields
+so there is only one LR/decay authority.
+
+For `optimizer: holon` without `param_groups`, preserve the simple whole-model
+zero-hook form. For mixed mode, instantiate `HOLON` with the selected parameter
+groups, never with the whole module. Initially reject `use_kfac: true` in the
+engine integration instead of silently disabling it.
+
+The ownership map `id(parameter) -> optimizer` is also used by CBP state repair.
+This matters for the target model: HOLON owns MLP weights while AdamW owns MLP
+biases and everything else, including embeddings, tied head, norms, cmHC gates,
+feedback, and NextLat.
+
+### 3. Model-declared CBP units
+
+Add `experiments/core/continual_backprop.py`, generalized from
+`models/cbp_holon.py`. Core consumes a small topology protocol; it does not
+know how any model is named.
+
+A model opting into CBP implements:
+
+```python
+def continual_backprop_units(self):
+    return [
+        {
+            "name": "block_0.ff",
+            "in": (self.block_0.ff[0],),       # or (up, gate)
+            "out": self.block_0.ff[2],
+        },
+        # ...
+    ]
+```
+
+Core normalizes each entry into a `CBPUnit`. Validation at `check()` and run
+start requires:
+
+- unique, nonempty unit names;
+- one or two incoming `nn.Linear` modules and one outgoing `nn.Linear`;
+- every incoming `out_features == out.in_features`;
+- compatible devices and no shared/aliased parameters within or across managed
+  units;
+- trainable incoming/outgoing weights for every selected unit;
+- every configured include/exclude glob to match at least one advertised unit.
+
+CBP enabled on a model without the hook is a config error. An empty selection
+is also an error. Unselected advertised units receive no hooks.
+
+This protocol supports standard `(up, down)` and gated `(up, gate, down)` MLPs
+while leaving architecture-specific discovery in the model plug-in. It also
+makes partial-model experiments a config-only `include`/`exclude` operation.
+
+### 4. Generic CBP mechanics
+
+`ContinualBackprop` owns one record per selected unit:
+
+- `utility[d_ff]`: EMA of `mean(abs(post_activation)) * ||W_out[:, i]||_2`;
+- `age[d_ff]`: number of real training forward invocations;
+- `accum_frac`: fractional `d_ff * replacement_rate` budget;
+- `total_recycled` and per-unit totals for logging.
+
+Install a pre-forward hook on each outgoing projection. The hook updates only
+when `module.training and torch.is_grad_enabled()`. Thus validation, probes,
+teacher forwards in eval mode, and `train_part_names()` dry calls do not mutate
+CBP. Recurrent trunk calls and gradient-accumulation microbatches do count as
+real invocations; replacement still occurs only once per optimizer step.
+
+After every optimizer step:
+
+1. Add `d_ff * replacement_rate` to each unit's `accum_frac`.
+2. Select the lowest-utility units whose age meets `maturity_threshold`.
+3. Reinitialize selected incoming weight rows with
+   `Normal(0, 1/sqrt(fan_in))`; zero corresponding incoming biases.
+4. Zero selected outgoing weight columns, making each recycled unit's immediate
+   forward contribution exactly zero. Leave the outgoing bias unchanged.
+5. Reset optimizer state slices for every changed parameter:
+   incoming weight/bias along dimension 0, outgoing weight along dimension 1.
+6. Preserve per-layer/per-parameter scalar state such as Adam step and HOLON
+   `log_alpha`; those describe the whole matrix, not a recycled neuron. Zero
+   same-shaped tensor slices, including AdamW `exp_avg`/`exp_avg_sq` and HOLON
+   `buf`.
+7. Reset selected ages, seed selected utilities at the unit median, subtract
+   only the actual replacement count from `accum_frac`, and increment totals.
+
+All mutation is under `torch.no_grad()` and uses the normal torch RNG, which is
+already checkpointed. Do not reset whole optimizer states or recreate optimizer
+objects.
+
+### 5. Config surface
+
+Defaults are disabled and reproduce current behavior:
+
+```yaml
+train:
+  cbp:
+    enabled: false
+    include: ["*"]              # globs on model-advertised CBP unit names
+    exclude: []
+    replacement_rate: 1.0e-4   # fraction per unit per optimizer step
+    maturity_threshold: 500    # real outgoing-projection training calls
+    utility_decay: 0.99
+```
+
+Validate finite `0 <= replacement_rate`, nonnegative integer maturity, and
+`0 <= utility_decay < 1`. A zero replacement rate is a useful hook/validation
+smoke mode and must never recycle.
+
+### 6. Trainer, metrics, and lifecycle changes
+
+Refactor only the common optimizer seams in `run_pretrain()`, `run_phases()`,
+and, if enabled there, `run_rl()`:
+
+- construct the optimizer/stack through one `make_training_stack(model, train)`;
+- keep the current LR schedule, accumulation, backward, and global clipping;
+- call the stack's single `step()` after clipping;
+- merge `stack.metrics()` into each row before `Runner.log()`;
+- close the stack in `finally`, including exceptions and chunk stops.
+
+For legacy raw torch optimizers, use the existing path and no new columns. When
+CBP is enabled, add fixed columns from run start so resume headers are stable:
+
+- `cbp_recycled`: replacements on this optimizer step;
+- `cbp_recycled_total`: cumulative replacements;
+- optionally `cbp_units`: selected unit count, constant but useful in exports.
+
+For mixed optimizers, add `lr_holon` and `lr_adamw` (or a stable
+`lr_<route-name>` per route) while retaining the legacy `lr` column. Existing
+`train.guards` and `monitor.watch` can then guard either algorithm's LR or CBP
+activity without new guard code.
+
+Make `check()` construct and close the training stack so bad routes, invalid
+HOLON options, missing CBP adapters, unmatched unit globs, and invalid topology
+fail before launch. Its existing forward/backward checks remain no-grad-dry-call
+safe and must leave ages/utilities untouched.
+
+Add enabled core implementation files to run provenance/source snapshots, or
+record equivalent immutable source hashes, so a run identifies the exact HOLON
+and CBP code used.
+
+## Checkpoint and resume contract
+
+`OptimizerStack.state_dict()` should have a versioned shape such as:
+
+```text
+{
+  format: "llung-optimizer-stack-v1",
+  route_signature: [(algorithm, match, parameter names/shapes, options), ...],
+  optimizers: [{name, algorithm, state}, ...],
+  cbp: {version, config fingerprint, records, total_recycled} | null,
+}
+```
+
+Each CBP record stores unit name, utility, age, fractional accumulator, and
+replacement total on CPU-safe tensors. Loading verifies model topology and
+configuration fingerprints before restoring tensors. Parameter ordering alone
+is not a sufficient compatibility check.
+
+Resume rules:
+
+- Existing single-optimizer checkpoints load exactly as before.
+- A stack checkpoint restores all optimizer states and CBP state before the next
+  training step.
+- Algorithm, route, selected-unit, shape, or CBP-config changes during in-place
+  resume raise `ResumeError`; do not silently reinterpret state.
+- `init.checkpoint` remains a **new-run warm start**: model weights load, old
+  optimizer and trainer-plugin state do not.
+- Add optional `init.restore_aux: true` for faithful continuation experiments.
+  It restores only the engine checkpoint's model `aux` through the existing
+  versioned `load_aux()` path, after model device placement. It does not restore
+  old optimizer state, RNG, guards, metrics position, or CBP state.
+
+The last point matters for `MuxLoop`: weight-only warm starts omit LoopRig
+whitener/router EMAs and counters. All comparison arms should either restore
+the same aux state or explicitly choose the same weight-only reset.
+
+A chunk/resume cycle with HOLON + CBP must match an uninterrupted CPU run
+bit-for-bit, excluding established display-only/probe fields. This verifies
+weights, HOLON momentum/hypergradient state, AdamW moments, CBP utility/age and
+fractional budgets, RNG, curriculum position, and recycled totals together.
+
+## `MuxLoop` adapter and initial experiment
+
+Add only this architecture knowledge to `experiments/models/mux_loop.py`:
+
+```python
+def continual_backprop_units(self):
+    return [
+        {"name": f"core.blocks.{i}.ff", "in": (block.ff[0],), "out": block.ff[2]}
+        for i, block in enumerate(self.core.blocks)
+    ]
+```
+
+For the first real test, route only the eight trunk MLP weight matrices to
+HOLON. Keep attention, relative bias, embeddings/lm head, all 1-D parameters,
+cmHC, feedback, and heads on AdamW. Select the same four MLPs for CBP. Later
+HOLON attention routing can be changed through globs without touching core.
+
+Start a **new** run from:
+
+```yaml
+init:
+  checkpoint: /home/leigh/.local/share/llung/runs/mux-cmhc-250m/checkpoints/latest.pt
+  strict: true
+  restore_aux: true
+
+task:
+  # Copy mux-cmhc-250m's task settings, except use the intended phase from step 1.
+  ntp_steps: 0
+
+train:
+  optimizer: adamw
+  lr: 1.5e-4
+  phases:
+    - {name: nextlat, lr: 1.5e-4, blocks: [[4, 1000]],
+       warmup_steps: 50, lr_schedule: cosine, fast_warm_steps: 20}
+  param_groups:
+    - {match: "core.blocks.*.ff.*.weight", optimizer: holon,
+       lr_mult: 1.0, weight_decay: 0.01,
+       options: {use_kfac: false, momentum: 0.95, hypergrad_lr: 0.06}}
+    - {match: "*", optimizer: adamw, lr_mult: 1.0, weight_decay: 0.01}
+  cbp:
+    enabled: true
+    include: ["core.blocks.*.ff"]
+    replacement_rate: 1.0e-4
+    maturity_threshold: 500
+    utility_decay: 0.99
+```
+
+The shown LR is deliberately a conservative first smoke setting, not an
+endorsement of the sketch's `1e-3` HOLON LR. Tune `lr_mult` only after the mixed
+stack is stable. With `d_ff=512`, `replacement_rate=1e-4` accumulates 0.0512
+replacement per layer per optimizer step; actual recycling begins only after
+the maturity gate. Since age counts forward calls, NTP-only and recurrent K=4
+phases reach that gate at different wall-step counts.
+
+Do not reuse the completed run directory or attempt `resume` on its `DONE` run.
+
+## Implementation sequence
+
+### P0 — Turn sketches into tested core primitives
+
+- Add `optimization.py` and `continual_backprop.py` with the protocols above.
+- Correct or replace `holon_usage_example.py` with an executable `HOLON` example;
+  keep `models/cbp_holon.py` as a reference or thin compatibility wrapper.
+- Add focused CPU tests for standard/gated CBP, utility gating, replacement,
+  state slicing, and HOLON finite updates/state round-trip.
+
+### P1 — Mixed optimizer construction
+
+- Extend route parsing and add `OptimizerStack`, ownership validation, flattened
+  LR groups, named state, and cleanup.
+- Preserve raw torch optimizer construction for all legacy configurations.
+- Test disjoint coverage, first-match behavior, tied parameters, invalid options,
+  scheduled LR application, and one global clip before all optimizer steps.
+
+### P2 — Engine and persistence integration
+
+- Wire stack construction/step/metrics/close into pretrain and phase paths.
+- Add fixed metrics columns, `check()` validation, versioned resume, and source
+  provenance.
+- Add optional `init.restore_aux` without changing default warm-start behavior.
+- Test old-checkpoint compatibility, route-change rejection, chunk/resume parity,
+  and exception-safe hook removal.
+
+### P3 — `MuxLoop` opt-in and smoke configs
+
+- Implement `continual_backprop_units()` on `MuxLoop`.
+- Add tiny standard and gated toy adapters under `core/tests/toy_models.py` for
+  engine-level tests; add a small MuxLoop smoke test under `core/tests`.
+- Add new experimental configs rather than editing the completed run. Run
+  `cli.py check` on CPU for tiny shapes and on the target GPU for the real shape.
+
+### P4 — Controlled target-run experiment
+
+Use the same warm-start checkpoint, data order, seed, phase, batch size,
+gradient clipping, and evaluation cadence in a 2x2 comparison:
+
+| Arm | MLP optimizer | CBP |
+|---|---|---|
+| A | AdamW | off |
+| B | HOLON | off |
+| C | AdamW | on |
+| D | HOLON | on |
+
+This separates optimizer effects from CBP effects. Start with a short smoke run
+(reduced maturity only in the smoke config), then run long enough to cross the
+real maturity gate and observe multiple recycling events.
+
+Record val/train loss, existing NextLat/routing diagnostics, grad norm, per-arm
+wall time and peak memory, per-algorithm LR, and CBP counts. Promotion requires
+finite/stable training and an improvement over the matched AdamW control, not
+merely successful recycling.
+
+## Test matrix and acceptance criteria
+
+Unit tests:
+
+1. Legacy optimizer type, groups, LR schedule, and state dict remain unchanged.
+2. Mixed routes cover every parameter exactly once; globs and options fail loudly.
+3. HOLON and AdamW both update finite toy parameters; HOLON state round-trip
+   gives the same subsequent update.
+4. CBP updates utility/age on real training forwards only; eval and no-grad dry
+   calls are side-effect free.
+5. Repeated recurrent calls advance age, while replacement occurs once per stack
+   step, including with gradient accumulation.
+6. Forced low-utility replacement changes only selected rows/columns, zeros
+   outgoing columns and incoming biases, preserves all other values, and resets
+   age/utility correctly.
+7. AdamW and HOLON same-shaped state slices are zeroed only at selected indices;
+   scalar `step`/`log_alpha` state survives.
+8. Fractional budgets, zero rate, immature units, include/exclude, malformed
+   units, and parameter aliases behave explicitly.
+9. All installed hooks are removed on normal completion and exceptions.
+
+Integration tests:
+
+1. Tiny mixed HOLON+AdamW+CBP runs reach `DONE` with finite losses and stable
+   metric headers.
+2. Chunked/resumed execution matches uninterrupted execution on CPU.
+3. Legacy checkpoints resume; changed mixed routes fail; new-run warm starts do
+   not load old optimizer/CBP state.
+4. `init.restore_aux` restores MuxLoop aux on the target device and default
+   weight-only behavior remains unchanged.
+5. `cli.py check` catches invalid optimizer and CBP configurations before launch.
+6. Full existing core suite remains green; run relevant model tests as well.
+
+Feature-complete acceptance:
+
+- No architecture names or cmHC/MUX imports in core.
+- Disabled features produce no behavior, checkpoint-schema, or metrics changes.
+- HOLON can be enabled on arbitrary glob-selected matrices without CBP.
+- CBP can run with AdamW alone or a mixed optimizer stack.
+- CBP state and all optimizer state survive chunk/resume exactly.
+- The latest-run MLP-only experiment launches from a new config with no custom
+  training driver.
+
+## Risks and deliberate deferrals
+
+- **Plasticity shock:** zero outgoing columns bounds the immediate effect but
+  does not guarantee beneficial learning. Require the AdamW+CBP control arm and
+  monitor loss around every recycling event.
+- **Different age semantics:** looped models invoke an MLP many times per step.
+  Age is intentionally invocation-based; replacement rate is step-based. Log
+  enough information to interpret both.
+- **HOLON cost:** polar iterations and hypergradient operations can increase
+  step time and memory. Compare wall time/peak memory, not just loss per step.
+- **State repair:** resetting whole HOLON/AdamW state would damage surviving
+  neurons. Only same-shaped slices are cleared; matrix-level hypergradient state
+  remains intact.
+- **KFAC + CBP:** scoped KFAC covariance/preconditioner repair is not included.
+  Enable it only after defining how recycling updates relevant covariance rows,
+  columns, caches, and global KFAC step state.
+- **Resume changes:** adding metrics or changing routes mid-run is incompatible
+  with the current stable-header contract. Start a new warm-started run instead.
