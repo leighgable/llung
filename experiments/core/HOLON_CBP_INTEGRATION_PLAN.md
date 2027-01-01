@@ -346,13 +346,44 @@ Do not reuse the completed run directory or attempt `resume` on its `DONE` run.
 
 ## Implementation sequence
 
-### P0 — Turn sketches into tested core primitives
+### P0 — Turn sketches into tested core primitives — DONE
 
-- Add `optimization.py` and `continual_backprop.py` with the protocols above.
-- Correct or replace `holon_usage_example.py` with an executable `HOLON` example;
-  keep `models/cbp_holon.py` as a reference or thin compatibility wrapper.
-- Add focused CPU tests for standard/gated CBP, utility gating, replacement,
-  state slicing, and HOLON finite updates/state round-trip.
+- `experiments/core/optimization.py`: `OptimizerStack` (flattened LR-view
+  `param_groups`, delegated `zero_grad`, all-optimizers-then-CBP `step()`,
+  versioned `state_dict` with route fingerprint, `owner_of`/`reset_parameter_state`,
+  `metrics()`, idempotent `close()`), plus the generic
+  `reset_optimizer_state_slices` state-repair primitive (AdamW moments,
+  HOLON `buf`; per-parameter scalars like `step`/`log_alpha` preserved).
+- `experiments/core/continual_backprop.py`: model-declared unit protocol
+  (`continual_backprop_units()` -> `{name, in, out}`), `normalize_units` /
+  `select_units` validation, `ContinualBackprop` (utility EMA
+  `mean(|h|)*||W_out[:,i]||`, invocation-based age, fractional
+  replacement budget, maturity gate), versioned state I/O, `build_cbp`
+  config entry. Hooks fire only under `training and grad-enabled`.
+- `experiments/core/holon_usage_example.py`: rewritten as a self-contained
+  runnable demo (was dangling-import pseudocode); shows a live recycling
+  event on a toy looped trunk.
+- `experiments/models/cbp_holon.py`: now a thin compatibility wrapper over
+  the core modules (same public names).
+- Tests: `core/tests/test_continual_backprop.py` (20) +
+  `core/tests/test_optimization.py` (15), CPU-only, all deterministic.
+
+Bugs found by the tests and fixed (each a general lesson):
+1. **The sketch's recycling never mutated anything**: `w[dead_idx]` /
+   `w[:, dead_idx]` are advanced-index COPIES, so the sketch's
+   `.normal_()` / `.zero_()` were silent no-ops. Fixed with
+   `index_copy_` / `index_fill_`.
+2. **Hook + `@torch.no_grad` defeats grad-gating**: a no_grad-decorated
+   hook sees `is_grad_enabled()==False` always, so the
+   `train_part_names()` dry-call protection can never fire. Gate first in
+   the caller's context, then compute under `no_grad`.
+3. **`Optimizer.state_dict()` shares tensor storage** with the live
+   optimizer: loading it into a second in-process optimizer aliases state
+   (post-restore updates bleed across instances). The engine is safe
+   (checkpoints are `torch.save`d immediately, which serializes); tests
+   must route state through disk to mirror engine semantics.
+4. `torch.median` picks the LOWER middle element for even sizes (utility
+   re-seeding is 7 for range(16), not 7.5).
 
 ### P1 — Mixed optimizer construction
 
