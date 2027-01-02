@@ -47,8 +47,14 @@ def collect_rollout(
     want_bootstrap: bool = False,
     potential_coef: float = 0.0,
     gamma: float = 0.99,
+    act_kwargs: Optional[dict] = None,
 ) -> SequenceBatch:
-    """Run `steps` vectorized env steps and return the (T,B) chunk."""
+    """Run `steps` vectorized env steps and return the (T,B) chunk.
+
+    `act_kwargs` are extra agent.forward kwargs for every collection step
+    (e.g. stochastic_sde/write_gate; MANIFOLD_FIXES #3) so collection
+    matches the stage's training mode."""
+    act_kwargs = act_kwargs or {}
     B = env.num_envs
     ts = env.reset()
     state = agent.initial_state(B, device=device).detach() \
@@ -71,7 +77,7 @@ def collect_rollout(
         goal = None if ts.goal is None else ts.goal.to(device)
         out = agent.act(
             obs, goal, state=state, reset_mask=reset_flags.to(device),
-            deterministic_gaze=deterministic_gaze,
+            deterministic_gaze=deterministic_gaze, **act_kwargs,
         )
         learner_action = out["action"]
 
@@ -183,6 +189,6 @@ def collect_rollout(
     out = agent.act(ts.observation.to(device),
                     None if ts.goal is None else ts.goal.to(device),
                     state=state, reset_mask=reset_flags.to(device),
-                    deterministic_gaze=True)
+                    deterministic_gaze=True, **act_kwargs)
     batch.next_value = out["value"]
     return batch

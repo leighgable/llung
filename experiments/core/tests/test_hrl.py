@@ -18,6 +18,7 @@ import torch
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS.parent))
 sys.path.insert(0, str(TESTS))
+sys.path.insert(0, str(TESTS.parent.parent))  # experiments/: models/
 
 from conftest import run_mode, write_config  # noqa: E402
 
@@ -27,7 +28,9 @@ from hrl.batch import (SequenceBatch, TimeStepBatch,  # noqa: E402
                        generalized_advantages, sequence_minibatches)
 from hrl.data import ShardStore  # noqa: E402
 from hrl.evaluate import evaluate  # noqa: E402
-from hrl.objectives import ObjectiveRegistry, ObjectiveTerm, default_registry, weighted_total  # noqa: E402
+from hrl.objectives import (ActorBC, ObjectiveRegistry, ObjectiveTerm,  # noqa: E402
+                            WeightedTerm, default_registry, weighted_total)
+from hrl.stages import _classification_metrics, _sde_kwargs  # noqa: E402
 from hrl.rollout import collect_rollout  # noqa: E402
 from toy_hrl import (LineWorldDemos, LineWorldEnv, LineWorldTeacher,  # noqa: E402
                      ToyDenseAgent, ToyGazeAgent)
@@ -308,6 +311,132 @@ def test_gaze_loss_supervises_proposed_centers_under_full_forcing():
         "proposed-gaze loss vanished under full teacher forcing"
 
 
+# ------------------------------------------------------------ holdout metrics
+# (MANIFOLD_FIXES #1: raw accuracy alone selected a constant policy)
+
+def test_holdout_classification_metrics_expose_constant_policy():
+    """Skewed labels + a constant argmax: raw acc == majority rate while
+    balanced acc and logit variance collapse -- the exact degeneracy the
+    hrl-stochsde checkpoint exhibited at 0.685625."""
+    T, B, C = 4, 5, 3
+    target = torch.zeros(T, B, dtype=torch.long)
+    target[0, 0] = 1            # class 1 appears once, class 2 never
+    mask = torch.ones(T, B, dtype=torch.bool)
+    logits = torch.zeros(T, B, C)
+    logits[..., 0] = 2.0        # constant classifier: always class 0
+    m = _classification_metrics(logits, target, mask)
+    n = T * B
+    assert m["holdout_acc"] == pytest.approx((n - 1) / n)
+    assert m["holdout_majority_acc"] == pytest.approx((n - 1) / n)
+    assert m["holdout_balanced_acc"] == pytest.approx(0.5)   # recall 1, 0
+    # constant predictor has one false positive: F1_0 = 38/39
+    assert m["holdout_macro_f1"] == pytest.approx((38 / 39) / 2)
+    assert m["holdout_logit_var"] == pytest.approx(0.0)
+    assert m["holdout_per_action_recall"] == [1.0, 0.0, 0.0]
+    assert m["holdout_pred_freq"] == pytest.approx([1.0, 0.0, 0.0])
+    perfect = logits.clone()
+    perfect[target.bool()] = torch.tensor([0.0, 2.0, 0.0])  # hit the rare label too
+    m2 = _classification_metrics(perfect, target, mask)
+    assert m2["holdout_acc"] == pytest.approx(1.0)
+    assert m2["holdout_balanced_acc"] == pytest.approx(1.0)
+
+
+# ------------------------------------------------------------- actor_bc weights
+# (MANIFOLD_FIXES #2: unweighted BC under class skew collapses to majority)
+
+def _bc_batch(targets):
+    return _batch(teacher_actions=targets)
+
+
+def test_actor_bc_class_weights_balanced_and_fixed():
+    """Balanced mode upweights the rare class: a batch with one rare label
+    must give that example more total gradient than the unweighted loss.
+    Fixed lists apply per-class; bad specs fail loudly."""
+    targets = torch.zeros(3, 2, dtype=torch.long)
+    targets[0, 0] = 1                   # counts: class 0 x4, class 1 x2
+    targets[1, 1] = 1
+    batch = _bc_batch(targets)
+    term = ActorBC()
+    # High logit for the WRONG class on one rare example only: its CE loss
+    # is what weighting scales.
+    logits = torch.zeros(3, 2, 2)
+    logits[0, 0, 0] = 4.0               # pushes class 0, target is 1
+    out = {"action_logits": logits}
+    base, _ = weighted_total([WeightedTerm(term, 1.0, {"class_weights": None})],
+                             progress=0.0, batch=batch, model_outputs=out,
+                             agent=None, stage="a")
+    bal, _ = weighted_total([WeightedTerm(term, 1.0, {"class_weights": "balanced"})],
+                            progress=0.0, batch=batch, model_outputs=out,
+                            agent=None, stage="a")
+    assert float(bal) > float(base)         # rare-class loss now dominates
+    w_bal = ActorBC._example_weights("balanced", targets, batch.valid_mask, logits)
+    assert float(w_bal[0, 0]) == pytest.approx(1.5)   # rare class: N/(C*count) = 6/4
+    assert float(w_bal[0, 1]) == pytest.approx(0.75)  # majority class: 6/8
+    # fixed lists apply per class (rare example weight 2.0 vs balanced 1.5)
+    fixed, _ = weighted_total([WeightedTerm(term, 1.0, {"class_weights": [1.0, 2.0]})],
+                              progress=0.0, batch=batch, model_outputs=out,
+                              agent=None, stage="a")
+    assert float(fixed) > float(bal)
+    with pytest.raises(ValueError, match="unknown mode"):
+        weighted_total([WeightedTerm(term, 1.0, {"class_weights": "nope"})],
+                       progress=0.0, batch=batch, model_outputs=out,
+                       agent=None, stage="a")
+    with pytest.raises(ValueError, match="expected num_actions"):
+        weighted_total([WeightedTerm(term, 1.0, {"class_weights": [1.0]})],
+                       progress=0.0, batch=batch, model_outputs=out,
+                       agent=None, stage="a")
+
+
+# ------------------------------------------------------------ sde routing
+# (MANIFOLD_FIXES #3: stochastic SDE + WRITE curriculum plumbing)
+
+def test_sde_kwargs_capability_gated():
+    """Toy/dense agents accept **kw and would silently ignore stochastic_sde
+    /write_gate -- setting the schedule without the sde_routing capability
+    must be a config error, not a quiet no-op."""
+    caps = capabilities_of(ToyDenseAgent())
+    assert caps["sde_routing"] is False
+    with pytest.raises(ValueError, match="sde_routing"):
+        _sde_kwargs(caps, {"sde_stochastic": 1.0}, 0.0, "x")
+    with pytest.raises(ValueError, match="sde_routing"):
+        _sde_kwargs(caps, {"sde_write_gate": [1.0, 0.0]}, 0.0, "x")
+    assert _sde_kwargs(caps, {}, 0.0, "x") == {}
+
+
+def test_sde_kwargs_schedule_resolution():
+    caps = {"sde_routing": True}
+    assert _sde_kwargs(caps, {}, 0.5, "x") == {}
+    kw = _sde_kwargs(caps, {"sde_stochastic": [1.0, 0.0]}, 0.0, "x")
+    assert kw == {"stochastic_sde": True}
+    kw = _sde_kwargs(caps, {"sde_stochastic": [1.0, 0.0]}, 1.0, "x")
+    assert kw == {"stochastic_sde": False}
+    kw = _sde_kwargs(caps, {"sde_stochastic": True, "sde_write_gate": [1.0, 0.0]},
+                     0.25, "x")
+    assert kw == {"stochastic_sde": True, "write_gate": pytest.approx(0.75)}
+
+
+def test_write_gate_end_to_end_deterministic_writes():
+    """The Fix-3 acceptance metric on the real agent: with write_gate=1 the
+    DETERMINISTIC forward path (the eval path) performs WRITE operations on
+    sensory-bearing cells and moves the field; with gate=0 the same inputs
+    stay on the learned routing."""
+    from models.hierarchical_active_agent import HierarchicalActiveActorCritic
+    torch.manual_seed(0)
+    agent = HierarchicalActiveActorCritic(
+        obs_channels=3, num_actions=9, goal_dim=8, d_model=16, d_latent=8,
+        d_context=8, d_agent=16, num_cells=16, d_readout=4,
+        num_mc_samples=8, num_fixations=2, num_sde_steps=2)
+    assert capabilities_of(agent)["sde_routing"] is True
+    obs, goal = torch.rand(2, 3, 16, 16), torch.rand(2, 8)
+    agent.eval()
+    with torch.no_grad():
+        gated = agent(obs, goal, write_gate=1.0, stochastic_sde=False)
+        plain = agent(obs, goal, write_gate=0.0, stochastic_sde=False)
+    assert agent.diagnostic_columns(gated)["sde_write_frac"] > 0.0
+    assert not torch.allclose(gated["state"].field, plain["state"].field), \
+        "forced WRITE must change the persistent field on the deterministic path"
+
+
 # ------------------------------------------------------------- Stage B store
 
 def test_shard_store_idempotent(tmp_path):
@@ -357,9 +486,12 @@ def test_hrl_pipeline_runs_all_stages(tmp_path):
     assert manifest["stages"] == ["a", "b", "c"]
     assert manifest["capabilities"]["gaze_policy"] is True
     assert "gate_results" in manifest
-    # stage A logged imitation parts + holdout accuracy
+    # stage A logged imitation parts + the full holdout diagnostic set
     row_a = next(r for r in rows if r["stage"] == "a")
     assert float(row_a["actor_bc"]) > 0 and "holdout_acc" in row_a
+    for key in ("holdout_balanced_acc", "holdout_macro_f1", "holdout_majority_acc",
+                "holdout_logit_var", "holdout_per_action_recall", "holdout_pred_freq"):
+        assert key in row_a, key
     # stage C logged PPO health
     row_c = [r for r in rows if r["stage"] == "c"][-1]
     for key in ("ppo_loss", "value_loss", "entropy", "kl", "explained_var"):
@@ -396,6 +528,36 @@ def test_hrl_auto_advance_requires_gates(tmp_path):
     config = write_config(tmp_path / "nogates", cfg)
     assert train.execute(config) == 1
     assert "auto_advance" in (tmp_path / "nogates" / "FAILED").read_text()
+
+
+def test_hrl_stage_a_balanced_metrics_selection_and_gates(tmp_path):
+    """MANIFOLD_FIXES #1/#2 end to end: balanced holdout columns logged,
+    selection_metric switches the checkpoint score, balanced/macro-F1 gate
+    keys accepted, and an unknown selection_metric fails loudly."""
+    cfg = _hrl_overrides(stages=["a"], auto_advance=False,
+                         stage_a={"epochs": 2, "batch_sequences": 4, "eval_live": False,
+                                  "selection_metric": "holdout_balanced_acc",
+                                  "actor_bc_class_weights": "balanced", "gates": {}})
+    rows = run_mode("hrl", tmp_path / "bal", cfg)
+    row_a = rows[-1]
+    assert row_a["stage"] == "a"
+    for key in ("holdout_acc", "holdout_balanced_acc", "holdout_macro_f1",
+                "holdout_majority_acc", "holdout_logit_var",
+                "holdout_per_action_recall", "holdout_pred_freq"):
+        assert key in row_a, key
+    # the new gate keys pass the allowlist (0.0 thresholds always pass)
+    cfg2 = _hrl_overrides(stages=["a"],
+                          stage_a={"epochs": 1, "batch_sequences": 4, "eval_live": False,
+                                   "gates": {"min_holdout_balanced_acc": 0.0,
+                                             "min_holdout_macro_f1": 0.0}})
+    assert run_mode("hrl", tmp_path / "gate", cfg2)[-1]["stage"] == "a"
+    # a selection_metric naming an uncomputed metric is a config error
+    cfg3 = _hrl_overrides(stages=["a"], auto_advance=False,
+                          stage_a={"epochs": 1, "batch_sequences": 4, "eval_live": False,
+                                   "selection_metric": "holdout_nope", "gates": {}})
+    config3 = write_config(tmp_path / "badsel", cfg3)
+    assert train.execute(config3) == 1
+    assert "selection_metric" in (tmp_path / "badsel" / "FAILED").read_text()
 
 
 def test_hrl_unknown_gate_name_fails_loudly(tmp_path):

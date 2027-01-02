@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import copy
 import fnmatch
+import json
 from dataclasses import dataclass
 from typing import Optional
 
@@ -123,7 +124,8 @@ def _stage_optimizer(agent: torch.nn.Module, lr: float, wd: float,
 
 
 KNOWN_GATES = {"min_validation_success", "min_val_return", "max_val_gaze_err",
-               "min_holdout_acc", "max_correction_rate", "min_improvement"}
+               "min_holdout_acc", "min_holdout_balanced_acc", "min_holdout_macro_f1",
+               "max_correction_rate", "min_improvement"}
 
 
 def _check_gates(gates: dict, metrics: dict, where: str) -> None:
@@ -145,6 +147,14 @@ def _check_gates(gates: dict, metrics: dict, where: str) -> None:
     if gates.get("min_holdout_acc") is not None \
             and metrics.get("holdout_acc", 0.0) < float(gates["min_holdout_acc"]):
         failed.append(f"holdout_acc {metrics.get('holdout_acc', 0.0):.3f} < {gates['min_holdout_acc']}")
+    if gates.get("min_holdout_balanced_acc") is not None \
+            and metrics.get("holdout_balanced_acc", 0.0) < float(gates["min_holdout_balanced_acc"]):
+        failed.append(f"holdout_balanced_acc {metrics.get('holdout_balanced_acc', 0.0):.3f} "
+                      f"< {gates['min_holdout_balanced_acc']}")
+    if gates.get("min_holdout_macro_f1") is not None \
+            and metrics.get("holdout_macro_f1", 0.0) < float(gates["min_holdout_macro_f1"]):
+        failed.append(f"holdout_macro_f1 {metrics.get('holdout_macro_f1', 0.0):.3f} "
+                      f"< {gates['min_holdout_macro_f1']}")
     if gates.get("max_correction_rate") is not None \
             and metrics.get("correction", 0.0) > float(gates["max_correction_rate"]):
         failed.append(f"correction {metrics.get('correction', 0.0):.3f} > {gates['max_correction_rate']}")
@@ -165,6 +175,111 @@ def _eval_cols(m: dict) -> dict:
             "correction_rate": round(m.get("correction", 0.0), 6)}
 
 
+def _classification_metrics(logits: torch.Tensor, target: torch.Tensor,
+                            valid_mask: Optional[torch.Tensor]) -> dict:
+    """Holdout classification diagnostics. Raw accuracy alone is degenerate
+    under class skew: a constant majority-class policy saturates it
+    (hrl-stochsde ABLATION_RESULTS.md), so balanced accuracy / macro-F1 /
+    per-action recall / predicted frequencies / logit variance are reported
+    alongside. Classes with no support are excluded from the balanced and
+    macro means (a class the data never shows cannot be "recalled")."""
+    num_classes = logits.size(-1)
+    pred = logits.argmax(-1)
+    y = target.to(logits.device).long()
+    if valid_mask is None:
+        m = torch.ones(y.shape, dtype=torch.bool, device=logits.device)
+    else:
+        m = valid_mask.to(logits.device, dtype=torch.bool)
+    p = pred.reshape(-1)[m.reshape(-1)]
+    t = y.reshape(-1)[m.reshape(-1)]
+    n = int(p.numel())
+    acc = float((p == t).float().mean()) if n else 0.0
+    recalls, f1s, supports = [], [], []
+    for c in range(num_classes):
+        tp = int(((p == c) & (t == c)).sum())
+        sup, prd = int((t == c).sum()), int((p == c).sum())
+        recalls.append(tp / sup if sup else 0.0)
+        f1s.append(2 * tp / (2 * tp + (prd - tp) + (sup - tp)) if (sup or prd) else 0.0)
+        supports.append(sup)
+    present = [c for c in range(num_classes) if supports[c] > 0]
+    flat = logits.reshape(-1, num_classes)
+    return {
+        "holdout_acc": acc,
+        "holdout_balanced_acc": sum(recalls[c] for c in present) / max(1, len(present)),
+        "holdout_macro_f1": sum(f1s[c] for c in present) / max(1, len(present)),
+        "holdout_majority_acc": max(supports) / n if n else 0.0,
+        "holdout_logit_var": float(flat.var(dim=0).mean()) if flat.size(0) > 1 else 0.0,
+        "holdout_per_action_recall": recalls,
+        "holdout_pred_freq": [int((p == c).sum()) / n if n else 0.0
+                              for c in range(num_classes)],
+    }
+
+
+_HOLDOUT_SCALAR_COLS = ("holdout_balanced_acc", "holdout_macro_f1",
+                        "holdout_majority_acc", "holdout_logit_var")
+_HOLDOUT_LIST_COLS = ("holdout_per_action_recall", "holdout_pred_freq")
+
+
+def _ho_row(ho: dict) -> dict:
+    """New holdout columns for the metrics row (scalars rounded, per-action
+    lists as JSON so the strict row schema stays flat)."""
+    scalars = _HOLDOUT_SCALAR_COLS + ("sde_write_frac",)
+    row = {k: round(ho[k], 6) for k in scalars if k in ho}
+    row.update({k: json.dumps([round(v, 6) for v in ho[k]])
+                for k in _HOLDOUT_LIST_COLS if k in ho})
+    return row
+
+
+def _bc_options(cfg: dict) -> dict:
+    """actor_bc per-class loss weights (MANIFOLD_FIXES #2): None |
+    "balanced" | [num_actions floats] from the stage config."""
+    spec = cfg.get("actor_bc_class_weights")
+    return {"actor_bc": {"class_weights": spec}} if spec is not None else {}
+
+
+def _sde_kwargs(caps: dict, cfg: dict, progress: float, where: str) -> dict:
+    """SDE routing knobs (MANIFOLD_FIXES #3). `sde_stochastic` (bool schedule)
+    and `sde_write_gate` ([0,1] schedule) reach the agent as forward kwargs
+    ONLY when it declares the sde_routing capability -- otherwise setting
+    them is a config error, never a silently ignored kwarg. Holdout/eval
+    paths always pass stochastic_sde=False, write_gate=0 explicitly."""
+    spec_s = cfg.get("sde_stochastic")
+    spec_w = cfg.get("sde_write_gate")
+    if not caps.get("sde_routing"):
+        if spec_s is not None or spec_w is not None:
+            raise ValueError(f"{where}: sde_stochastic/sde_write_gate are set but "
+                             "the agent does not declare the 'sde_routing' capability")
+        return {}
+    out = {}
+    if spec_s is not None:
+        out["stochastic_sde"] = weight_at(spec_s, progress) >= 0.5
+    if spec_w is not None:
+        out["write_gate"] = weight_at(spec_w, progress)
+    return out
+
+
+def _diag_row(agent, model_outputs) -> dict:
+    """Agent-provided metrics-row columns (e.g. sde_write_frac). Absent hook
+    or empty dict -> nothing, so dense/toy agents need no implementation."""
+    diag = getattr(agent, "diagnostic_columns", None)
+    return dict(diag(model_outputs)) if callable(diag) else {}
+
+
+def _select_score(cfg: dict, combined: dict, default_key: str, where: str) -> float:
+    """Stage-A checkpoint selection score. `selection_metric` overrides the
+    default (live: success; offline: holdout_acc) with any logged holdout
+    metric -- e.g. holdout_balanced_acc so a constant policy cannot win
+    selection. A configured key that was never computed is a config error,
+    not a silent 0.0."""
+    key = cfg.get("selection_metric")
+    if key is None:
+        return float(combined.get(default_key, 0.0))
+    if key not in combined:
+        raise ValueError(f"{where}: selection_metric '{key}' is not among the "
+                         f"eval metrics {sorted(combined)}")
+    return float(combined[key])
+
+
 def _holdout_metrics(ctx: Ctx) -> dict:
     """Held-out teacher-action accuracy + gaze error on the demo split."""
     if ctx.demo is None:
@@ -174,13 +289,13 @@ def _holdout_metrics(ctx: Ctx) -> dict:
         out = ctx.agent.forward_sequence(
             batch.observations, batch.goals, actions=batch.actions,
             initial_state=batch.initial_state, reset_mask=batch.reset_mask,
-            stochastic_gaze=False,
+            stochastic_gaze=False, stochastic_sde=False, write_gate=0.0,
         )
         m = {}
+        m.update(_diag_row(ctx.agent, out))
         if batch.teacher_actions is not None:
-            acc = (out["action_logits"].argmax(-1) == batch.teacher_actions.to(ctx.device)).float()
-            m["holdout_acc"] = float((acc * batch.valid_mask.to(ctx.device)).sum()
-                                     / batch.valid_mask.sum().clamp(min=1))
+            m.update(_classification_metrics(out["action_logits"],
+                                             batch.teacher_actions, batch.valid_mask))
         if batch.teacher_gaze is not None and ctx.caps.get("gaze_policy") \
                 and "policy_gaze_centers" in out:
             err = torch.linalg.norm(out["policy_gaze_centers"]
@@ -233,8 +348,10 @@ def stage_a(ctx: Ctx, state: dict) -> None:
                 initial_state=seq.initial_state, reset_mask=seq.reset_mask,
                 teacher_gaze=seq.teacher_gaze, teacher_mix=mix,
                 stochastic_gaze=False,
+                **_sde_kwargs(ctx.caps, cfg, progress, "stage_a"),
             )
-            terms = ctx.registry.terms_for(objectives, ctx.caps, weights, "stage_a")
+            terms = ctx.registry.terms_for(objectives, ctx.caps, weights, "stage_a",
+                                           options=_bc_options(cfg))
             loss, parts = weighted_total(terms, progress=progress, batch=seq,
                                          model_outputs=out, agent=ctx.agent, stage="a")
             opt.zero_grad(set_to_none=True)
@@ -251,24 +368,29 @@ def stage_a(ctx: Ctx, state: dict) -> None:
                "grad_norm": round(grad_norm, 6),
                "lr": float(f"{opt.param_groups[0]['lr']:.6g}"),
                **{k: round(v / max(1, n_batches), 6) for k, v in parts_sum.items()}}
+        if n_batches:
+            # training-mode WRITE fraction (the curriculum signal); on eval
+            # epochs the deterministic holdout value below overwrites it.
+            row.update(_diag_row(ctx.agent, out))
         st["epoch"] = epoch
         eval_every = int(cfg.get("eval_every", 1))
         if epoch % eval_every == 0 or epoch == epochs:
             ho = _holdout_metrics(ctx)
             row["holdout_acc"] = round(ho.get("holdout_acc", 0.0), 6)
+            row.update(_ho_row(ho))
             if cfg.get("eval_live", True):
                 m = evaluate_agent(ctx.agent, ctx.env,
                                    episodes=int(cfg.get("eval_episodes", 20)),
                                    max_steps=ctx.env.max_episode_steps, device=ctx.device,
                                    teacher=ctx.teacher)
                 row.update(_eval_cols(m))
-                score = m.get("success", 0.0)
+                score = _select_score(cfg, {**m, **ho}, "success", "stage_a")
                 if score >= best.get("score", -1.0):
                     best = {"score": score, "metrics": {**m, **ho}, "epoch": epoch}
             else:
-                # Offline Stage A: holdout accuracy/gaze are the selection
-                # metrics; live learner-only eval happens in Stage B/C.
-                score = ho.get("holdout_acc", 0.0)
+                # Offline Stage A: holdout metrics are the selection set;
+                # live learner-only eval happens in Stage B/C.
+                score = _select_score(cfg, ho, "holdout_acc", "stage_a")
                 if score >= best.get("score", -1.0):
                     best = {"score": score, "metrics": dict(ho), "epoch": epoch}
         st["best"] = best
@@ -343,7 +465,8 @@ def stage_b(ctx: Ctx, state: dict) -> None:
             chunk = collect_rollout(
                 ctx.agent, ctx.env, ctx.teacher,
                 steps=int(cfg.get("rollout_steps", 256)), device=ctx.device,
-                intervention_prob=p_oracle, want_bootstrap=False)
+                intervention_prob=p_oracle, want_bootstrap=False,
+                act_kwargs=_sde_kwargs(ctx.caps, cfg, progress, "stage_b"))
             store.add(chunk, iteration=it, parent_checkpoint=f"stage_b_iter_{it}",
                       env_version=str(getattr(ctx.env, "version", "?")),
                       teacher_version=str(getattr(ctx.teacher, "version", "?")))
@@ -359,8 +482,10 @@ def stage_b(ctx: Ctx, state: dict) -> None:
                         mb.observations, mb.goals, actions=mb.actions,
                         initial_state=mb.initial_state, reset_mask=mb.reset_mask,
                         teacher_gaze=mb.teacher_gaze, teacher_mix=0.0,
-                        stochastic_gaze=False)
-                    terms = ctx.registry.terms_for(objectives, ctx.caps, weights, "stage_b")
+                        stochastic_gaze=False,
+                        **_sde_kwargs(ctx.caps, cfg, progress, "stage_b"))
+                    terms = ctx.registry.terms_for(objectives, ctx.caps, weights, "stage_b",
+                                                   options=_bc_options(cfg))
                     loss, parts = weighted_total(terms, progress=progress, batch=mb,
                                                  model_outputs=out, agent=ctx.agent, stage="b")
                     opt.zero_grad(set_to_none=True)
@@ -416,6 +541,7 @@ def stage_c(ctx: Ctx, state: dict) -> None:
     freeze_steps = int(cfg.get("freeze_sensing_steps", 0))
     freeze_patterns = list(cfg.get("freeze_patterns") or [])
     start = int(st.get("update", 0))
+    progress = start / max(1, updates - 1)  # warmup uses this; the update loop re-sets it
 
     # ---- critic warmup: learner rollouts, only the critic trains. A
     # frozen actor cannot be dragged by a miscalibrated critic's advantages.
@@ -431,7 +557,8 @@ def stage_c(ctx: Ctx, state: dict) -> None:
                 ctx.agent, ctx.env, ctx.teacher,
                 steps=int(cfg.get("rollout_length", 128)), device=ctx.device,
                 intervention_prob=0.0, want_bootstrap=True,
-                potential_coef=float(cfg.get("potential_coef", 0.0)), gamma=gamma)
+                potential_coef=float(cfg.get("potential_coef", 0.0)), gamma=gamma,
+                act_kwargs=_sde_kwargs(ctx.caps, cfg, progress, "stage_c"))
             chunk = chunk.to(ctx.device)
             next_value = chunk.next_value.to(ctx.device) \
                 if chunk.next_value is not None else torch.zeros(chunk.B, device=ctx.device)
@@ -440,7 +567,8 @@ def stage_c(ctx: Ctx, state: dict) -> None:
             out = ctx.agent.forward_sequence(
                 chunk.observations, chunk.goals, actions=chunk.actions,
                 initial_state=chunk.initial_state, reset_mask=chunk.reset_mask,
-                stochastic_gaze=False)
+                stochastic_gaze=False,
+                **_sde_kwargs(ctx.caps, cfg, progress, "stage_c"))
             mask = chunk.valid_mask.to(ctx.device)
             vse = ((out["values"] - ret) ** 2 * mask).sum() / mask.sum().clamp(min=1)
             warm_opt.zero_grad(set_to_none=True)
@@ -471,7 +599,8 @@ def stage_c(ctx: Ctx, state: dict) -> None:
     clip_eps = float(cfg.get("clip_epsilon", 0.2))
     target_kl = cfg.get("target_kl")
     b_best_return = float(st.get("b_best_return", 0.0))
-    terms = ctx.registry.terms_for(objectives, ctx.caps, weights, "stage_c")
+    terms = ctx.registry.terms_for(objectives, ctx.caps, weights, "stage_c",
+                                   options=_bc_options(cfg))
 
     for update in range(start + 1, updates + 1):
         progress = (update - 1) / max(1, updates - 1)
@@ -487,7 +616,8 @@ def stage_c(ctx: Ctx, state: dict) -> None:
             ctx.agent, ctx.env, ctx.teacher,
             steps=int(cfg.get("rollout_length", 128)), device=ctx.device,
             intervention_prob=0.0, label_teacher=True, want_bootstrap=True,
-            potential_coef=float(cfg.get("potential_coef", 0.0)), gamma=gamma)
+            potential_coef=float(cfg.get("potential_coef", 0.0)), gamma=gamma,
+            act_kwargs=_sde_kwargs(ctx.caps, cfg, progress, "stage_c"))
         chunk = chunk.to(ctx.device)
         next_value = chunk.next_value.to(ctx.device) \
             if chunk.next_value is not None else torch.zeros(chunk.B, device=ctx.device)
@@ -511,7 +641,8 @@ def stage_c(ctx: Ctx, state: dict) -> None:
                 out = ctx.agent.evaluate_actions(
                     mb.observations, mb.goals, mb.actions,
                     initial_state=mb.initial_state.detach(),
-                    reset_mask=mb.reset_mask, stochastic_gaze=False)
+                    reset_mask=mb.reset_mask, stochastic_gaze=False,
+                    **_sde_kwargs(ctx.caps, cfg, progress, "stage_c"))
                 loss, parts = weighted_total(terms, progress=progress, batch=mb,
                                              model_outputs=out, agent=ctx.agent, stage="c",
                                              overrides={"ppo_clip": -1.0})

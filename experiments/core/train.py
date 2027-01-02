@@ -275,13 +275,29 @@ DEFAULTS = {
             "grad_clip": 10.0, "teacher_gaze_mix": [1.0, 0.0], "gaze_weight": 1.0,
             "closure_weight": 1.0, "eval_every": 1, "eval_episodes": 20,
             "eval_live": True,       # False: offline Stage A, holdout metrics only
-            "gates": {},                 # min_validation_success / min_holdout_acc / ...
+            "selection_metric": None,  # None: success (live) / holdout_acc
+                                 # (offline); else any holdout key, e.g.
+                                 # holdout_balanced_acc (constant policies
+                                 # saturate raw acc -- MANIFOLD_FIXES #1)
+            "actor_bc_class_weights": None,  # None | "balanced" | [num_actions]
+                                 # per-class BC loss weights (MANIFOLD_FIXES #2)
+            "sde_stochastic": None,  # None = deterministic; [1.0, 0.0]
+                                 # anneals stochastic->det across the stage
+                                 # (MANIFOLD_FIXES #3; agents need the
+                                 # sde_routing capability or config errors)
+            "sde_write_gate": None,  # None = learned routing only; [1.0, 0.0]
+                                 # anneals forced WRITE on sensory cells (#3)
+            "gates": {},                 # min_validation_success / min_holdout_acc /
+                                 # min_holdout_balanced_acc / min_holdout_macro_f1 / ...
         },
         "stage_b": {
             "max_iterations": 10, "rollout_steps": 256, "shard_keep": 20,
             "oracle_action_probability": [0.5, 0.0], "lr": 5e-4, "weight_decay": 0.0,
             "epochs_per_iteration": 2, "batch_sequences": 4, "grad_clip": 10.0,
             "gaze_weight": 1.0, "closure_weight": 1.0,
+            "actor_bc_class_weights": None,  # inherited semantics from stage_a
+            "sde_stochastic": None,  # None = deterministic SDE operation
+            "sde_write_gate": None,
             "eval_every": 1, "eval_episodes": 20, "gates": {},
         },
         "stage_c": {
@@ -293,6 +309,9 @@ DEFAULTS = {
             "freeze_sensing_steps": 0,   # the first N updates (0: never)
             "auxiliary_bc_weight": [0.1, 0.0], "gaze_bc_weight": [0.1, 0.0],
             "closure_weight": 1.0, "potential_coef": 0.0, "target_kl": None,
+            "actor_bc_class_weights": None,  # aux BC inherits stage_a semantics
+            "sde_stochastic": None,  # None = deterministic SDE operation
+            "sde_write_gate": None,
             "eval_every": 5, "eval_episodes": 20, "gates": {},
         },
     },
@@ -306,7 +325,10 @@ MODE_COLUMNS = {
     # HierarchicalActiveVisiTraining.md: the A->B->C pipeline logs one row
     # per epoch/iteration/update; eval columns fill in on eval steps.
     "hrl": ["stage", "iteration", "train_loss", "actor_bc", "gaze_bc", "closure",
-            "holdout_acc", "value_loss", "ppo_loss", "entropy", "kl", "clip_frac",
+            "holdout_acc", "holdout_balanced_acc", "holdout_macro_f1",
+            "holdout_majority_acc", "holdout_logit_var",
+            "holdout_per_action_recall", "holdout_pred_freq", "sde_write_frac",
+            "value_loss", "ppo_loss", "entropy", "kl", "clip_frac",
             "explained_var", "grad_norm", "lr", "val_return", "val_success",
             "val_ep_len", "val_gaze_err", "correction_rate"],
 }

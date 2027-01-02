@@ -31,7 +31,9 @@ class ObjectiveTerm:
     required_capabilities: frozenset = frozenset()
 
     def compute(self, *, batch: SequenceBatch, model_outputs: dict,
-                agent, stage: str) -> torch.Tensor:
+                agent, stage: str, options: Optional[dict] = None) -> torch.Tensor:
+        """Return a SCALAR loss. `options` carries per-stage config the
+        term declared in the registry call (e.g. ActorBC's class_weights)."""
         raise NotImplementedError
 
 
@@ -49,6 +51,7 @@ def weight_at(spec, progress: float) -> float:
 class WeightedTerm:
     term: ObjectiveTerm
     weight_spec: object
+    options: dict | None = None  # per-stage term config (see terms_for)
 
     def weight(self, progress: float) -> float:
         return weight_at(self.weight_spec, progress)
@@ -68,11 +71,14 @@ class ObjectiveRegistry:
         self._terms[term.name] = term
 
     def terms_for(self, wanted: Sequence[str], capabilities: dict[str, bool],
-                  weights: dict[str, object], where: str) -> list[WeightedTerm]:
+                  weights: dict[str, object], where: str,
+                  options: Optional[dict] = None) -> list[WeightedTerm]:
         """Resolve a stage's term list against capabilities. Unknown names
         and unmet capabilities are config errors -- never silent skips.
         `weights` maps term name -> float | [start, end] schedule; a term
-        without an entry uses weight 1.0."""
+        without an entry uses weight 1.0. `options` maps term name ->
+        dict of per-stage term config (passed to compute as `options`)."""
+        options = options or {}
         out = []
         for name in wanted:
             if name not in self._terms:
@@ -83,7 +89,8 @@ class ObjectiveRegistry:
             if missing:
                 raise ValueError(f"{where}: objective '{name}' requires capabilities {missing} "
                                  f"the agent does not declare")
-            out.append(WeightedTerm(term, weights.get(name, 1.0)))
+            out.append(WeightedTerm(term, weights.get(name, 1.0),
+                                    dict(options.get(name) or {})))
         return out
 
 
@@ -104,11 +111,18 @@ def _masked_mean(values: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Te
 
 
 class ActorBC(ObjectiveTerm):
-    """Behavior cloning of the teacher's action at every visited state."""
+    """Behavior cloning of the teacher's action at every visited state.
+
+    `options["class_weights"]` (stage config `actor_bc_class_weights`)
+    breaks a majority-class collapse (MANIFOLD_FIXES #2): "balanced"
+    reweights each class inversely to its frequency in the VALID batch
+    labels; a list of num_actions floats sets fixed weights. Only the LOSS
+    is reweighted -- holdout metrics stay unweighted so the two stay
+    comparable."""
 
     name = "actor_bc"
 
-    def compute(self, *, batch, model_outputs, agent, stage):
+    def compute(self, *, batch, model_outputs, agent, stage, options=None):
         if batch.teacher_actions is None:
             raise ValueError("actor_bc needs batch.teacher_actions (DAgger/oracle labels)")
         logits = model_outputs["action_logits"]
@@ -116,7 +130,35 @@ class ActorBC(ObjectiveTerm):
         losses = F.cross_entropy(
             logits.reshape(-1, logits.size(-1)), expert.reshape(-1), reduction="none"
         ).reshape(logits.shape[:-1])
+        spec = (options or {}).get("class_weights")
+        if spec is not None:
+            losses = losses * self._example_weights(spec, expert, batch.valid_mask, logits)
         return _masked_mean(losses, batch.valid_mask)
+
+    @staticmethod
+    def _example_weights(spec, expert, valid_mask, logits):
+        num_classes = logits.size(-1)
+        device, dtype = logits.device, logits.dtype
+        flat = expert.reshape(-1).to(device)
+        if isinstance(spec, str):
+            if spec != "balanced":
+                raise ValueError(f"actor_bc class_weights: unknown mode {spec!r} "
+                                 "(expected 'balanced' or a list of floats)")
+            if valid_mask is None:
+                m = torch.ones(flat.shape, dtype=torch.bool, device=device)
+            else:
+                m = valid_mask.reshape(-1).to(device=device, dtype=torch.bool)
+            counts = torch.bincount(flat[m], minlength=num_classes).to(dtype)
+            total = m.sum().to(dtype).clamp(min=1.0)
+            cls_w = torch.where(counts > 0,
+                                total / (num_classes * counts.clamp(min=1.0)),
+                                torch.zeros_like(counts))
+            return cls_w[flat].reshape(expert.shape)
+        weights = torch.as_tensor(spec, dtype=dtype, device=device)
+        if weights.numel() != num_classes:
+            raise ValueError(f"actor_bc class_weights list has {weights.numel()} "
+                             f"entries, expected num_actions={num_classes}")
+        return weights[flat].reshape(expert.shape)
 
 
 class GazeBC(ObjectiveTerm):
@@ -127,7 +169,7 @@ class GazeBC(ObjectiveTerm):
     name = "gaze_bc"
     required_capabilities = frozenset({"gaze_policy"})
 
-    def compute(self, *, batch, model_outputs, agent, stage):
+    def compute(self, *, batch, model_outputs, agent, stage, options=None):
         if batch.teacher_gaze is None:
             return model_outputs["action_logits"].new_zeros(())
         centers = model_outputs["policy_gaze_centers"]
@@ -143,7 +185,7 @@ class GazeBC(ObjectiveTerm):
 class ValueMSE(ObjectiveTerm):
     name = "value"
 
-    def compute(self, *, batch, model_outputs, agent, stage):
+    def compute(self, *, batch, model_outputs, agent, stage, options=None):
         if batch.returns is None:
             raise ValueError("value objective needs batch.returns (run GAE first)")
         err = F.mse_loss(model_outputs["values"], batch.returns.to(model_outputs["values"].dtype),
@@ -161,7 +203,7 @@ class PPOClip(ObjectiveTerm):
     def __init__(self, clip_epsilon: float):
         self.clip_epsilon = float(clip_epsilon)
 
-    def compute(self, *, batch, model_outputs, agent, stage):
+    def compute(self, *, batch, model_outputs, agent, stage, options=None):
         if batch.old_log_prob is None or batch.advantages is None:
             raise ValueError("ppo_clip needs old_log_prob + advantages")
         logp = model_outputs["action_log_prob"]
@@ -175,7 +217,7 @@ class PPOClip(ObjectiveTerm):
 class EntropyBonus(ObjectiveTerm):
     name = "entropy"
 
-    def compute(self, *, batch, model_outputs, agent, stage):
+    def compute(self, *, batch, model_outputs, agent, stage, options=None):
         return _masked_mean(model_outputs["action_entropy"].float(), batch.valid_mask)
 
 
@@ -188,7 +230,7 @@ class ClosureReg(ObjectiveTerm):
     def __init__(self, kl: float = 1e-3, criticality: float = 1e-2, usage: float = 1e-3):
         self.kl, self.criticality, self.usage = float(kl), float(criticality), float(usage)
 
-    def compute(self, *, batch, model_outputs, agent, stage):
+    def compute(self, *, batch, model_outputs, agent, stage, options=None):
         return (self.kl * model_outputs["closure_kl"]
                 + self.criticality * model_outputs["closure_crit"]
                 + self.usage * model_outputs["usage_loss"])
@@ -210,7 +252,8 @@ def weighted_total(terms: list[WeightedTerm], *, progress: float, batch, model_o
     total = None
     parts: dict[str, float] = {}
     for wt in terms:
-        value = wt.term.compute(batch=batch, model_outputs=model_outputs, agent=agent, stage=stage)
+        value = wt.term.compute(batch=batch, model_outputs=model_outputs, agent=agent,
+                                stage=stage, options=wt.options)
         w = float(overrides.get(wt.term.name, wt.weight(progress))) if overrides else wt.weight(progress)
         weighted = w * value
         total = weighted if total is None else total + weighted

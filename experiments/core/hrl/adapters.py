@@ -154,6 +154,7 @@ DEFAULT_CAPABILITIES = {
     "representation_sequence": False,  # exposes readout_seq for future ALLO terms
     "closure_regularizers": False,  # closure_kl/crit/usage outputs
     "privileged_critic": False,     # critic consumes privileged inputs
+    "sde_routing": False,           # honors stochastic_sde/write_gate forward kwargs
 }
 
 
