@@ -1,0 +1,142 @@
+# mux-cmhc-250m-schema-arm0-hostbound.yaml -- schema conditioning ablation
+# arm0 (unconditioned): simplicial_schema_conditioning_plan-v3.md Section 4.2.
+# All four arms: identical warm start / data / seed / phase / optimizer;
+# ONLY model.schema.cond_mode differs. Arm 0 runs the same draft-loss code
+# path with a no-op manager, so the ablation isolates the conditioning
+# mechanism itself.
+#
+# HOST-BOUND (see test_configs.py exclusion). Validate on the host:
+#   python core/cli.py check experiments/configs/mux-cmhc-250m-schema-arm0-hostbound.yaml
+# Launch (fresh --run-dir, never reuse the old run dir):
+#   python core/cli.py run experiments/configs/mux-cmhc-250m-schema-arm0-hostbound.yaml \
+#       --run-dir ~/.local/share/llung/runs/schema-arm0
+# mux-cmhc-250m-armA-hostbound.yaml -- P4 arm A (control): plain AdamW on
+# every parameter, CBP off (HOLON_CBP_INTEGRATION_PLAN.md P4).
+#
+# HOST-BOUND: absolute data/checkpoint paths point at THIS machine's runs
+# dir -- excluded from the image-portability rules in
+# core/tests/test_configs.py (like the v36 parity configs), validated by
+# running cli.py check on the host.
+#
+# Usage (check only; launch with an explicit fresh --run-dir, NEVER reuse
+# the old run dir):
+#   python core/cli.py check experiments/configs/mux-cmhc-250m-holon-cbp-warmstart-hostbound.yaml
+#   python core/cli.py run experiments/configs/mux-cmhc-250m-holon-cbp-warmstart-hostbound.yaml \
+#       --run-dir ~/.local/share/llung/runs/mux-cmhc-holon-cbp-1
+#
+# Design notes:
+#  - init.restore_aux: true -> the LoopRig whitener/router EMAs and
+#    counters continue from the completed run (all comparison arms should
+#    agree on this); the old optimizer/CBP state is NOT loaded (new run).
+#  - task.ntp_steps: 0 -> the run starts directly in the loop phase, like
+#    the big run's own "nextlat" phase.
+#  - The shown lr 1.5e-4 is the big run's nextlat-phase lr; tune the
+#    holon route via lr_mult after arm B (HOLON-only) is stable.
+seed: 0
+mode: pretrain
+device: auto
+
+init:
+  checkpoint: /home/leigh/.local/share/llung/runs/mux-cmhc-250m/checkpoints/latest.pt
+  # strict: the checkpoint predates the engram_slot params (current code
+  # always builds them when the NextLat head exists), so strict cannot
+  # load: those keys stay at init, everything else loads. The load report
+  # in train.log/meta.json lists exactly what was missing.
+  strict: false
+  restore_aux: true
+
+model:
+  factory: models/mux_loop.py:MuxLoop
+  d_model: 256
+  vocab_size: 65536
+  n_heads: 4
+  d_ff: 512
+  n_layers: 4
+  max_len: 640
+  attn_impl: auto
+  dropout: 0.0
+  n_latents: 4
+  max_span: 16
+  beta: 1.0
+  loop_min: 1
+  loop_max: 16
+  feedback: projected
+  feedback_opts: {scale: embedding}
+  gamma: 1.0
+  gamma_warmup: 100
+  gamma_ramp: 150
+  global_loss: relative
+  loop_sampler: fixed
+  loop_bptt: 4
+  mux_normalize: true
+  mux_temperature: 0.2
+  step_emb_scale: 0.02
+  vicreg_weight: 0.0
+  residual: cmhc
+  residual_opts: {n: 4, gamma: 0.9, num_fracs: 1, num_model_layers: 4,
+                  stream_embed: true, reduce: sum, stream_split: true}
+  tok_emb_scale: 0.02
+  loop: {d_model: 256, max_steps: 32}
+  prefix_attention_window: 512   # == seq: full causal context
+  ntp_loop: true              # raw-window NTP through the latent loop (the SFT path)
+  ntp_prefix: 384
+  ntp_phases: [schema_sft]    # phase names that run the ntp path (v3 4.4)
+  schema:
+    enabled: true
+    n_nodes: 256
+    k_latent: 64
+    dt: 0.15
+    horizon: 6               # M: chunk rollout length
+    w: 0.1                   # total schema-loss weight
+    kd_w: 1.0                # distillation KL vs post-final_ln teacher
+    lat_w: 1.0               # latent regression
+    t_teach: 1.0
+    closed_loop_steps: 300   # state teacher-forcing anneal
+    cond_mode: none     # THE ablation knob
+    cond_draft_loops: 2      # K_draft (shallow loop depth)
+    cond_draft_kd_w: 1.0
+    cond_draft_ce_w: 0.5
+
+  heads:
+    jepa: {proj_dim: 128, n_heads: 4, dropout: 0.2, queue: 0,
+           w: 0.0, ntp_w: 0.0, unif_w: 0.0, encode_k: 2, bptt_loop: 2}
+    nextlat: {microns: /home/leigh/.local/share/llung/runs/mock_microns,
+              n_nodes: 256, k_latent: 64, mux_width: 4, w: 0.1}
+    sadl: {w: 0.0}
+    distill: {alpha: 0.0, tau: 2.0, teacher_k: 4}
+    hinges: {cos_margin: 0.5, cos_w: 1.0, cf_target: 0.35, cf_w: 2.0,
+             lags: [1, 2, 4]}
+    bptt: 4
+    probe_every: 100
+    chunk: 64
+
+task:
+  factory: models/token_mux.py:TokenMux
+  path: /home/leigh/.local/share/llung/runs/data/muxtok_multidomain
+  seq: 512
+  lq: 384
+  lt: 100
+  la: 28
+  val_size: 32
+  ntp_steps: 30000    # plain NTP windows for the whole SFT phase
+
+train:
+  phases:
+    - name: schema_sft
+      steps: 1000
+      lr: 1.5e-4
+      warmup_steps: 50
+      lr_schedule: cosine
+  batch_size: 16
+  eval_batch_size: 16
+  optimizer: adamw
+  betas: [0.9, 0.95]
+  lr: 1.5e-4
+  weight_decay: 0.01
+  grad_clip: 1.0
+  label_smoothing: 0.05
+  chunk_steps: 0
+  checkpoint_every: 500
+  keep_checkpoints: 6
+  guards:
+    - {metric: grad_norm, above: 600, streak: 5, window: 10, abort: GRADIENT BLOW-UP}

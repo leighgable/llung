@@ -13,13 +13,15 @@ import yaml
 
 import train
 
-# The mux-cmhc-toy64-v36-{p1,p2} configs are HOST-BOUND parity
-# reproductions of run mux-cmhc-toy64-v35 (V36_CORE_INTEGRATION_PLAN.md
-# P8): they point at this machine's runs/ data dir by absolute path and
-# are validated by runs/mux-cmhc-toy64-v36-p2/PARITY.md, not by the
-# image-portability rules below.
+# Host-bound configs -- absolute data/checkpoint paths pointing at this
+# machine's runs/ dir -- are validated by running cli.py check on the
+# host, not by the image-portability rules below. The mux-cmhc-toy64-v36-*
+# pair reproduces the v35 run (V36_CORE_INTEGRATION_PLAN.md P8); the
+# *-hostbound configs are the HOLON/CBP warm-start experiments
+# (HOLON_CBP_INTEGRATION_PLAN.md P3/P4).
 CONFIGS = sorted(p for p in (train.EXPERIMENTS / "configs").glob("*.yaml")
-                 if not p.name.startswith("mux-cmhc-toy64-v36-"))
+                 if not p.name.startswith("mux-cmhc-toy64-v36-")
+                 and not p.name.endswith("-hostbound.yaml"))
 
 # models/cmhc.py keeps `residual_scale` for old checkpoints ("legacy,
 # unused in v18"), so check() reports it as gradient-free. Any OTHER

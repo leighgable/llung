@@ -385,51 +385,123 @@ Bugs found by the tests and fixed (each a general lesson):
 4. `torch.median` picks the LOWER middle element for even sizes (utility
    re-seeding is 7 for range(16), not 7.5).
 
-### P1 — Mixed optimizer construction
+### P1 — Mixed optimizer construction — DONE
 
-- Extend route parsing and add `OptimizerStack`, ownership validation, flattened
-  LR groups, named state, and cleanup.
-- Preserve raw torch optimizer construction for all legacy configurations.
-- Test disjoint coverage, first-match behavior, tied parameters, invalid options,
-  scheduled LR application, and one global clip before all optimizer steps.
+- `optimization.build_mixed_stack(named_params, tr, base_optimizer)`:
+  per-rule `optimizer` (adam | adamw | sgd | holon; default
+  `train.optimizer`) and holon-only `options`, validated against the
+  live `HOLON.__init__` signature (inspect-derived allow-list, so it
+  cannot drift). One named `Route` per rule (`holon`, `adamw`,
+  `adamw_2`, ...); first-match-wins; empty rule / uncovered param /
+  unknown algorithm / unknown rule or option keys / banned authority
+  keys (`options.lr|weight_decay|params`) / `use_kfac: true` all raise
+  loudly. `lr_mult`/`weight_decay` ride on the group the engine already
+  schedules.
+- `train.make_optimizer` dispatches: any rule selecting a non-fallback
+  algorithm or carrying options -> `OptimizerStack`; otherwise the
+  legacy single torch optimizer, byte-identical schema (old checkpoints
+  load unchanged). Engine call sites untouched: the stack speaks
+  `param_groups` (flattened, LR-schedulable), `zero_grad`, one `step`,
+  versioned `state_dict` with a route fingerprint.
+- Single LR authority guard: a holon route whose bucket holds a 1-D or
+  min-dim-<4 matrix raises (HOLON's internal AdamW fallback would be a
+  second, unscheduled LR) -- route weights only, e.g.
+  `core.blocks.*.ff.*.weight`.
+- Tests: `core/tests/test_mixed_optimizers.py` (22): legacy fast path,
+  disjoint ownership, tied parameters, first-match wins, route-name
+  dedup, all validation errors, scheduled LR per route incl. per-block
+  phase reset, checkpoint round-trip, end-to-end pretrain + phases runs.
 
-### P2 — Engine and persistence integration
+Deviation from the plan text: construction errors surface at run start
+(like today's `param_groups` errors); wiring the stack into `check()`
+is deferred to P2 with the rest of the trainer integration.
 
-- Wire stack construction/step/metrics/close into pretrain and phase paths.
-- Add fixed metrics columns, `check()` validation, versioned resume, and source
-  provenance.
-- Add optional `init.restore_aux` without changing default warm-start behavior.
-- Test old-checkpoint compatibility, route-change rejection, chunk/resume parity,
-  and exception-safe hook removal.
+### P2 — Engine and persistence integration — DONE
 
-### P3 — `MuxLoop` opt-in and smoke configs
+- `make_training_stack(model, tr)`: the single construction site behind
+  `run_pretrain` / `run_phases` / `run_rl` -- P1 routing plus CBP via
+  `build_cbp`. Legacy configs (no cbp) still get the raw torch optimizer;
+  CBP wraps one route named after `train.optimizer`.
+- Fixed metrics columns from run start: `lr_<route>` per stack route
+  (alongside the legacy `lr`) and `cbp_recycled` / `cbp_recycled_total` /
+  `cbp_units` when CBP is on; `optimization.planned_route_names(tr)`
+  derives the names through the same `_compiled_rules` validation, so
+  headers and construction cannot drift apart. Values merge from
+  `stack.metrics()` in every mode's row.
+- Lifecycle: modes register the stack on `Runner.training_opt`;
+  `Runner.close()` (always reached from `execute()`'s finally, incl.
+  chunk stops, guard trips and FAILED runs) removes CBP hooks / closes
+  HOLON.
+- `check()` builds and closes the real stack: bad routes, invalid holon
+  options, a missing model CBP hook, or unmatched include/exclude globs
+  fail before launch; the report names the routes.
+- Resume: optimizer-state load errors (route/algorithm/param-count
+  fingerprint, CBP config/unit/shape changes) convert to `ResumeError`
+  (user error, no FAILED sentinel). Chunked+resumed mixed/CBP runs
+  reproduce uninterrupted runs bit-for-bit (new parity test).
+- `init.restore_aux: true`: a NEW warm-started run may adopt the
+  checkpoint's model-side aux (save_aux/load_aux); default stays
+  weights-only.
+- Provenance: meta.json `core_impl` records sha256 of
+  holon_optimizer.py / optimization.py / continual_backprop.py.
+- Tests: `core/tests/test_stack_integration.py` (12): columns, recycling
+  totals, mixed+CBP values, chunk/resume parity, route & CBP-config
+  rejection, restore_aux (continues vs weights-only), check()
+  validation, provenance hashes, guard-trip exception path.
 
-- Implement `continual_backprop_units()` on `MuxLoop`.
-- Add tiny standard and gated toy adapters under `core/tests/toy_models.py` for
-  engine-level tests; add a small MuxLoop smoke test under `core/tests`.
-- Add new experimental configs rather than editing the completed run. Run
-  `cli.py check` on CPU for tiny shapes and on the target GPU for the real shape.
+### P3 — `MuxLoop` opt-in and smoke configs — DONE
 
-### P4 — Controlled target-run experiment
+- `MuxLoop.continual_backprop_units()`: advertises the four trunk MLPs
+  (`core.blocks.{i}.ff`: `ff.0` up, `ff.2` down, d_ff=512) -- validated
+  by `normalize_units` in a unit test; partial-model recycling is now a
+  config-only include/exclude operation.
+- Toy adapters in `core/tests/toy_models.py`: `CBPProbe` (standard MLP,
+  added in P2) and `GatedCBPProbe` (up/gate/down) -- the engine test
+  proves the gated protocol recycles through a real run.
+- `core/tests/test_mux_loop.py::test_holon_cbp_smoke_run`: the real
+  tiny MuxLoop (3-phase curriculum, cmHC rig, NextLat head) through the
+  full stack -- HOLON on `core.blocks.*.ff.*.weight`, AdamW elsewhere,
+  CBP on the same MLPs -- to DONE with `lr_holon`/`lr_adamw`/`cbp_*`
+  columns live and recycling totals > 0.
+- `experiments/configs/mux-cmhc-250m-holon-cbp-warmstart-hostbound.yaml`:
+  the P4 arm-D experiment as a config -- warm start from the completed
+  run (`restore_aux: true`), `ntp_steps: 0` (starts in the loop phase),
+  holon-on-MLP-matrices routing, CBP rate 1e-4 / maturity 500.
+  `cli.py check` passes on the host GPU: 173 tensors / 42.9M values load
+  (only the 4 expected `engram_slot` keys stay at init -- the checkpoint
+  predates them, so `strict: false` with the reason documented),
+  `optimizer: OptimizerStack(holon, adamw)` validated on the 21M-param
+  model, finite val_loss 8.42.
+- `core/tests/test_configs.py`: the host-bound exclusion generalizes to
+  `*-hostbound.yaml` (the old v36 prefix rule is kept).
 
-Use the same warm-start checkpoint, data order, seed, phase, batch size,
-gradient clipping, and evaluation cadence in a 2x2 comparison:
+### P4 — Controlled target-run experiment — LAUNCHED
 
-| Arm | MLP optimizer | CBP |
-|---|---|---|
-| A | AdamW | off |
-| B | HOLON | off |
-| C | AdamW | on |
-| D | HOLON | on |
+Smoke phase + checkpoint verification complete; report at
+`core/HOLON_CBP_P4_SMOKE.md`. Summary:
 
-This separates optimizer effects from CBP effects. Start with a short smoke run
-(reduced maturity only in the smoke config), then run long enough to cross the
-real maturity gate and observe multiple recycling events.
+- Arm configs A/B/C created (D was P3's); `cli.py check` passes on all
+  four on the host GPU. Full arms launched sequentially (detached) by
+  `scripts/p4-launch-arms.sh` -> `~/.local/share/llung/runs/p4-arm{A..D}`,
+  log `~/.local/share/llung/runs/p4-launch.log`.
+- Checkpoint-state verification (the explicit deliverable): the arm D
+  smoke checkpoint carries `optimizer.format="llung-optimizer-stack-v1"`
+  with the holon route's `buf`/`log_alpha` state (8 matrices, 1.05M
+  params), the adamw route's moments (122 tensors), and the versioned
+  CBP payload (per-unit `utility[512]`/`age[512]`/budget, config
+  fingerprint, `total_recycled`) alongside model/aux/rng; it loads into
+  a fresh stack, and a 5-step `--resume` continued exactly (counter
+  carried over, loss improving). Durable regression test added.
+- Smoke (25 steps, reduced maturity 20): all arms finite and stable;
+  HOLON overhead <8% step time, peak memory identical; first recycling
+  at step 20 exactly as the fractional budget predicts.
+- Pre-existing quirk noted: execute()'s final post-DONE checkpoint is
+  weights-only and rewrites `step_{N}.pt` on checkpoint-boundary ends —
+  harmless for resume, engine fix deferred.
 
-Record val/train loss, existing NextLat/routing diagnostics, grad norm, per-arm
-wall time and peak memory, per-algorithm LR, and CBP counts. Promotion requires
-finite/stable training and an improvement over the matched AdamW control, not
-merely successful recycling.
+Analysis (after the arms finish) per the report's checklist: val_loss +
+NextLat/routing trajectories vs the matched AdamW control, grad-norm
+stability around recycling events, cost deltas, CBP count sanity.
 
 ## Test matrix and acceptance criteria
 

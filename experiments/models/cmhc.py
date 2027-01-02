@@ -691,6 +691,25 @@ class CMHCLite(Module):
             z_dyn = dynamic_residual - dynamic_residual.mean(-1, keepdim=True)
             z_dyn = z_dyn / (z_dyn.std(-1, keepdim=True) + 1e-5)
             res_coeff = self.gamma_dyn * z_dyn + static_residual
+            # schema conditioning (plan-v3 Section 4.2): transient
+            # permutation-logit bias, set on this sublayer for exactly one
+            # width_connection (the next trunk call), cleared on read.
+            # Applied AFTER the z-score so alpha_prior has direct logit
+            # meaning; SNR accumulates as tensors (drained at row time).
+            prior_bias = getattr(self, '_router_prior_bias', None)
+            if prior_bias is not None:
+                self._router_prior_bias = None
+                pb = prior_bias.to(res_coeff.dtype)
+                # res_coeff is [B, T, f, n_perms]: pad the bias over the
+                # middle axes (never the batch or permutation axes)
+                while pb.dim() < res_coeff.dim():
+                    pb = pb.unsqueeze(1)
+                acc = (pb.float().pow(2).mean(-1)
+                       / res_coeff.detach().float().pow(2).mean(-1).clamp_min(1e-12))
+                s = getattr(self, '_router_prior_snr_sum', None)
+                self._router_prior_snr_sum = acc if s is None else s + acc
+                self._router_prior_snr_count = getattr(self, '_router_prior_snr_count', 0) + 1
+                res_coeff = res_coeff + pb
             # llung: router temperature + access to the PRE-softmax logits.
             # tau > 1 keeps the mixture in the high-gradient regime of the
             # softmax; a penalty in logit space does not vanish when alpha

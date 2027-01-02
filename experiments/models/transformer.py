@@ -506,7 +506,9 @@ class LatentLM(nn.Module):
                            n_latents: int | None = None, bptt: int | None = None, return_sources: bool = False,
                            return_mux_logits: bool = False, mux_tau: float = 1.0,
                            return_ntp: bool = False, append_eot: bool = True,
-                           engram_mem: torch.Tensor | None = None):
+                           engram_mem: torch.Tensor | None = None,
+                           schema_u: torch.Tensor | None = None,
+                           schema_cond: object | None = None):
         """Run the latent loop. q_ids: [B, Lq] should END with <bot>.
         answer_ids: [B, La] discrete answer tokens.
         Returns latents [B, K, D], answer_logits [B, La, V], h_answer [B, D].
@@ -540,6 +542,14 @@ class LatentLM(nn.Module):
         ENGRAM: when a NextLat head installed ``engram_slot`` on the core, it
         transforms ``q_emb`` immediately after token lookup, once at k=0.
         Recurrent latent tokens and the answer pass never re-apply it.
+
+        SCHEMA (plan-v3 Section 4): ``schema_cond`` + ``schema_u`` ([B, D],
+        one chunk prior constant across loop steps) condition the DRAFT
+        pass only -- the transient router bias is set before each latent-
+        feedback trunk call (cleared on read by width_connection) and the
+        answer pass always runs bias-free (clear_router_prior). The main /
+        verification pass passes schema_cond=None and is bit-identical to
+        an unconditioned call.
         """
         K = int(n_latents if n_latents is not None else self.cfg.n_latents)
         if K < 1:
@@ -561,10 +571,45 @@ class LatentLM(nn.Module):
             cache = DynamicCache()
             h_prompt = h = self.trunk(q_emb, P, cache)
             grad_on = torch.is_grad_enabled()
-            for k in range(K):                             # the loop: same trunk,
-                with torch.set_grad_enabled(grad_on and k >= first_grad):  # LOOP: truncation
+            try:
+                for k in range(K):                             # the loop: same trunk,
+                    with torch.set_grad_enabled(grad_on and k >= first_grad):  # LOOP: truncation
+                        sources.append(h[:, -1])
+                        if schema_cond is not None and schema_u is not None:
+                            schema_cond.apply_router_prior(schema_u)
+                        x = self.to_latent(h[:, -1])               # new latent token
+                        if schema_cond is not None and schema_u is not None:
+                            x = schema_cond.apply_entry_film(x, schema_u)
+                        if self.nextlat_inject is not None:        # predictive residual injection
+                            z_nl, h_hat = self.nextlat_head.predict_next(h[:, -1], x, z_nl)
+                            x = x + self.nextlat_inject(self.nextlat_inject_norm(h_hat.to(x.dtype)))
+                            z_nl = z_nl.detach()
+                        # Phase 2: normalize then inject step embedding to break fixed-point
+                        if self.cfg.step_emb_scale > 0:
+                            x = F.normalize(x, p=2, dim=-1) * x.norm(dim=-1, keepdim=True).mean()
+                            x = x + self.step_emb[k]
+                        latents.append(x)
+                        if k < K - 1:
+                            h = self.trunk(x.unsqueeze(1), P, cache)   # feed back (1 new position)
+            finally:
+                if schema_cond is not None:
+                    schema_cond.clear_router_prior()   # never leak into the answer pass
+            # answer pass: last latent, <eot>, then answer tokens (teacher forcing)
+            h = self.trunk(torch.cat([x.unsqueeze(1), tail], dim=1), P, cache)
+        else:
+            embeds = q_emb
+            h_prompt = None
+            try:
+                for k in range(K):                             # the loop: same trunk,
+                    h = self.trunk(embeds, P)                  # recurrently applied
+                    if k == 0:
+                        h_prompt = h
                     sources.append(h[:, -1])
+                    if schema_cond is not None and schema_u is not None:
+                        schema_cond.apply_router_prior(schema_u)
                     x = self.to_latent(h[:, -1])               # new latent token
+                    if schema_cond is not None and schema_u is not None:
+                        x = schema_cond.apply_entry_film(x, schema_u)
                     if self.nextlat_inject is not None:        # predictive residual injection
                         z_nl, h_hat = self.nextlat_head.predict_next(h[:, -1], x, z_nl)
                         x = x + self.nextlat_inject(self.nextlat_inject_norm(h_hat.to(x.dtype)))
@@ -574,29 +619,10 @@ class LatentLM(nn.Module):
                         x = F.normalize(x, p=2, dim=-1) * x.norm(dim=-1, keepdim=True).mean()
                         x = x + self.step_emb[k]
                     latents.append(x)
-                    if k < K - 1:
-                        h = self.trunk(x.unsqueeze(1), P, cache)   # feed back (1 new position)
-            # answer pass: last latent, <eot>, then answer tokens (teacher forcing)
-            h = self.trunk(torch.cat([x.unsqueeze(1), tail], dim=1), P, cache)
-        else:
-            embeds = q_emb
-            h_prompt = None
-            for k in range(K):                             # the loop: same trunk,
-                h = self.trunk(embeds, P)                  # recurrently applied
-                if k == 0:
-                    h_prompt = h
-                sources.append(h[:, -1])
-                x = self.to_latent(h[:, -1])               # new latent token
-                if self.nextlat_inject is not None:        # predictive residual injection
-                    z_nl, h_hat = self.nextlat_head.predict_next(h[:, -1], x, z_nl)
-                    x = x + self.nextlat_inject(self.nextlat_inject_norm(h_hat.to(x.dtype)))
-                    z_nl = z_nl.detach()
-                # Phase 2: normalize then inject step embedding to break fixed-point
-                if self.cfg.step_emb_scale > 0:
-                    x = F.normalize(x, p=2, dim=-1) * x.norm(dim=-1, keepdim=True).mean()
-                    x = x + self.step_emb[k]
-                latents.append(x)
-                embeds = torch.cat([embeds, x.unsqueeze(1)], dim=1)   # feed back
+                    embeds = torch.cat([embeds, x.unsqueeze(1)], dim=1)   # feed back
+            finally:
+                if schema_cond is not None:
+                    schema_cond.clear_router_prior()
             h = self.trunk(torch.cat([embeds, tail], dim=1), P)
         h_ans = h[:, -answer_ids.shape[1]:]            # positions predicting answer
         stacked_latents = torch.stack(latents, dim=1)
@@ -617,7 +643,9 @@ class LatentLM(nn.Module):
 
     def forward_ntp(self, ids: torch.Tensor, prefix: int,
                     n_latents: int | None = None, bptt: int | None = None,
-                    engram_mem: torch.Tensor | None = None):
+                    engram_mem: torch.Tensor | None = None,
+                    schema_u: torch.Tensor | None = None,
+                    schema_cond: object | None = None):
         """Raw-window NTP through the latent loop, without an inserted EOT.
 
         ``ids`` includes the final target token. The first ``prefix`` tokens
@@ -633,6 +661,7 @@ class LatentLM(nn.Module):
         return self.forward_continuous(
             ids[:, :p], ids[:, p:], n_latents=n_latents, bptt=bptt,
             return_ntp=True, append_eot=False, engram_mem=engram_mem,
+            schema_u=schema_u, schema_cond=schema_cond,
         )
 
     def forward_discrete(self, q_ids: torch.Tensor, trace_ids: torch.Tensor,

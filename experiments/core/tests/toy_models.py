@@ -99,3 +99,31 @@ class TinyLM(torch.nn.Module):
 
     def forward(self, ids):
         return self.out(torch.tanh(self.emb(ids)))
+
+
+class CBPProbe(MLP):
+    """MLP that advertises its hidden layer as a continual-backprop
+    unit (engine P2 integration tests): net.1 (seq_len->hidden) up,
+    net.3 (hidden->n_classes) down, d_ff = hidden."""
+
+    def continual_backprop_units(self):
+        return [{"name": "net.1", "in": (self.net[1],), "out": self.net[3]}]
+
+
+class GatedCBPProbe(torch.nn.Module):
+    """Gated (up, gate, down) MLP advertising a CBP unit -- the engine is
+    unit-shape-agnostic; this proves the gated protocol recycles through
+    a real run too."""
+
+    def __init__(self, seq_len: int = 6, hidden: int = 8, n_classes: int = 2):
+        super().__init__()
+        self.up = torch.nn.Linear(seq_len, hidden, bias=False)
+        self.gate = torch.nn.Linear(seq_len, hidden, bias=False)
+        self.down = torch.nn.Linear(hidden, n_classes)
+
+    def forward(self, x):
+        x = x.reshape(x.shape[0], -1)
+        return self.down(torch.nn.functional.silu(self.gate(x)) * self.up(x))
+
+    def continual_backprop_units(self):
+        return [{"name": "gated", "in": (self.up, self.gate), "out": self.down}]

@@ -378,3 +378,42 @@ def test_resume_rebuilds_teacher_consistently(tmp_path):
             break
     assert code == 0
     assert (run_dir / "DONE").exists()
+
+
+# ------------------------------------------------- HOLON/CBP smoke (P3)
+def test_advertises_valid_cbp_units(tmp_path):
+    """MuxLoop's CBP adapter: one unit per trunk MLP, valid per the core
+    protocol (HOLON_CBP_INTEGRATION_PLAN.md P3)."""
+    from continual_backprop import normalize_units
+    cfg = _config(tmp_path)
+    config = write_config(tmp_path / "units", cfg)
+    model, _ = train.build(cfg["model"], train.search_path(config))
+    units = normalize_units(model.continual_backprop_units())
+    assert [u.name for u in units] == ["core.blocks.0.ff", "core.blocks.1.ff"]
+    assert all(u.d_ff == 64 for u in units)
+
+
+def test_holon_cbp_smoke_run(tmp_path):
+    """The real MuxLoop through the P1/P2 stack: HOLON on the trunk MLP
+    matrices, AdamW everywhere else, CBP recycling the same MLPs --
+    one tiny run to DONE with the new columns live."""
+    cfg = _config(tmp_path)
+    cfg["train"]["param_groups"] = [
+        {"match": "core.blocks.*.ff.*.weight", "optimizer": "holon",
+         "options": {"momentum": 0.95, "hypergrad_lr": 0.06}},
+        *cfg["train"]["param_groups"],  # v35 groups below; catch-all last
+    ]
+    cfg["train"]["cbp"] = {
+        "enabled": True, "include": ["core.blocks.*.ff"],
+        "replacement_rate": 0.5, "maturity_threshold": 2, "utility_decay": 0.99,
+    }
+    run_dir = tmp_path / "holon_cbp"
+    assert train.execute(write_config(run_dir, cfg)) == 0, (run_dir / "FAILED").read_text()
+    rows = _rows(run_dir)
+    cols = list(rows[0])
+    for c in ("lr_holon", "lr_adamw", "cbp_recycled", "cbp_recycled_total", "cbp_units"):
+        assert c in cols, f"missing column {c} (have {cols})"
+    assert float(rows[-1]["cbp_recycled_total"]) > 0, "maturity 2 + rate 0.5 must recycle"
+    assert float(rows[-1]["cbp_units"]) == 2.0
+    losses = [float(r["train_loss"]) for r in rows]
+    assert all(l == l and abs(l) < 1e6 for l in losses)

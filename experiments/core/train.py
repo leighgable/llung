@@ -39,6 +39,9 @@ keyword arguments:
       convert: models/x.py:convert    # optional: fn(state_dict) -> state_dict
                                       # (rename a foreign backbone's keys)
       strict: false                   # true: every key must match exactly
+      restore_aux: false              # P2: also restore the checkpoint's
+                                      # model-side aux state (save_aux/load_aux)
+                                      # on a NEW run; default false = weights only
 
 If the model defines `training_loss(x, y) -> (loss, parts)`, the engine
 uses it instead of `task.loss(model(x), y)` -- for models whose objective
@@ -60,8 +63,30 @@ train.param_groups: split named parameters into optimizer groups.
     scales the scheduled lr within that group (matched once, at optimizer
     construction -- no per-step scanning).
 
+    A rule may also select a per-group ALGORITHM (HOLON_CBP plan P1):
+    [{match: "core.blocks.*.ff.*.weight", optimizer: holon,
+      options: {momentum: 0.95, hypergrad_lr: 0.06}},
+     {match: "*", optimizer: adamw}]
+    `optimizer` is adam | adamw | sgd | holon (default: train.optimizer);
+    `options` carries holon kwargs (never lr/weight_decay/params -- those
+    stay on the rule/schedule as the single authority). Mixed selection
+    builds an OptimizerStack (one named optimizer per rule) behind the
+    same optimizer protocol; uniform selection keeps the legacy single
+    optimizer and checkpoint schema.
+
 train.betas: optional [beta1, beta2] for adam / adamw (default: the
     torch defaults). The looping-latent runs use [0.9, 0.95].
+
+train.cbp: continual backpropagation (P2; core/continual_backprop.py),
+    off by default. The model must advertise units via a
+    `continual_backprop_units()` hook (list of {name, in, out});
+    recycling runs once per optimizer step, after every optimizer:
+    enabled: false            # true requires the model hook
+    include: ["*"]            # globs on the advertised unit names
+    exclude: []
+    replacement_rate: 1.0e-4  # fraction of d_ff per unit per step (0 = hooks only)
+    maturity_threshold: 500   # real training forward calls before eligible
+    utility_decay: 0.99
 
 train.label_smoothing: amount > 0 (default 0) applied to F.cross_entropy
 calls made during pretrain/distill training. A model can veto per step
@@ -189,6 +214,8 @@ from torch.utils.tensorboard import SummaryWriter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import monitor  # noqa: E402  (torch-free; owns the monitor: config section)
+import optimization  # noqa: E402  (OptimizerStack + mixed-algorithm routing)
+from continual_backprop import build_cbp  # noqa: E402
 
 CORE = Path(__file__).resolve().parent
 EXPERIMENTS = CORE.parent
@@ -206,7 +233,10 @@ DEFAULTS = {
     "device": "auto",  # auto | cpu | cuda | cuda:N
     "model": {"factory": None},
     "task": {"factory": "parity"},
-    "init": {"checkpoint": None, "convert": None, "strict": False},
+    "init": {"checkpoint": None, "convert": None, "strict": False,
+             "restore_aux": False},  # P2: new-run warm start restores the
+                                    # checkpoint's model aux (save_aux/load_aux)
+                                    # too; default false = weights only
     "train": {
         # pretrain / distill / rl ("epoch" = one eval + metrics row)
         "epochs": 10,
@@ -236,7 +266,11 @@ DEFAULTS = {
         # shared
         "label_smoothing": 0.0,  # F.cross_entropy smoothing in pretrain/distill;
                                  # models veto per step via `label_smoothing_on`
-        "param_groups": None,  # [{match, weight_decay, lr_mult}] or None = one group
+        "param_groups": None,  # [{match, weight_decay, lr_mult, optimizer?,
+                                #   options?}] or None = one group
+        "cbp": None,  # {enabled, include, exclude, replacement_rate,
+                       # maturity_threshold, utility_decay} or None = off
+                       # (core/continual_backprop.py)
         "chunk_steps": 0,  # >0: snapshot + exit 2 after N steps (LLUNG_CHUNK_STEPS
                            # env wins); `cli.py resume` continues the run
         "guards": [],  # [{metric, above|below, streak, window, abort}] -> GuardTrip
@@ -705,7 +739,7 @@ def _base_optimizer(name: str, param_groups: list[dict], lr: float, wd: float,
     raise ValueError(f"unknown optimizer '{name}' (adam | adamw | sgd)")
 
 
-def make_optimizer(named_params, tr: dict) -> torch.optim.Optimizer:
+def make_optimizer(named_params, tr: dict) -> torch.optim.Optimizer | optimization.OptimizerStack:
     """Build the optimizer from `train` config.
 
     Without `train.param_groups`: one group over every parameter, exactly
@@ -713,10 +747,33 @@ def make_optimizer(named_params, tr: dict) -> torch.optim.Optimizer:
     weight_decay, lr_mult}` forms a group (first match wins; a catch-all
     '*' rule is required so no parameter is skipped). A pattern that
     matches nothing, or a parameter no pattern covers, raises here -- the
-    run fails in `cli.py check`, not silently in training. Matching runs
+    run fails at start, not silently in training. Matching runs
     ONCE at construction, so a 50M-param model pays no per-step cost.
     `lr_mult` rides on the group; the training loop multiplies the
-    scheduled lr by it (`lr_at(...) * group['lr_mult']`)."""
+    scheduled lr by it (`lr_at(...) * group['lr_mult']`).
+
+    Mixed routing (HOLON_CBP_INTEGRATION_PLAN.md P1): a rule may also set
+    `optimizer` (adam | adamw | sgd | holon; default `train.optimizer`)
+    and, for holon, `options` (momentum, hypergrad_lr, ... -- everything
+    except lr/weight_decay/params). When any rule selects a different
+    algorithm or carries options, this returns an `optimization.OptimizerStack`
+    with one named optimizer per rule (routes: 'holon', 'adamw', 'adamw_2',
+    ...). The stack speaks the same protocol as a torch optimizer
+    (`param_groups` flattened for LR scheduling, `zero_grad`, one `step`,
+    versioned `state_dict`), so the training loops and checkpointing are
+    unchanged. When every rule resolves to the fallback algorithm with no
+    options, the legacy single torch optimizer is built instead -- old
+    configs and checkpoint schemas are byte-identical."""
+    fallback = str(tr["optimizer"]).lower()
+    for rule in tr.get("param_groups") or []:
+        if "options" in rule or str(rule.get("optimizer", fallback)).lower() != fallback:
+            return optimization.build_mixed_stack(named_params, tr, _base_optimizer)
+    return _make_legacy_optimizer(named_params, tr)
+
+
+def _make_legacy_optimizer(named_params, tr: dict) -> torch.optim.Optimizer:
+    """The pre-mixed-routing construction, verbatim: one torch optimizer
+    over all (possibly grouped) parameters."""
     entries = list(named_params)
     name = str(tr["optimizer"]).lower()
     lr, wd = float(tr["lr"]), float(tr["weight_decay"])
@@ -749,6 +806,36 @@ def make_optimizer(named_params, tr: dict) -> torch.optim.Optimizer:
             raise ValueError(f"train.param_groups: pattern '{pat}' matched no parameters")
         groups.append({"params": bucket, "weight_decay": gwd, "lr": lr, "lr_mult": mult})
     return _base_optimizer(name, groups, lr, wd, betas)
+
+
+def make_training_stack(model, tr: dict) -> torch.optim.Optimizer | optimization.OptimizerStack:
+    """The ONE construction site the training modes use (P2): P1 mixed
+    routing plus the optional continual-backprop manager. Without
+    train.cbp.enabled this is exactly `make_optimizer` (legacy configs
+    keep the raw torch optimizer and its checkpoint schema). With CBP, a
+    stack wraps the optimizer(s) so `step()` recycles after every
+    optimizer and `state_dict()` carries the versioned CBP payload.
+    Raises loudly on bad routing, bad holon options, a missing model
+    `continual_backprop_units()` hook, or unmatched include/exclude globs
+    -- `cli.py check` calls this so a bad config fails before launch."""
+    opt = make_optimizer(model.named_parameters(), tr)
+    cbp = build_cbp(model, tr.get("cbp"))
+    if cbp is None:
+        return opt
+    if isinstance(opt, optimization.OptimizerStack):
+        opt.cbp = cbp
+        return opt
+    algo = str(tr["optimizer"]).lower()
+    return optimization.OptimizerStack(
+        [optimization.Route(algo, algo, opt)], cbp=cbp)
+
+
+def _close_training_stack(opt) -> None:
+    """Remove CBP hooks / optimizer resources. Raw torch optimizers have
+    no close() and are untouched. Idempotent."""
+    close = getattr(opt, "close", None)
+    if callable(close):
+        close()
 
 
 class _LabelSmoothing:
@@ -1014,6 +1101,12 @@ class Runner:
         # skipped (same file).
         self.local_ckpt_dir = run_dir / "checkpoints"
         self.local_ckpt_dir.mkdir(parents=True, exist_ok=True)
+        # P2: the training modes register their optimizer/stack here so
+        # close() (always reached from execute()'s finally, incl. chunk
+        # stops and FAILED runs) removes CBP hooks and optimizer
+        # resources. Raw torch optimizers have no close() and are
+        # untouched.
+        self.training_opt: torch.optim.Optimizer | optimization.OptimizerStack | None = None
 
     def log(self, row: dict) -> None:
         row = {"step": self.step, "wall": round(time.time() - self.t0, 3), **row}
@@ -1071,6 +1164,9 @@ class Runner:
             raise ChunkStop(self.step)
 
     def close(self) -> None:
+        if self.training_opt is not None:
+            _close_training_stack(self.training_opt)
+            self.training_opt = None
         self.tb.close()
         self._f.close()
 
@@ -1080,7 +1176,12 @@ def metric_fields(mode: str, exp: "Experiment", metrics: dict, train_parts: list
     train_<k> for the parts training_loss returns IN TRAINING (eval-only
     parts such as accuracy sweeps get no empty train_ column), wall.
     Phase-curriculum runs (train.phases) replace the epoch header with a
-    step header carrying phase and K."""
+    step header carrying phase and K.
+
+    P2 extras, fixed from run start so resume headers stay stable:
+    `lr_<route>` per OptimizerStack route (mixed routing or CBP-on legacy
+    wrap) alongside the legacy `lr` column, and `cbp_recycled` /
+    `cbp_recycled_total` / `cbp_units` when train.cbp.enabled."""
     if mode == "pretrain" and exp.cfg["train"].get("phases"):
         cols = ["step", "phase", "K", "train_loss", "val_loss", "grad_norm",
                 "lr", "peak_mem_mb"]
@@ -1092,7 +1193,13 @@ def metric_fields(mode: str, exp: "Experiment", metrics: dict, train_parts: list
         train_cols = [f"train_{k}" for k in train_parts]
     else:
         train_cols = [f"train_{k[4:]}" for k in metrics if k.startswith("val_")]
-    return ["step", *cols, *(k for k in metrics if k not in cols), *train_cols, "wall"]
+    tr = exp.cfg["train"]
+    route_names = optimization.planned_route_names(tr)
+    lr_cols = [f"lr_{n}" for n in route_names] if route_names else []
+    cbp_cols = (["cbp_recycled", "cbp_recycled_total", "cbp_units"]
+                if (tr.get("cbp") or {}).get("enabled") else [])
+    return ["step", *cols, *lr_cols, *(k for k in metrics if k not in cols),
+            *train_cols, *cbp_cols, "wall"]
 
 
 def train_part_names(exp: "Experiment") -> list[str] | None:
@@ -1181,7 +1288,7 @@ def run_ga(r: Runner) -> None:
 def run_pretrain(r: Runner, teacher: torch.nn.Module | None = None) -> None:
     tr, exp = r.cfg["train"], r.exp
     alpha = float(r.cfg["distill"]["alpha"]) if teacher is not None else 0.0
-    opt = make_optimizer(r.model.named_parameters(), tr)
+    opt = make_training_stack(r.model, tr)
     epochs, per_epoch, bs = int(tr["epochs"]), int(tr["batches_per_epoch"]), int(tr["batch_size"])
     accum = max(1, int(tr.get("grad_accum", 1)))
     total_steps, opt_step = epochs * per_epoch, 0
@@ -1189,7 +1296,13 @@ def run_pretrain(r: Runner, teacher: torch.nn.Module | None = None) -> None:
     if r.resume_ckpt is not None:
         ck = r.resume_ckpt
         if ck.get("optimizer"):
-            opt.load_state_dict(ck["optimizer"])
+            try:
+                opt.load_state_dict(ck["optimizer"])
+            except ValueError as e:
+                # route/algorithm/shape changes between checkpoint and
+                # config are a USER error (fix the config or start a new
+                # run), not a run failure: no FAILED sentinel.
+                raise ResumeError(f"optimizer state incompatible with this config: {e}") from e
         else:
             print("resume: checkpoint has no optimizer state -- fresh optimizer", flush=True)
         start_epoch = int(ck["step"]) + 1
@@ -1199,6 +1312,7 @@ def run_pretrain(r: Runner, teacher: torch.nn.Module | None = None) -> None:
         raise ResumeError(f"checkpoint is at epoch {start_epoch - 1} of {epochs} -- nothing to resume")
     if teacher is not None and exp.custom_loss:
         raise ValueError("distill needs model outputs; this model computes its own loss (training_loss)")
+    r.training_opt = opt
     cuda = torch.device(r.device).type == "cuda"
     smoothing = _LabelSmoothing(float(tr.get("label_smoothing", 0.0)))
     with smoothing:
@@ -1248,6 +1362,8 @@ def run_pretrain(r: Runner, teacher: torch.nn.Module | None = None) -> None:
             }
             if teacher is not None:
                 row["distill_loss"] = round(distill_total / max(per_epoch, 1), 6)
+            if isinstance(opt, optimization.OptimizerStack):
+                row.update(opt.metrics())
             r.log(row)
             if _due(epoch, epochs, int(tr["checkpoint_every"])):
                 r.checkpoint(opt=opt)
@@ -1264,7 +1380,8 @@ def run_phases(r: Runner) -> None:
     `set_loop_context(phase, k, block, block_steps, fast_warm)` is called
     when defined; the engine never interprets the values."""
     tr, exp = r.cfg["train"], r.exp
-    opt = make_optimizer(r.model.named_parameters(), tr)
+    opt = make_training_stack(r.model, tr)
+    r.training_opt = opt
     bs, accum = int(tr["batch_size"]), max(1, int(tr.get("grad_accum", 1)))
     cuda = torch.device(r.device).type == "cuda"
     blocks = [(phase, k, n) for phase in tr["phases"] for k, n in _phase_blocks(phase)]
@@ -1276,7 +1393,10 @@ def run_phases(r: Runner) -> None:
     if r.resume_ckpt is not None:
         ck = r.resume_ckpt
         if ck.get("optimizer"):
-            opt.load_state_dict(ck["optimizer"])
+            try:
+                opt.load_state_dict(ck["optimizer"])
+            except ValueError as e:
+                raise ResumeError(f"optimizer state incompatible with this config: {e}") from e
         else:
             print("resume: checkpoint has no optimizer state -- fresh optimizer", flush=True)
         step = int(ck["step"])
@@ -1340,6 +1460,7 @@ def run_phases(r: Runner) -> None:
                         "grad_norm": round(grad_norm, 6),
                         "lr": float(f"{opt.param_groups[0]['lr']:.6g}"),
                         "peak_mem_mb": round(torch.cuda.max_memory_allocated(r.device) / 2**20, 1) if cuda else 0.0,
+                        **(opt.metrics() if isinstance(opt, optimization.OptimizerStack) else {}),
                         **metrics,
                         **{f"train_{key}": round(v, 6) for key, v in part_sums.items()},
                     }
@@ -1359,7 +1480,8 @@ def run_rl(r: Runner) -> None:
     if exp.custom_loss:
         raise ValueError("rl needs policy logits from model(x); this model computes its own loss (training_loss)")
     beta, steps = float(tr["entropy_beta"]), int(tr["steps"])
-    opt = make_optimizer(r.model.named_parameters(), tr)
+    opt = make_training_stack(r.model, tr)
+    r.training_opt = opt
     baseline = 0.0
     r.model.train()
     for step in range(1, steps + 1):
@@ -1384,6 +1506,7 @@ def run_rl(r: Runner) -> None:
                 "reward_min": round(float(rewards.min()), 6),
                 "policy_loss": round(float(loss.detach()), 6),
                 "entropy": round(float(entropy.detach()), 6),
+                **(opt.metrics() if isinstance(opt, optimization.OptimizerStack) else {}),
                 **metrics,
             }
         )
@@ -1487,6 +1610,14 @@ def provenance(run_dir: Path, config_path: Path, exp: Experiment) -> None:
         "n_params": exp.n_params,
         "init": exp.init_report,
         "sources": [str(s) for s in exp.sources],
+        # P2: the exact optimizer/CBP implementation a run used. These
+        # files are core (not per-run plug-in snapshots), so record
+        # immutable content hashes instead of copies.
+        "core_impl": {
+            p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in (CORE / "holon_optimizer.py", CORE / "optimization.py",
+                      CORE / "continual_backprop.py") if p.is_file()
+        },
         "resolved_config": exp.cfg,
     }
     (run_dir / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -1554,6 +1685,23 @@ def execute(config, mode: str | None = None, device: str | None = None,
             load_aux(exp.model, ckpt.get("aux"))
             _restore_rng(ckpt.get("rng"))
             print(f"resume: restored weights + aux from step {ckpt.get('step')}", flush=True)
+        else:
+            # P2: init.restore_aux -- a NEW run warm-started from an
+            # engine checkpoint may also adopt the checkpoint's model-side
+            # aux state (whitener EMAs, counters; save_aux/load_aux). Off
+            # by default: init.checkpoint remains weights-only.
+            init_ck = cfg.get("init") or {}
+            if init_ck.get("restore_aux") and init_ck.get("checkpoint"):
+                path = Path(init_ck["checkpoint"]).expanduser()
+                if not path.is_absolute():
+                    path = _resolve_file(str(path), search_path(config_path))
+                saved = torch.load(path, map_location="cpu", weights_only=False)
+                aux = saved.get("aux") if isinstance(saved, dict) else None
+                if aux is None:
+                    print(f"init: {path} holds no aux state -- restore_aux ignored", flush=True)
+                else:
+                    load_aux(exp.model, aux)
+                    print(f"init: restored aux state from {path}", flush=True)
         provenance(run_dir, config_path, exp)
         append = None
         if resume:
@@ -1676,6 +1824,20 @@ def check(config, mode: str | None = None, device: str | None = None) -> str:
         if dead:
             warnings.append(f"{len(dead)} parameter tensors get no gradient: {', '.join(dead[:5])}")
         exp.model.zero_grad()
+    if cfg["mode"] in ("pretrain", "distill", "rl"):
+        # P2: build (and immediately close) the real training stack, so
+        # bad mixed routes, invalid holon options, a missing model CBP
+        # hook, or unmatched cbp include/exclude globs fail HERE, before
+        # launch, not after the run dir is claimed. Construction does no
+        # forwards; CBP hooks are grad-gated, so this probe mutates
+        # nothing.
+        opt_probe = make_training_stack(exp.model, cfg["train"])
+        if isinstance(opt_probe, optimization.OptimizerStack):
+            lines.append("optimizer: OptimizerStack("
+                         + ", ".join(r.name for r in opt_probe.routes) + ")")
+        else:
+            lines.append(f"optimizer: {type(opt_probe).__name__}")
+        _close_training_stack(opt_probe)
     if cfg["mode"] == "ga" and exp.n_params > 100_000:
         warnings.append(f"ga over {exp.n_params:,} params will be slow/ineffective")
     if cfg["mode"] in ("rl", "distill") and torch.is_floating_point(y) and not (
