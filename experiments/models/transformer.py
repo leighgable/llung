@@ -763,6 +763,17 @@ class LatentLM(nn.Module):
                       "answer_acc": first_ok.float().mean().item(), "gamma": gamma, **ref_extra, **extra}
 
     # ---- inference --------------------------------------------------------- #
+    def forward_decode(self, input_ids: torch.Tensor, cache, prefix_len: int):
+        """Incremental decode (plan-v3 Phase C): embed `input_ids` and run
+        the trunk on the NEW positions only (earlier positions live in
+        `cache`). Returns (logits [B, T, V], h [B, T, D]) over the new
+        positions. The caller pins the rig router/probe slot for
+        deterministic mu_s/gamma (LoopRig.pin_call); decoding through this
+        method bypasses the wrapped entry methods, so pinning is the
+        caller's responsibility."""
+        h = self.trunk(self.tok_emb(input_ids), prefix_len, cache)
+        return self.lm_head(h), h
+
     @torch.no_grad()
     def generate(self, q_ids: torch.Tensor, max_new_tokens: int, cache=None,
                  n_latents: int | None = None, engram_mem: torch.Tensor | None = None) -> torch.Tensor:

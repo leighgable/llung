@@ -766,21 +766,50 @@ before any GPU run, and reuses the P1–P4 optimizer-stack machinery from
 - NOT YET RUN: the 4 GPU arms (queue after P4 arms finish) and the acceptance
   evaluation of v3 4.3.
 
-### Phase C — Lossless verifier plumbing & parity gate (reconciles v2 Phase 1)
-- Add `forward_decode`, `DynamicCache` snapshot/rollback, pinned answer-pass
-  router state (`gamma`, `router_tau`, `mu_s` slot policy) — `rig.probe.on =
-  False` during inference or periodic `reset_probe()`.
-- Pass the mandatory parity test: chunked verification logits == sequential
-  AR logits on committed positions (Section 6.2).
-- Then run rejection-sampling losslessness check: greedy `argmax` outputs of
-  speculative decode == greedy outputs of plain AR decode (at temperature 0 /
-  greedy, with greedy bonus token; or exact empirical distribution equality
-  at `T=1` over many seeds).
+### Phase C — Lossless verifier plumbing & parity gate — DONE
 
-### Phase D — Inference bakeoff
-- Baseline AR at `K_verify` vs Mode A vs Mode B at `M ∈ {4, 6, 8}`, measured
-  tok/s and measured per-position acceptance on held-out CodeParrot /
-  reasoning prompts; report calibrated throughput model vs measured speedup.
+- `LatentLM.forward_decode(input_ids, cache, prefix_len) -> (logits, h)`:
+  trunk on the new positions only; the caller pins rig state.
+- `LoopRig.pin_call(slot)`: pre-sets the router-center/probe call counters
+  so the NEXT trunk pass indexes mu_s/gamma at `slot` (the wrappers
+  increment-then-read). Decoding that bypasses the wrapped entry methods
+  must pin EVERY pass; answer decoding pins slot K (the trained
+  forward_continuous answer-pass slot). `install_stream_embed_scale`
+  exposes `_stream_embed_reset` so direct-trunk prefill gets the
+  boundary-only stream_embed exactly once.
+- `models/speculative.py` `SpeculativeDecoder`: prefill (training NTP
+  geometry -- x_{K-1} predicts the first continuation token, no eot),
+  tensor-level KV snapshot/rollback (`deepcopy` refuses the non-leaf cache
+  tensors; the ring cache cannot roll back, so DynamicCache+eager), Mode A
+  readout drafts, Mode B shallow conditioned-loop drafts (K_draft+1 passes
+  per token, throwaway draft cache, cycle prior from one closed-loop SDE
+  step), Leviathan/Chen acceptance (temperature on BOTH p and q; d_1
+  validated against the free h_last logits; bonus from
+  norm(max(0, p - q)) or p when all accepted), snapshot-restore commit of
+  accepted+bonus.
+- Parity gate: `core/tests/test_speculative.py` (4) — chunked-verify logits
+  == sequential pinned AR logits to 1e-4 at random rollback points (the v3
+  6.2 gate); greedy speculative output == greedy AR output EXACTLY (Modes A
+  and B); sampled path smoke.
+- Bugs found by the gate: the first sampled token must be COMMITTED before
+  drafting (drafts otherwise land one position early); per-step q tensors
+  stack on the wrong axis; chunk commits can overshoot max_new_tokens.
+
+### Phase D — Inference bakeoff — HARNESS DONE, ARMS PENDING
+
+- `scripts/schema_bakeoff.py`: loads any host-bound config, overrides
+  `cond_mode`, times greedy decode at batch 1 (cuda-synchronized): AR
+  baseline vs Mode B (Kd x M grid) vs Mode A, reporting tok/s, acceptance,
+  tokens/verify, speedup.
+- GPU smoke on the warm-started 250m (untrained conditioning): AR 8.4 tok/s;
+  Mode A 2.2-2.9 tok/s; Mode B 0.9-1.2 tok/s; acceptance 0.0 across the
+  board -- EXPECTED (rollout/conditioning untrained until the schema arms
+  run; K_draft=2 drafts of a K=4 model are off-distribution). Mechanics
+  exercised end to end; absolute numbers become meaningful only after the
+  arm SFTs (Phase B arms, queued behind the P4 runs).
+- Decision rule unchanged: promotion needs acceptance lift over the matched
+  control AND measured speedup > 1 with the calibrated latency model
+  (drafting cost is real at 0% acceptance, ~9x slowdown).
 
 ---
 
